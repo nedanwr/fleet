@@ -19,3 +19,7 @@ Fleet gives the coding agent you already use (Claude Code, Codex, Cursor) hands 
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Outside contributions require signing the [CLA](CLA.md).
