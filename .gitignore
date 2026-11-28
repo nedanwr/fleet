@@ -1,0 +1,15 @@
+# Build output
+/bin/
+/dist/
+web/dist/
+node_modules/
+
+# Local state and secrets
+*.db
+*.db-*
+*.key
+*.pem
+.env
+
+.DS_Store
+.claude/settings.local.json
