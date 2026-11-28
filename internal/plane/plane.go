@@ -1,0 +1,408 @@
+// Package plane implements the control plane's node gateway: pairing with
+// join tokens, the authenticated WebSocket handshake, live sessions,
+// revocation and key rotation.
+package plane
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/nedanwr/fleet/internal/gateway"
+	"github.com/nedanwr/fleet/internal/keys"
+	"github.com/nedanwr/fleet/internal/proto"
+	"github.com/nedanwr/fleet/internal/store"
+	"github.com/nedanwr/fleet/internal/transport"
+	"github.com/nedanwr/fleet/internal/version"
+)
+
+// DefaultTokenTTL is how long a join token stays valid.
+const DefaultTokenTTL = 15 * time.Minute
+
+// Peer is the tailnet identity behind a connection.
+type Peer struct {
+	NodeID string // stable Tailscale node ID
+	Name   string // Tailscale machine name, for logs
+}
+
+// Identity resolves the tailnet peer behind a remote address.
+type Identity interface {
+	WhoIs(ctx context.Context, remoteAddr string) (Peer, error)
+}
+
+// Config configures a Plane.
+type Config struct {
+	Store    *store.Store
+	Key      ed25519.PrivateKey
+	Identity Identity
+	Logger   *slog.Logger     // defaults to slog.Default()
+	Now      func() time.Time // defaults to time.Now
+	// URL is the address nodes use to reach the plane, shown in pairing
+	// instructions. Optional.
+	URL string
+}
+
+// Plane serves the node gateway.
+type Plane struct {
+	store    *store.Store
+	key      ed25519.PrivateKey
+	id       string
+	identity Identity
+	log      *slog.Logger
+	now      func() time.Time
+	url      string
+	nonces   gateway.NonceCache
+
+	mu       sync.Mutex
+	sessions map[string]*session
+	closed   bool
+}
+
+// New returns a Plane. Call Close to drop all sessions.
+func New(cfg Config) *Plane {
+	p := &Plane{
+		store:    cfg.Store,
+		key:      cfg.Key,
+		id:       gateway.PlaneID(keys.Public(cfg.Key)),
+		identity: cfg.Identity,
+		log:      cfg.Logger,
+		now:      cfg.Now,
+		url:      cfg.URL,
+		sessions: make(map[string]*session),
+	}
+	if p.log == nil {
+		p.log = slog.Default()
+	}
+	if p.now == nil {
+		p.now = time.Now
+	}
+	return p
+}
+
+// ID returns the plane's ID.
+func (p *Plane) ID() string { return p.id }
+
+// Handler serves the node-facing endpoints. It must only be exposed on the
+// tailnet, since Identity resolves callers by their tailnet address.
+func (p *Plane) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+gateway.PairPath, p.handlePair)
+	mux.HandleFunc("GET "+gateway.ConnectPath, p.handleConnect)
+	return mux
+}
+
+// Close drops every session and refuses new ones.
+func (p *Plane) Close() {
+	p.mu.Lock()
+	p.closed = true
+	ss := p.sessions
+	p.sessions = map[string]*session{}
+	p.mu.Unlock()
+	for _, s := range ss {
+		s.close(gateway.CloseShutdown, "plane shutting down")
+	}
+	for _, s := range ss {
+		<-s.done
+	}
+}
+
+// IssueToken creates a single-use join token valid for ttl.
+func (p *Plane) IssueToken(ctx context.Context, ttl time.Duration) (string, time.Time, error) {
+	if ttl <= 0 {
+		ttl = DefaultTokenTTL
+	}
+	b := make([]byte, 20)
+	if _, err := rand.Read(b); err != nil {
+		return "", time.Time{}, err
+	}
+	token := "fleet_jt_" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b))
+	now := p.now()
+	exp := now.Add(ttl)
+	if err := p.store.PruneTokens(ctx, now); err != nil {
+		p.log.Warn("pruning join tokens", "err", err)
+	}
+	if err := p.store.AddToken(ctx, tokenHash(token), now, exp); err != nil {
+		return "", time.Time{}, err
+	}
+	p.log.Info("join token issued", "expires", exp.Format(time.RFC3339))
+	return token, exp, nil
+}
+
+func tokenHash(token string) []byte {
+	h := sha256.Sum256([]byte(token))
+	return h[:]
+}
+
+// Revoke deletes a node's key record and drops its live session.
+func (p *Plane) Revoke(ctx context.Context, nodeID string) error {
+	if err := p.store.DeleteNode(ctx, nodeID); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	s := p.sessions[nodeID]
+	delete(p.sessions, nodeID)
+	p.mu.Unlock()
+	if s != nil {
+		s.close(gateway.CloseRevoked, "node revoked")
+		<-s.done
+	}
+	p.log.Info("node revoked", "node", nodeID)
+	return nil
+}
+
+// NodeStatus is a paired node and whether it is connected now.
+type NodeStatus struct {
+	ID           string          `json:"id"`
+	Hostname     string          `json:"hostname"`
+	TailscaleID  string          `json:"tailscale_id"`
+	Fingerprint  string          `json:"key_fingerprint"`
+	Online       bool            `json:"online"`
+	Since        time.Time       `json:"since,omitzero"` // connected since, when online
+	LastSeen     time.Time       `json:"last_seen,omitzero"`
+	PairedAt     time.Time       `json:"paired_at"`
+	KeyRotatedAt time.Time       `json:"key_rotated_at,omitzero"`
+	Profile      json.RawMessage `json:"profile,omitempty"`
+}
+
+// Nodes lists every paired node with its online status.
+func (p *Plane) Nodes(ctx context.Context) ([]NodeStatus, error) {
+	nodes, err := p.store.Nodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]NodeStatus, 0, len(nodes))
+	for _, n := range nodes {
+		st := NodeStatus{
+			ID: n.ID, Hostname: n.Hostname, TailscaleID: n.TailscaleID,
+			Fingerprint: keys.Fingerprint(n.PublicKey), LastSeen: n.LastSeen,
+			PairedAt: n.PairedAt, KeyRotatedAt: n.KeyRotatedAt, Profile: n.Profile,
+		}
+		if s := p.sessions[n.ID]; s != nil {
+			st.Online, st.Since = true, s.since
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+// Online reports whether nodeID has a live session.
+func (p *Plane) Online(nodeID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sessions[nodeID] != nil
+}
+
+func (p *Plane) handlePair(w http.ResponseWriter, r *http.Request) {
+	peer, err := p.identity.WhoIs(r.Context(), r.RemoteAddr)
+	if err != nil {
+		p.log.Warn("pair: unknown peer", "addr", r.RemoteAddr, "err", err)
+		httpError(w, http.StatusForbidden, "not a tailnet peer")
+		return
+	}
+	var req gateway.PairRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		httpError(w, http.StatusBadRequest, "bad request body")
+		return
+	}
+	pub, err := keys.ParsePublic(req.PublicKey)
+	if err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Profile.Hostname == "" {
+		req.Profile.Hostname = peer.Name
+	}
+	profile, _ := json.Marshal(req.Profile)
+	n := store.Node{
+		ID:          gateway.NewNodeID(),
+		PublicKey:   pub,
+		TailscaleID: peer.NodeID,
+		Hostname:    req.Profile.Hostname,
+		Profile:     profile,
+	}
+	switch err := p.store.PairNode(r.Context(), tokenHash(req.Token), n, p.now()); {
+	case errors.Is(err, store.ErrTokenInvalid):
+		p.log.Warn("pair: rejected token", "peer", peer.Name, "tailscale_id", peer.NodeID)
+		httpError(w, http.StatusForbidden, "join token is invalid, expired or already used")
+		return
+	case errors.Is(err, store.ErrDeviceTaken):
+		p.log.Warn("pair: device already paired", "peer", peer.Name, "tailscale_id", peer.NodeID)
+		httpError(w, http.StatusConflict, "this Tailscale device is already paired; revoke the existing node first")
+		return
+	case err != nil:
+		p.log.Error("pair: store", "err", err)
+		httpError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	p.log.Info("node paired", "node", n.ID, "hostname", n.Hostname, "peer", peer.Name,
+		"tailscale_id", peer.NodeID, "key", keys.Fingerprint(pub))
+	writeJSON(w, http.StatusOK, gateway.PairResponse{
+		NodeID:         n.ID,
+		PlaneID:        p.id,
+		PlanePublicKey: keys.Public(p.key),
+	})
+}
+
+func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
+	peer, err := p.identity.WhoIs(r.Context(), r.RemoteAddr)
+	if err != nil {
+		p.log.Warn("connect: unknown peer", "addr", r.RemoteAddr, "err", err)
+		httpError(w, http.StatusForbidden, "not a tailnet peer")
+		return
+	}
+	ws, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return // Accept has already written an HTTP error
+	}
+	conn := transport.Wrap(ws)
+
+	hctx, cancel := context.WithTimeout(context.Background(), gateway.HandshakeTimeout)
+	node, hello, err := p.handshake(hctx, conn, peer)
+	cancel()
+	if err != nil {
+		p.log.Warn("handshake rejected", "peer", peer.Name, "tailscale_id", peer.NodeID,
+			"addr", r.RemoteAddr, "err", err)
+		conn.Close(websocket.StatusPolicyViolation, "authentication failed")
+		return
+	}
+
+	s := &session{
+		plane: p, conn: conn, nodeID: node.ID, peer: peer,
+		since: p.now(), software: hello.Software, done: make(chan struct{}),
+	}
+	if err := p.register(s); err != nil {
+		p.log.Warn("handshake rejected", "node", node.ID, "err", err)
+		conn.Close(websocket.StatusPolicyViolation, err.Error())
+		return
+	}
+	s.serve()
+}
+
+// handshake runs the plane side of the authentication exchange described in
+// package gateway. Failures send gateway.Unauthorized to the peer and return
+// the detailed reason for the local log.
+func (p *Plane) handshake(ctx context.Context, conn *transport.Conn, peer Peer) (store.Node, proto.Hello, error) {
+	hello, _, err := transport.Hello(ctx, conn, proto.LocalHello(proto.RolePlane, version.Version), proto.RoleNode)
+	if err != nil {
+		return store.Node{}, hello, fmt.Errorf("hello: %w", err)
+	}
+
+	var begin gateway.Begin
+	id, err := transport.Expect(ctx, conn, gateway.MethodBegin, &begin)
+	if err != nil {
+		return store.Node{}, hello, p.reject(ctx, conn, id, err)
+	}
+	if len(begin.Nonce) != gateway.NonceSize {
+		return store.Node{}, hello, p.reject(ctx, conn, id, fmt.Errorf("node nonce is %d bytes", len(begin.Nonce)))
+	}
+	if !p.nonces.Use(begin.Nonce, p.now()) {
+		return store.Node{}, hello, p.reject(ctx, conn, id, errors.New("replayed node nonce"))
+	}
+	node, err := p.store.Node(ctx, begin.NodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		return node, hello, p.reject(ctx, conn, id, fmt.Errorf("unknown or revoked node %q", begin.NodeID))
+	} else if err != nil {
+		return node, hello, p.reject(ctx, conn, id, err)
+	}
+	if node.TailscaleID != peer.NodeID {
+		return node, hello, p.reject(ctx, conn, id, fmt.Errorf(
+			"node %s is paired to Tailscale device %s, but connected from %s", node.ID, node.TailscaleID, peer.NodeID))
+	}
+
+	planeNonce := gateway.NewNonce()
+	if err := transport.Reply(ctx, conn, id, gateway.Challenge{PlaneID: p.id, Nonce: planeNonce}); err != nil {
+		return node, hello, err
+	}
+
+	var proof gateway.Proof
+	id, err = transport.Expect(ctx, conn, gateway.MethodProve, &proof)
+	if err != nil {
+		return node, hello, p.reject(ctx, conn, id, err)
+	}
+	err = gateway.Verify(node.PublicKey, proof, p.now(), func(ts int64) []byte {
+		return gateway.NodeProofPayload(planeNonce, node.ID, p.id, ts)
+	})
+	if err != nil {
+		return node, hello, p.reject(ctx, conn, id, fmt.Errorf("node %s proof: %w", node.ID, err))
+	}
+
+	mine := gateway.Sign(p.key, p.now(), func(ts int64) []byte {
+		return gateway.PlaneProofPayload(begin.Nonce, p.id, node.ID, ts)
+	})
+	if err := transport.Reply(ctx, conn, id, mine); err != nil {
+		return node, hello, err
+	}
+	return node, hello, nil
+}
+
+func (p *Plane) reject(ctx context.Context, conn *transport.Conn, id uint64, reason error) error {
+	if id != 0 {
+		conn.Send(ctx, proto.Fail(id, gateway.Unauthorized)) //nolint:errcheck // best effort before closing
+	}
+	return reason
+}
+
+// register makes s the node's live session, replacing any older one. It
+// re-checks the store under the lock so a node revoked mid-handshake cannot
+// slip in.
+func (p *Plane) register(s *session) error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return errors.New("plane shutting down")
+	}
+	if _, err := p.store.Node(context.Background(), s.nodeID); err != nil {
+		p.mu.Unlock()
+		return fmt.Errorf("node gone: %w", err)
+	}
+	old := p.sessions[s.nodeID]
+	p.sessions[s.nodeID] = s
+	p.mu.Unlock()
+
+	if old != nil {
+		old.close(gateway.CloseReplaced, "replaced by a newer connection")
+		<-old.done
+	}
+	if err := p.store.Touch(context.Background(), s.nodeID, s.since); err != nil {
+		p.log.Warn("recording last seen", "node", s.nodeID, "err", err)
+	}
+	p.log.Info("node online", "node", s.nodeID, "peer", s.peer.Name, "software", s.software)
+	return nil
+}
+
+func (p *Plane) unregister(s *session) {
+	p.mu.Lock()
+	current := p.sessions[s.nodeID] == s
+	if current {
+		delete(p.sessions, s.nodeID)
+	}
+	p.mu.Unlock()
+	if err := p.store.Touch(context.Background(), s.nodeID, p.now()); err != nil && !errors.Is(err, store.ErrNotFound) {
+		p.log.Warn("recording last seen", "node", s.nodeID, "err", err)
+	}
+	p.log.Info("node offline", "node", s.nodeID, "reason", s.reason())
+}
+
+func httpError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v) //nolint:errcheck // client went away
+}

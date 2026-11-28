@@ -1,0 +1,179 @@
+package plane
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"tailscale.com/client/local"
+	"tailscale.com/tsnet"
+
+	"github.com/nedanwr/fleet/internal/keys"
+	"github.com/nedanwr/fleet/internal/store"
+)
+
+// ServeOptions configures Serve.
+type ServeOptions struct {
+	StateDir string // holds plane.key, plane.db, plane.sock and tailscale/
+	Hostname string // tailnet machine name, default "fleet"
+	HTTPS    bool   // also serve HTTPS on :443 with a tailnet certificate
+	Verbose  bool   // include tsnet's own logs
+	Logger   *slog.Logger
+}
+
+// Files inside the state directory.
+func KeyPath(dir string) string    { return filepath.Join(dir, "plane.key") }
+func DBPath(dir string) string     { return filepath.Join(dir, "plane.db") }
+func SocketPath(dir string) string { return filepath.Join(dir, "plane.sock") }
+
+// DefaultStateDir is /var/lib/fleet-plane for root on Linux, and the user's
+// config directory otherwise.
+func DefaultStateDir() string {
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		return "/var/lib/fleet-plane"
+	}
+	if d, err := os.UserConfigDir(); err == nil {
+		return filepath.Join(d, "fleet-plane")
+	}
+	return ".fleet-plane"
+}
+
+// Serve joins the tailnet with tsnet, serves the node gateway there and the
+// admin API on the local socket, and blocks until ctx is cancelled.
+func Serve(ctx context.Context, o ServeOptions) error {
+	log := o.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	if o.Hostname == "" {
+		o.Hostname = "fleet"
+	}
+	if err := os.MkdirAll(o.StateDir, 0o700); err != nil {
+		return err
+	}
+
+	key, created, err := keys.LoadOrCreate(KeyPath(o.StateDir))
+	if err != nil {
+		return err
+	}
+	if created {
+		log.Info("generated plane key", "path", KeyPath(o.StateDir))
+	}
+	st, err := store.Open(DBPath(o.StateDir))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ts := &tsnet.Server{
+		Dir:      filepath.Join(o.StateDir, "tailscale"),
+		Hostname: o.Hostname,
+		UserLogf: func(format string, args ...any) {
+			log.Info(strings.TrimSpace(fmt.Sprintf(format, args...)), "component", "tailscale")
+		},
+		Logf: func(string, ...any) {},
+	}
+	if o.Verbose {
+		ts.Logf = func(format string, args ...any) {
+			log.Debug(strings.TrimSpace(fmt.Sprintf(format, args...)), "component", "tsnet")
+		}
+	}
+	defer ts.Close()
+
+	log.Info("joining tailnet", "hostname", o.Hostname)
+	status, err := ts.Up(ctx)
+	if err != nil {
+		return fmt.Errorf("joining tailnet: %w", err)
+	}
+	lc, err := ts.LocalClient()
+	if err != nil {
+		return err
+	}
+	dnsName := strings.TrimSuffix(status.Self.DNSName, ".")
+	url := "http://" + dnsName
+	if o.HTTPS {
+		url = "https://" + dnsName
+	}
+
+	p := New(Config{Store: st, Key: key, Identity: TailscaleIdentity{lc}, Logger: log, URL: url})
+	defer p.Close()
+
+	listeners := map[string]net.Listener{}
+	if ln, err := ts.Listen("tcp", ":80"); err != nil {
+		return err
+	} else {
+		listeners["http"] = ln
+	}
+	if o.HTTPS {
+		ln, err := ts.ListenTLS("tcp", ":443")
+		if err != nil {
+			return err
+		}
+		listeners["https"] = ln
+	}
+	adminLn, err := ListenAdmin(SocketPath(o.StateDir))
+	if err != nil {
+		return err
+	}
+	defer os.Remove(SocketPath(o.StateDir))
+
+	errc := make(chan error, len(listeners)+1)
+	var servers []*http.Server
+	serve := func(name string, ln net.Listener, h http.Handler) {
+		srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+		servers = append(servers, srv)
+		go func() {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errc <- fmt.Errorf("%s: %w", name, err)
+			}
+		}()
+	}
+	for name, ln := range listeners {
+		serve(name, ln, p.Handler())
+	}
+	serve("admin", adminLn, p.AdminHandler())
+
+	log.Info("plane ready", "plane_id", p.ID(), "url", url, "admin_socket", SocketPath(o.StateDir))
+
+	select {
+	case <-ctx.Done():
+	case err = <-errc:
+	}
+	log.Info("shutting down")
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	p.Close()
+	for _, srv := range servers {
+		srv.Shutdown(sctx) //nolint:errcheck
+	}
+	return err
+}
+
+// TailscaleIdentity resolves peers through tsnet's local API.
+type TailscaleIdentity struct {
+	Client *local.Client
+}
+
+// WhoIs implements Identity.
+func (t TailscaleIdentity) WhoIs(ctx context.Context, remoteAddr string) (Peer, error) {
+	res, err := t.Client.WhoIs(ctx, remoteAddr)
+	if err != nil {
+		return Peer{}, err
+	}
+	if res.Node == nil || res.Node.StableID == "" {
+		return Peer{}, errors.New("whois: no node in response")
+	}
+	name := res.Node.ComputedName
+	if name == "" {
+		name = strings.SplitN(res.Node.Name, ".", 2)[0]
+	}
+	return Peer{NodeID: string(res.Node.StableID), Name: name}, nil
+}

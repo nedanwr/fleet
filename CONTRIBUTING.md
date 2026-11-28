@@ -19,6 +19,12 @@ You only need to do this once. Comment `recheck` to re-run the check.
 | `cmd/fleet-plane` | Control plane binary |
 | `cmd/fleet-node` | Node binary (supervisor and worker) |
 | `internal/proto` | Plane–node wire protocol: frame envelope, streaming, version negotiation |
+| `internal/gateway` | Pairing and handshake messages, signed payloads, replay checks |
+| `internal/transport` | Proto frames over a WebSocket |
+| `internal/keys` | Ed25519 key files and fingerprints |
+| `internal/store` | Plane SQLite store: join tokens, nodes, keys, profiles |
+| `internal/plane` | Node gateway, sessions, revocation, admin socket, tsnet wiring |
+| `internal/node` | Node pairing, authenticated connection, reconnect, key rotation |
 | `internal/tools` | Catalog of agent-facing tools |
 | `internal/version` | Build information |
 | `web/` | Effect UI dashboard, embedded into `fleet-plane` |

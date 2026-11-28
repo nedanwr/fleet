@@ -1,0 +1,509 @@
+package plane_test
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/nedanwr/fleet/internal/gateway"
+	"github.com/nedanwr/fleet/internal/keys"
+	"github.com/nedanwr/fleet/internal/node"
+	"github.com/nedanwr/fleet/internal/plane"
+	"github.com/nedanwr/fleet/internal/proto"
+	"github.com/nedanwr/fleet/internal/store"
+	"github.com/nedanwr/fleet/internal/transport"
+	"github.com/nedanwr/fleet/internal/version"
+)
+
+// device fakes Tailscale WhoIs: every connection appears to come from the
+// device currently set.
+type device struct{ id atomic.Value }
+
+func (d *device) set(id string) { d.id.Store(id) }
+
+func (d *device) WhoIs(context.Context, string) (plane.Peer, error) {
+	id, _ := d.id.Load().(string)
+	if id == "" {
+		return plane.Peer{}, errors.New("not on tailnet")
+	}
+	return plane.Peer{NodeID: id, Name: "dev-" + id}, nil
+}
+
+func quietLogger() *slog.Logger {
+	if testing.Verbose() {
+		return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// harness runs a plane on a fixed loopback address so it can be restarted
+// in place.
+type harness struct {
+	t      *testing.T
+	dir    string
+	key    ed25519.PrivateKey
+	dev    *device
+	addr   string
+	st     *store.Store
+	p      *plane.Plane
+	srv    *http.Server
+	served chan struct{}
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	key, _ := keys.Generate()
+	h := &harness{t: t, dir: t.TempDir(), key: key, dev: &device{}}
+	h.dev.set("ts-1")
+	h.start()
+	t.Cleanup(h.stop)
+	return h
+}
+
+func (h *harness) url() string { return "http://" + h.addr }
+
+func (h *harness) start() {
+	h.t.Helper()
+	st, err := store.Open(filepath.Join(h.dir, "plane.db"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	addr := h.addr
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	var ln net.Listener
+	for i := 0; i < 50; i++ { // the old socket may linger briefly
+		if ln, err = net.Listen("tcp", addr); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.addr = ln.Addr().String()
+	h.st = st
+	h.p = plane.New(plane.Config{Store: st, Key: h.key, Identity: h.dev, Logger: quietLogger()})
+	h.srv = &http.Server{Handler: h.p.Handler()}
+	h.served = make(chan struct{})
+	go func() { h.srv.Serve(ln); close(h.served) }()
+}
+
+func (h *harness) stop() {
+	if h.srv == nil {
+		return
+	}
+	h.p.Close()
+	h.srv.Close()
+	<-h.served
+	h.st.Close()
+	h.srv = nil
+}
+
+func (h *harness) token() string {
+	h.t.Helper()
+	tok, _, err := h.p.IssueToken(context.Background(), 0)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return tok
+}
+
+// pair pairs a fresh node state directory from the current device.
+func (h *harness) pair() (node.State, *node.Config) {
+	h.t.Helper()
+	st := node.State{Dir: h.t.TempDir()}
+	cfg, err := node.Pair(context.Background(), st, h.url(), h.token(), nil)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return st, cfg
+}
+
+func (h *harness) client(st node.State) *node.Client {
+	return &node.Client{State: st, Logger: quietLogger(), MinBackoff: 20 * time.Millisecond, MaxBackoff: 200 * time.Millisecond}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func dial(t *testing.T, c *node.Client) (*node.Session, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return c.Dial(ctx)
+}
+
+func TestPairSurviveRestartRevoke(t *testing.T) {
+	h := newHarness(t)
+	st, cfg := h.pair()
+	if cfg.PlaneID != h.p.ID() {
+		t.Fatalf("plane id %q, want %q", cfg.PlaneID, h.p.ID())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var connects atomic.Int32
+	c := h.client(st)
+	c.OnConnect = func(*node.Session) { connects.Add(1) }
+	runDone := make(chan error, 1)
+	go func() { runDone <- c.Run(ctx) }()
+
+	waitFor(t, "node online", func() bool { return h.p.Online(cfg.NodeID) })
+	waitFor(t, "profile stored", func() bool {
+		ns, _ := h.p.Nodes(context.Background())
+		return len(ns) == 1 && ns[0].Online && len(ns[0].Profile) > 0 && !ns[0].LastSeen.IsZero()
+	})
+
+	// Plane restart: same key and database, fresh process state.
+	h.stop()
+	h.start()
+	waitFor(t, "node back online after plane restart", func() bool { return h.p.Online(cfg.NodeID) })
+	waitFor(t, "second connect", func() bool { return connects.Load() == 2 })
+
+	// Revocation drops the live session and blocks reconnects.
+	if err := h.p.Revoke(context.Background(), cfg.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	if h.p.Online(cfg.NodeID) {
+		t.Fatal("still online after revoke")
+	}
+	time.Sleep(500 * time.Millisecond) // several backoff periods
+	if h.p.Online(cfg.NodeID) || connects.Load() != 2 {
+		t.Fatalf("revoked node reconnected (connects=%d)", connects.Load())
+	}
+	if _, err := dial(t, c); !errors.Is(err, node.ErrRejected) {
+		t.Fatalf("revoked dial: got %v, want ErrRejected", err)
+	}
+	if err := h.p.Revoke(context.Background(), cfg.NodeID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("double revoke: %v", err)
+	}
+
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+func TestJoinTokenSingleUse(t *testing.T) {
+	h := newHarness(t)
+	tok := h.token()
+	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), tok, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.dev.set("ts-2")
+	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), tok, nil); err == nil {
+		t.Fatal("token accepted twice")
+	}
+	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), "fleet_jt_bogus", nil); err == nil {
+		t.Fatal("bogus token accepted")
+	}
+	// Same device cannot pair twice, even with a fresh token.
+	h.dev.set("ts-1")
+	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), h.token(), nil); err == nil {
+		t.Fatal("device paired twice")
+	}
+	// Off-tailnet callers are refused outright.
+	h.dev.set("")
+	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), h.token(), nil); err == nil {
+		t.Fatal("off-tailnet pairing accepted")
+	}
+}
+
+func TestWrongDeviceRejected(t *testing.T) {
+	h := newHarness(t)
+	st, cfg := h.pair()
+	c := h.client(st)
+
+	// A copied key on another Tailscale device fails.
+	h.dev.set("ts-other")
+	if _, err := dial(t, c); !errors.Is(err, node.ErrRejected) {
+		t.Fatalf("wrong device: got %v, want ErrRejected", err)
+	}
+	if h.p.Online(cfg.NodeID) {
+		t.Fatal("wrong device came online")
+	}
+	h.dev.set("ts-1")
+	s, err := dial(t, c)
+	if err != nil {
+		t.Fatalf("right device: %v", err)
+	}
+	s.Close()
+}
+
+func TestWrongKeyRejected(t *testing.T) {
+	h := newHarness(t)
+	st, _ := h.pair()
+	// The right device without the right key fails.
+	other, _ := keys.Generate()
+	if err := keys.Save(st.KeyPath(), other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dial(t, h.client(st)); !errors.Is(err, node.ErrRejected) {
+		t.Fatalf("wrong key: got %v, want ErrRejected", err)
+	}
+}
+
+// rawHandshake drives the node side by hand so tests can tamper with it.
+type rawHandshake struct {
+	conn  *transport.Conn
+	nonce []byte
+	chal  gateway.Challenge
+}
+
+func beginRaw(t *testing.T, h *harness, nodeID string, nonce []byte) (*rawHandshake, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, h.url()+gateway.ConnectPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &rawHandshake{conn: transport.Wrap(ws), nonce: nonce}
+	t.Cleanup(func() { r.conn.CloseNow() })
+	if _, _, err := transport.Hello(ctx, r.conn, proto.LocalHello(proto.RoleNode, version.Version), proto.RolePlane); err != nil {
+		t.Fatal(err)
+	}
+	err = transport.Call(ctx, r.conn, 1, gateway.MethodBegin, gateway.Begin{NodeID: nodeID, Nonce: nonce}, &r.chal)
+	return r, err
+}
+
+func (r *rawHandshake) prove(p gateway.Proof) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var theirs gateway.Proof
+	return transport.Call(ctx, r.conn, 3, gateway.MethodProve, p, &theirs)
+}
+
+func isUnauthorized(err error) bool {
+	var pe *proto.Error
+	return errors.As(err, &pe) && pe.Code == proto.CodeUnauthorized
+}
+
+func TestReplayAndForgeryRejected(t *testing.T) {
+	h := newHarness(t)
+	st, cfg := h.pair()
+	key, err := st.LoadKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := func(chal gateway.Challenge, at time.Time) gateway.Proof {
+		return gateway.Sign(key, at, func(ts int64) []byte {
+			return gateway.NodeProofPayload(chal.Nonce, cfg.NodeID, cfg.PlaneID, ts)
+		})
+	}
+
+	// A legitimate raw handshake succeeds; keep its proof.
+	r1, err := beginRaw(t, h, cfg.NodeID, gateway.NewNonce())
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured := sign(r1.chal, time.Now())
+	if err := r1.prove(captured); err != nil {
+		t.Fatalf("legit proof rejected: %v", err)
+	}
+
+	t.Run("replayed proof", func(t *testing.T) {
+		r, err := beginRaw(t, h, cfg.NodeID, gateway.NewNonce())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.prove(captured); !isUnauthorized(err) {
+			t.Fatalf("got %v, want unauthorized", err)
+		}
+	})
+	t.Run("replayed nonce", func(t *testing.T) {
+		if _, err := beginRaw(t, h, cfg.NodeID, r1.nonce); !isUnauthorized(err) {
+			t.Fatalf("got %v, want unauthorized", err)
+		}
+	})
+	t.Run("wrong signature", func(t *testing.T) {
+		r, err := beginRaw(t, h, cfg.NodeID, gateway.NewNonce())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := sign(r.chal, time.Now())
+		p.Sig[0] ^= 0xff
+		if err := r.prove(p); !isUnauthorized(err) {
+			t.Fatalf("got %v, want unauthorized", err)
+		}
+	})
+	t.Run("stale timestamp", func(t *testing.T) {
+		r, err := beginRaw(t, h, cfg.NodeID, gateway.NewNonce())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.prove(sign(r.chal, time.Now().Add(-2*gateway.ClockSkew))); !isUnauthorized(err) {
+			t.Fatalf("got %v, want unauthorized", err)
+		}
+	})
+	t.Run("unknown node", func(t *testing.T) {
+		if _, err := beginRaw(t, h, "n-doesnotexist", gateway.NewNonce()); !isUnauthorized(err) {
+			t.Fatalf("got %v, want unauthorized", err)
+		}
+	})
+}
+
+func TestImpostorPlaneRejected(t *testing.T) {
+	h := newHarness(t)
+	st, _ := h.pair()
+
+	// Same database (so the node record exists) but a different plane key.
+	h.stop()
+	h.key, _ = keys.Generate()
+	h.start()
+	if _, err := dial(t, h.client(st)); !errors.Is(err, node.ErrBadPlane) {
+		t.Fatalf("impostor plane: got %v, want ErrBadPlane", err)
+	}
+}
+
+func TestNewerConnectionReplacesOlder(t *testing.T) {
+	h := newHarness(t)
+	st, cfg := h.pair()
+	c := h.client(st)
+	s1, err := dial(t, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := dial(t, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	select {
+	case <-s1.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("old session not closed")
+	}
+	if websocket.CloseStatus(s1.Err()) != gateway.CloseReplaced {
+		t.Fatalf("old session ended with %v", s1.Err())
+	}
+	if !h.p.Online(cfg.NodeID) {
+		t.Fatal("node offline after replacement")
+	}
+}
+
+func TestRotateKey(t *testing.T) {
+	h := newHarness(t)
+	st, _ := h.pair()
+	oldKey, _ := st.LoadKey()
+	c := h.client(st)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	newPub, err := c.RotateKey(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := st.LoadKey()
+	if !keys.Public(cur).Equal(newPub) {
+		t.Fatal("new key not saved")
+	}
+	s, err := dial(t, c)
+	if err != nil {
+		t.Fatalf("dial with rotated key: %v", err)
+	}
+	s.Close()
+
+	// The old key no longer works.
+	if err := keys.Save(st.KeyPath(), oldKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dial(t, c); !errors.Is(err, node.ErrRejected) {
+		t.Fatalf("old key after rotation: got %v, want ErrRejected", err)
+	}
+}
+
+func TestInterruptedRotationRecovers(t *testing.T) {
+	h := newHarness(t)
+	st, cfg := h.pair()
+	ctx := context.Background()
+
+	// Simulate: plane accepted the new key but the node crashed before
+	// promoting node.key.new.
+	n, _ := h.st.Node(ctx, cfg.NodeID)
+	pending, _ := keys.Generate()
+	if err := keys.Save(filepath.Join(st.Dir, "node.key.new"), pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.st.RotateKey(ctx, cfg.NodeID, n.PublicKey, keys.Public(pending), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	s, err := dial(t, h.client(st))
+	if err != nil {
+		t.Fatalf("dial after interrupted rotation: %v", err)
+	}
+	s.Close()
+	cur, _ := st.LoadKey()
+	if !cur.Equal(pending) {
+		t.Fatal("pending key not promoted")
+	}
+}
+
+func TestAdminSocket(t *testing.T) {
+	h := newHarness(t)
+	dir, err := os.MkdirTemp("", "fl") // short path: Unix socket paths are limited
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "plane.sock")
+	ln, err := plane.ListenAdmin(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h.p.AdminHandler()}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); srv.Serve(ln) }()
+	defer func() { srv.Close(); wg.Wait() }()
+
+	if _, err := plane.ListenAdmin(sock); err == nil {
+		t.Fatal("second plane allowed on the same socket")
+	}
+
+	ctx := context.Background()
+	ac := plane.NewAdminClient(sock)
+	tok, err := ac.Token(ctx, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Until(tok.ExpiresAt) > 5*time.Minute {
+		t.Fatalf("ttl ignored: %v", tok.ExpiresAt)
+	}
+	cfg, err := node.Pair(ctx, node.State{Dir: t.TempDir()}, h.url(), tok.Token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := ac.Nodes(ctx)
+	if err != nil || len(nodes) != 1 || nodes[0].ID != cfg.NodeID || nodes[0].Online {
+		t.Fatalf("Nodes: %+v %v", nodes, err)
+	}
+	if err := ac.Revoke(ctx, cfg.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := ac.Revoke(ctx, cfg.NodeID); err == nil {
+		t.Fatal("revoking a missing node succeeded")
+	}
+}
