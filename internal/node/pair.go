@@ -55,6 +55,11 @@ func Pair(ctx context.Context, st State, planeURL, token string, hc *http.Client
 	if err != nil {
 		return nil, err
 	}
+	if Privileged() {
+		if err := st.Secure(); err != nil {
+			return nil, err
+		}
+	}
 	key, _, err := keys.LoadOrCreate(st.KeyPath())
 	if err != nil {
 		return nil, err

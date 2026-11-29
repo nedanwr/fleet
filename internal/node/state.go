@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/nedanwr/fleet/internal/keys"
 )
@@ -40,17 +39,23 @@ func (s State) KeyPath() string { return filepath.Join(s.Dir, "node.key") }
 // pendingKeyPath holds a new key during rotation until the plane confirms it.
 func (s State) pendingKeyPath() string { return filepath.Join(s.Dir, "node.key.new") }
 
-// DefaultDir is /var/lib/fleet-node for root on Linux, and the user's config
-// directory otherwise.
+// DefaultDir is the system state directory when running as root or an
+// elevated administrator (the supervisor's), and the user's config directory
+// otherwise (an unsupervised node).
 func DefaultDir() string {
-	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		return "/var/lib/fleet-node"
+	if Privileged() {
+		return systemDir()
 	}
 	if d, err := os.UserConfigDir(); err == nil {
 		return filepath.Join(d, "fleet-node")
 	}
 	return ".fleet-node"
 }
+
+// Secure restricts the state directory to its owner (Unix) or to SYSTEM and
+// Administrators (Windows), creating it if needed. The supervisor calls it so
+// the worker can never read the node key.
+func (s State) Secure() error { return secureDir(s.Dir) }
 
 // LoadConfig reads the pairing record.
 func (s State) LoadConfig() (*Config, error) {

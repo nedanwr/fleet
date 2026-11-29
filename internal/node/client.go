@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -39,6 +40,27 @@ type Client struct {
 	PingInterval time.Duration
 	// OnConnect, if set, is called after each successful handshake.
 	OnConnect func(*Session)
+	// Keys supplies the pairing record and signs handshakes. It defaults to
+	// LocalKeys{State}; a worker uses its supervisor instead, so it never
+	// reads the private key.
+	Keys Keys
+	// Profile describes this machine to the plane after each handshake.
+	// Defaults to CollectProfile.
+	Profile func() gateway.Profile
+}
+
+func (c *Client) keys() Keys {
+	if c.Keys != nil {
+		return c.Keys
+	}
+	return LocalKeys{State: c.State}
+}
+
+func (c *Client) profile() gateway.Profile {
+	if c.Profile != nil {
+		return c.Profile()
+	}
+	return CollectProfile()
 }
 
 func (c *Client) log() *slog.Logger {
@@ -78,7 +100,7 @@ func (c *Client) Run(ctx context.Context) error {
 		go func() {
 			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			if err := s.Call(cctx, gateway.MethodProfile, CollectProfile(), nil); err != nil {
+			if err := s.Call(cctx, gateway.MethodProfile, c.profile(), nil); err != nil {
 				log.Warn("sending profile", "err", err)
 			}
 		}()
@@ -107,40 +129,43 @@ func (c *Client) Run(ctx context.Context) error {
 // rotation was left half-done, it retries with the pending key and promotes it
 // on success.
 func (c *Client) Dial(ctx context.Context) (*Session, error) {
-	cfg, err := c.State.LoadConfig()
+	k := c.keys()
+	cfg, err := k.Config(ctx)
 	if err != nil {
 		return nil, err
 	}
-	key, err := c.State.LoadKey()
-	if err != nil {
-		return nil, err
-	}
-	s, err := c.dial(ctx, cfg, key)
+	s, err := c.dial(ctx, cfg, k, false)
 	if errors.Is(err, ErrRejected) {
-		if pending, perr := c.State.loadPendingKey(); perr == nil {
-			s, perr := c.dial(ctx, cfg, pending)
-			if perr == nil {
-				if err := c.State.promotePendingKey(); err != nil {
-					s.Close()
-					return nil, fmt.Errorf("promoting rotated key: %w", err)
-				}
-				c.log().Info("finished interrupted key rotation", "key", keys.Fingerprint(keys.Public(pending)))
-				return s, nil
+		s, perr := c.dial(ctx, cfg, k, true)
+		if perr == nil {
+			if err := k.PromotePendingKey(ctx); err != nil {
+				s.Close()
+				return nil, fmt.Errorf("promoting rotated key: %w", err)
 			}
+			c.log().Info("finished interrupted key rotation")
+			return s, nil
 		}
 	}
 	return s, err
 }
 
-func (c *Client) dial(ctx context.Context, cfg *Config, key ed25519.PrivateKey) (*Session, error) {
+func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*Session, error) {
 	hctx, cancel := context.WithTimeout(ctx, gateway.HandshakeTimeout)
 	defer cancel()
+	if pending {
+		// Check before dialling, so a node with no pending key does not
+		// spend a handshake (and a log line on the plane) finding out.
+		if ok, err := k.HasPendingKey(hctx); err != nil || !ok {
+			return nil, cmp.Or(err, ErrNoPendingKey)
+		}
+	}
 	ws, _, err := websocket.Dial(hctx, cfg.PlaneURL+gateway.ConnectPath, &websocket.DialOptions{HTTPClient: c.HTTPClient})
 	if err != nil {
 		return nil, err
 	}
 	conn := transport.Wrap(ws)
-	v, err := handshake(hctx, conn, cfg, key)
+	sign := func(nonce []byte, ts int64) ([]byte, error) { return k.SignProof(hctx, nonce, ts, pending) }
+	v, err := handshake(hctx, conn, cfg, sign)
 	if err != nil {
 		conn.CloseNow() //nolint:errcheck
 		return nil, err
@@ -150,7 +175,7 @@ func (c *Client) dial(ctx context.Context, cfg *Config, key ed25519.PrivateKey) 
 		ping = gateway.PingInterval
 	}
 	s := &Session{
-		cfg: cfg, key: key, conn: conn, version: v, log: c.log(),
+		cfg: cfg, conn: conn, version: v, log: c.log(),
 		ids:     proto.NewIDs(proto.RoleNode),
 		pending: map[uint64]chan *proto.Frame{},
 		done:    make(chan struct{}),
@@ -163,7 +188,7 @@ func (c *Client) dial(ctx context.Context, cfg *Config, key ed25519.PrivateKey) 
 }
 
 // handshake runs the node side of the exchange described in package gateway.
-func handshake(ctx context.Context, conn *transport.Conn, cfg *Config, key ed25519.PrivateKey) (uint16, error) {
+func handshake(ctx context.Context, conn *transport.Conn, cfg *Config, sign func(nonce []byte, ts int64) ([]byte, error)) (uint16, error) {
 	_, v, err := transport.Hello(ctx, conn, proto.LocalHello(proto.RoleNode, version.Version), proto.RolePlane)
 	if err != nil {
 		return 0, fmt.Errorf("hello: %w", err)
@@ -179,9 +204,12 @@ func handshake(ctx context.Context, conn *transport.Conn, cfg *Config, key ed255
 	if len(chal.Nonce) != gateway.NonceSize {
 		return 0, fmt.Errorf("%w: bad nonce", ErrBadPlane)
 	}
-	proof := gateway.Sign(key, time.Now(), func(ts int64) []byte {
-		return gateway.NodeProofPayload(chal.Nonce, cfg.NodeID, cfg.PlaneID, ts)
-	})
+	ts := time.Now().Unix()
+	sig, err := sign(chal.Nonce, ts)
+	if err != nil {
+		return 0, fmt.Errorf("signing proof: %w", err)
+	}
+	proof := gateway.Proof{Time: ts, Sig: sig}
 	var theirs gateway.Proof
 	if err := transport.Call(ctx, conn, 3, gateway.MethodProve, proof, &theirs); err != nil {
 		return 0, rejected(err)
@@ -206,7 +234,6 @@ func rejected(err error) error {
 // Session is one authenticated connection to the plane.
 type Session struct {
 	cfg     *Config
-	key     ed25519.PrivateKey
 	conn    *transport.Conn
 	version uint16
 	log     *slog.Logger
@@ -351,23 +378,32 @@ func (s *Session) Call(ctx context.Context, method string, params, result any) e
 // RotateKey replaces the node's key. The new key is written to a pending file
 // first and promoted only after the plane confirms, so an interruption at any
 // point leaves a key the plane accepts (see Client.Dial).
+//
+// It needs the key itself, so it uses the state directory directly and only
+// works where that is readable (as root, or for an unsupervised node).
 func (c *Client) RotateKey(ctx context.Context) (ed25519.PublicKey, error) {
 	newKey, err := keys.Generate()
 	if err != nil {
 		return nil, err
 	}
-	s, err := c.Dial(ctx)
+	local := *c
+	local.Keys = LocalKeys{State: c.State}
+	s, err := local.Dial(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer s.Close()
+	oldKey, err := c.State.LoadKey() // after Dial, which may have promoted a pending key
+	if err != nil {
+		return nil, err
+	}
 	newPub := keys.Public(newKey)
 	if err := keys.Save(c.State.pendingKeyPath(), newKey); err != nil {
 		return nil, err
 	}
 	req := gateway.RotateKey{
 		PublicKey: newPub,
-		Sig:       ed25519.Sign(s.key, gateway.RotatePayload(s.cfg.NodeID, s.cfg.PlaneID, newPub)),
+		Sig:       ed25519.Sign(oldKey, gateway.RotatePayload(s.cfg.NodeID, s.cfg.PlaneID, newPub)),
 	}
 	if err := s.Call(ctx, gateway.MethodRotateKey, req, nil); err != nil {
 		var pe *proto.Error

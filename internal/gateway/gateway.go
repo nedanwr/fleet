@@ -129,6 +129,11 @@ type Profile struct {
 	Shell    string `json:"shell,omitempty"`
 	Software string `json:"software,omitempty"`
 	Protocol uint16 `json:"protocol,omitempty"`
+	// RunAs is the user agent work runs as, and Elevation the node's
+	// elevate.exec setting (always, approve or off). Both are empty for a
+	// node running without a supervisor.
+	RunAs     string `json:"run_as,omitempty"`
+	Elevation string `json:"elevation,omitempty"`
 }
 
 // Domain-separation prefixes so a signature made for one purpose can never be
