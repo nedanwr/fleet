@@ -1,6 +1,7 @@
 // Command fleet-node runs on every machine in the fleet. It starts as a
 // root/SYSTEM supervisor and spawns an unprivileged worker that holds the
-// connection to the plane.
+// connection to the plane. Without root it can also run unsupervised, as the
+// current user ('fleet-node run').
 package main
 
 import (
@@ -8,14 +9,19 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/node"
+	"github.com/nedanwr/fleet/internal/supervisor"
 	"github.com/nedanwr/fleet/internal/version"
 )
 
@@ -26,11 +32,20 @@ Usage:
 
 Commands:
   pair        Pair this machine with a plane using a join token
-  run         Connect to the plane and stay connected
+  service     Install or uninstall the supervisor as a system service
+  supervise   Run the supervisor and its worker (what the service runs)
+  config      Show or change the run identity and elevation setting
+  elevate     Run a command as root/SYSTEM through the supervisor
+  approvals   List, approve or deny elevated commands awaiting approval
+  run         Connect to the plane directly, without a supervisor
   rotate-key  Replace this node's key, signed by the old one
-  status      Show this node's pairing and key
+  status      Show this node's pairing, key and supervisor
   version     Print build information
   help        Show this help
+
+Typical setup, as root or an elevated administrator:
+  fleet-node pair --token <token>
+  fleet-node service install
 
 Run 'fleet-node <command> -h' for a command's flags.
 `
@@ -51,6 +66,22 @@ func run(args []string) int {
 		err = pair(rest)
 	case "run":
 		err = runNode(rest)
+	case "supervise":
+		err = supervise(rest)
+	case "worker":
+		err = worker(rest)
+	case "service":
+		err = service(rest)
+	case "config":
+		err = config(rest)
+	case "elevate":
+		var code int
+		code, err = elevate(rest)
+		if err == nil {
+			return code
+		}
+	case "approvals":
+		err = approvals(rest)
 	case "rotate-key":
 		err = rotateKey(rest)
 	case "status":
@@ -67,6 +98,9 @@ func run(args []string) int {
 	}
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
+	}
+	if errors.Is(err, errUsage) {
+		return 2
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fleet-node %s: %v\n", cmd, err)
@@ -157,7 +191,262 @@ func status(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("node:   %s\nplane:  %s (%s)\nkey:    %s\nstate:  %s\n",
+	fmt.Printf("node:      %s\nplane:     %s (%s)\nkey:       %s\nstate:     %s\n",
 		cfg.NodeID, cfg.PlaneURL, cfg.PlaneID, keys.Fingerprint(keys.Public(key)), *state)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sc, err := supervisor.Dial(ctx, supervisor.SocketFromEnv())
+	if err != nil {
+		fmt.Println("supervisor: not running")
+		return nil
+	}
+	defer sc.Close()
+	sup, err := sc.Status(ctx)
+	if err != nil {
+		return err
+	}
+	w := "not running"
+	if sup.Worker.PID != 0 {
+		w = fmt.Sprintf("%s (pid %d, up %s)", sup.Worker.User, sup.Worker.PID, time.Since(sup.Worker.Since).Round(time.Second))
+	}
+	fmt.Printf("run as:    %s\nworker:    %s\nelevation: %s\n", sup.RunAs, w, sup.Elevation)
 	return nil
+}
+
+var errUsage = errors.New("usage")
+
+func socketFlag(fs *flag.FlagSet) *string {
+	return fs.String("socket", supervisor.SocketFromEnv(), "supervisor IPC `address`")
+}
+
+func supervise(args []string) error {
+	fs, state := flags("supervise")
+	socket := socketFlag(fs)
+	verbose := fs.Bool("verbose", false, "debug logging")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	log := logger(*verbose)
+	var out io.Writer = os.Stderr
+	if supervisor.IsService() {
+		// The Windows service manager discards stderr.
+		f, err := os.OpenFile(filepath.Join(*state, "fleet-node.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		out = f
+		log = slog.New(slog.NewTextHandler(f, nil))
+	}
+	s := &supervisor.Supervisor{State: node.State{Dir: *state}, Socket: *socket, Logger: log, Output: out}
+	if handled, err := supervisor.RunAsService(s.Run); handled {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return s.Run(ctx)
+}
+
+func worker(args []string) error {
+	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
+	socket := socketFlag(fs)
+	verbose := fs.Bool("verbose", false, "debug logging")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return supervisor.RunWorker(ctx, *socket, logger(*verbose).With("proc", "worker"))
+}
+
+func service(args []string) error {
+	fs, state := flags("service")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: fleet-node service install|uninstall [flags]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if len(args) == 0 {
+		fs.Usage()
+		return errUsage
+	}
+	action := args[0]
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if !node.Privileged() {
+		return errors.New("run this as root (an elevated administrator on Windows)")
+	}
+	switch action {
+	case "install":
+		if _, err := (node.State{Dir: *state}).LoadConfig(); err != nil {
+			return err
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		if exe, err = filepath.EvalSymlinks(exe); err != nil {
+			return err
+		}
+		if err := supervisor.InstallService(exe, *state); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Service %s installed and started. Check it with 'fleet-node status'.\n", supervisor.ServiceName)
+	case "uninstall":
+		if err := supervisor.UninstallService(); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Service %s removed.\n", supervisor.ServiceName)
+	default:
+		fs.Usage()
+		return errUsage
+	}
+	return nil
+}
+
+func config(args []string) error {
+	fs, state := flags("config")
+	socket := socketFlag(fs)
+	runAs := fs.String("run-as", "", "run agent work as `who`: fleet (a dedicated user, default), an existing user, or root")
+	allowRoot := fs.Bool("allow-root", false, "confirm --run-as root (no privilege separation)")
+	elevation := fs.String("elevation", "", "elevated commands: always, approve (each one) or off")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	set, err := supervisor.LoadSettings(*state)
+	if err != nil {
+		return err
+	}
+	if *runAs == "" && *elevation == "" {
+		fmt.Printf("run as:    %s\nelevation: %s\n", set.RunAs.Name(), set.Elevation)
+		return nil
+	}
+	if !node.Privileged() {
+		return errors.New("changing settings needs root (an elevated administrator on Windows)")
+	}
+	if *elevation != "" {
+		e, err := supervisor.ParseElevation(*elevation)
+		if err != nil {
+			return err
+		}
+		set.Elevation = e
+		if err := supervisor.SaveSettings(*state, set); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Elevation set to %s.\n", e)
+	}
+	if *runAs != "" {
+		r, err := supervisor.ParseRunAs(*runAs, *allowRoot)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		// A running supervisor validates the identity, saves it and
+		// restarts the worker; otherwise just save it for the next start.
+		if sc, err := supervisor.Dial(ctx, *socket); err == nil {
+			defer sc.Close()
+			if _, err := sc.SpawnWorker(ctx, supervisor.WorkerSpawn{AsUser: *runAs, AllowRoot: *allowRoot}); err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "Worker restarting as %s.\n", r.Name())
+			return nil
+		}
+		set.RunAs = r
+		if err := supervisor.SaveSettings(*state, set); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Run identity set to %s; it applies when the supervisor starts.\n", r.Name())
+	}
+	return nil
+}
+
+func elevate(args []string) (int, error) {
+	fs := flag.NewFlagSet("elevate", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: fleet-node elevate [flags] -- command [args...]\n\n"+
+			"Runs one command as root (SYSTEM on Windows) through the supervisor, subject to\n"+
+			"the node's elevation setting. No password is asked for.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	socket := socketFlag(fs)
+	cwd := fs.String("cwd", "", "working `directory` (absolute)")
+	timeout := fs.Duration("timeout", supervisor.DefaultElevateTimeout, "kill the command after this long")
+	reason := fs.String("reason", "", "why, shown to whoever approves it")
+	if err := fs.Parse(args); err != nil {
+		return 0, err
+	}
+	if fs.NArg() == 0 {
+		fs.Usage()
+		return 0, errUsage
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	sc, err := supervisor.Dial(ctx, *socket)
+	if err != nil {
+		return 0, err
+	}
+	defer sc.Close()
+	res, err := sc.Elevate(ctx, supervisor.ElevateExec{
+		Argv: fs.Args(), Cwd: *cwd, Timeout: timeout.Milliseconds(), Reason: *reason,
+	}, os.Stdout, os.Stderr)
+	if err != nil {
+		return 0, err
+	}
+	if res.TimedOut {
+		fmt.Fprintf(os.Stderr, "fleet-node elevate: timed out after %s\n", *timeout)
+	}
+	if res.ExitCode < 0 {
+		return 128, nil
+	}
+	return res.ExitCode, nil
+}
+
+func approvals(args []string) error {
+	fs := flag.NewFlagSet("approvals", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: fleet-node approvals [approve|deny <id>] [flags]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	socket := socketFlag(fs)
+	var action, id string
+	if len(args) > 0 && (args[0] == "approve" || args[0] == "deny") {
+		if len(args) < 2 {
+			fs.Usage()
+			return errUsage
+		}
+		action, id, args = args[0], args[1], args[2:]
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sc, err := supervisor.Dial(ctx, *socket)
+	if err != nil {
+		return err
+	}
+	defer sc.Close()
+	if action != "" {
+		if err := sc.Decide(ctx, id, action == "approve"); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Request %s %sd.\n", id, action)
+		return nil
+	}
+	list, err := sc.Pending(ctx)
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(os.Stderr, "No elevated commands are awaiting approval.")
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tWAITING\tFROM\tCOMMAND\tREASON")
+	for _, p := range list {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", p.ID, time.Since(p.Requested).Round(time.Second), p.Peer,
+			strings.Join(p.Argv, " "), p.Reason)
+	}
+	return tw.Flush()
 }
