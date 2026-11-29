@@ -13,14 +13,17 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
+	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/node"
+	"github.com/nedanwr/fleet/internal/runner"
 	"github.com/nedanwr/fleet/internal/supervisor"
 	"github.com/nedanwr/fleet/internal/version"
 )
@@ -70,6 +73,8 @@ func run(args []string) int {
 		err = supervise(rest)
 	case "worker":
 		err = worker(rest)
+	case runner.EnvDumpCommand: // run by wrapped commands; see package runner
+		return runner.EnvDump(rest)
 	case "service":
 		err = service(rest)
 	case "config":
@@ -157,7 +162,21 @@ func runNode(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	c := &node.Client{State: node.State{Dir: *state}, Logger: logger(*verbose)}
+	log := logger(*verbose)
+	// Unsupervised: agent work runs as the current user, and elevation is
+	// unavailable.
+	r := runner.New(runner.Options{Logger: log})
+	me := ""
+	if u, err := user.Current(); err == nil {
+		me = u.Username
+	}
+	c := &node.Client{State: node.State{Dir: *state}, Logger: log, Handler: r.Handle,
+		Profile: func() gateway.Profile {
+			p := node.CollectProfile()
+			r.Decorate(&p)
+			p.RunAs = me
+			return p
+		}}
 	return c.Run(ctx)
 }
 

@@ -7,13 +7,16 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
+	"github.com/nedanwr/fleet/internal/mcp"
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/version"
 	"github.com/nedanwr/fleet/web"
@@ -25,12 +28,21 @@ Usage:
   fleet-plane <command> [flags]
 
 Commands:
-  serve     Join the tailnet and accept node connections
-  token     Issue a one-time join token for a new node
-  nodes     List paired nodes and whether they are online
-  revoke    Revoke a node's key and drop its connection
-  version   Print build information
-  help      Show this help
+  serve      Join the tailnet and accept node connections
+  mcp        Serve MCP on stdin/stdout for a local agent (bridges to 'serve')
+  token      Issue a one-time join token for a new node
+  nodes      List paired nodes and whether they are online
+  note       Set a node's FLEET.md, the note agents read before acting
+  tag        Set a node's tags
+  audit      Show the audit log of agent tool calls
+  mcp-token  Create, list or revoke tokens for the tailnet MCP endpoint
+  revoke     Revoke a node's key and drop its connection
+  version    Print build information
+  help       Show this help
+
+Connect a local agent:
+  claude mcp add fleet -- fleet-plane mcp
+  codex mcp add fleet -- fleet-plane mcp
 
 Run 'fleet-plane <command> -h' for a command's flags.
 `
@@ -55,6 +67,16 @@ func run(args []string) int {
 		err = nodes(rest)
 	case "revoke":
 		err = revoke(rest)
+	case "mcp":
+		err = mcpStdio(rest)
+	case "note":
+		err = note(rest)
+	case "tag":
+		err = tag(rest)
+	case "audit":
+		err = audit(rest)
+	case "mcp-token":
+		err = mcpToken(rest)
 	case "version", "--version", "-v":
 		ui := "none"
 		if web.Built() {
@@ -94,8 +116,13 @@ func serve(args []string) error {
 	hostname := fs.String("hostname", "fleet", "machine name on the tailnet")
 	https := fs.Bool("https", false, "also serve HTTPS on :443 (requires HTTPS certificates enabled in the tailnet)")
 	verbose := fs.Bool("verbose", false, "debug logging, including tsnet")
+	outputLimit := fs.Int("output-limit", plane.DefaultOutputLimit, "trim tool output streams larger than this many `bytes` to head and tail")
+	retention := fs.Duration("output-retention", plane.DefaultOutputRetention, "keep full output of trimmed results this long")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *outputLimit < 1024 {
+		return fmt.Errorf("--output-limit must be at least 1024")
 	}
 	level := slog.LevelInfo
 	if *verbose {
@@ -106,6 +133,7 @@ func serve(args []string) error {
 	defer stop()
 	return plane.Serve(ctx, plane.ServeOptions{
 		StateDir: *state, Hostname: *hostname, HTTPS: *https, Verbose: *verbose, Logger: log,
+		OutputLimit: *outputLimit, OutputRetention: *retention,
 	})
 }
 
@@ -200,4 +228,210 @@ func revoke(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "Revoked %s. Its key is deleted and any live connection dropped.\n", fs.Arg(0))
 	return nil
+}
+
+func mcpStdio(args []string) error {
+	fs, state := flags("mcp", "")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: fleet-plane mcp [flags]\n\n"+
+			"Serves the Model Context Protocol on stdin and stdout, forwarding to the\n"+
+			"running 'fleet-plane serve' over its admin socket. Agents start it themselves:\n\n"+
+			"  claude mcp add fleet -- fleet-plane mcp\n"+
+			"  codex mcp add fleet -- fleet-plane mcp\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return mcp.Relay(ctx, os.Stdin, os.Stdout, plane.MCPBridge(plane.SocketPath(*state)))
+}
+
+func note(args []string) error {
+	fs, state := flags("note", "<node>")
+	file := fs.String("file", "", "read the note from this `file` (- for stdin)")
+	set := fs.String("set", "", "the note `text`")
+	clear := fs.Bool("clear", false, "remove the note")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return fmt.Errorf("expected one node")
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	var text string
+	switch {
+	case *clear:
+	case *set != "":
+		text = *set
+	case *file == "-":
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		text = string(b)
+	case *file != "":
+		b, err := os.ReadFile(*file)
+		if err != nil {
+			return err
+		}
+		text = string(b)
+	default:
+		list, err := ac.Nodes(ctx)
+		if err != nil {
+			return err
+		}
+		for _, n := range list {
+			if n.ID == fs.Arg(0) || strings.EqualFold(n.Hostname, fs.Arg(0)) {
+				if n.Note == "" {
+					fmt.Fprintf(os.Stderr, "%s has no FLEET.md. Set one with --set, --file or --clear.\n", n.Hostname)
+				}
+				fmt.Print(n.Note)
+				return nil
+			}
+		}
+		return fmt.Errorf("no node %q", fs.Arg(0))
+	}
+	if err := ac.SetNote(ctx, fs.Arg(0), text); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "FLEET.md for %s updated.\n", fs.Arg(0))
+	return nil
+}
+
+func tag(args []string) error {
+	fs, state := flags("tag", "<node> [tag...]")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		fs.Usage()
+		return fmt.Errorf("expected a node")
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	tags := fs.Args()[1:]
+	if err := ac.SetTags(ctx, fs.Arg(0), tags); err != nil {
+		return err
+	}
+	if len(tags) == 0 {
+		fmt.Fprintf(os.Stderr, "Tags cleared on %s.\n", fs.Arg(0))
+	} else {
+		fmt.Fprintf(os.Stderr, "Tags on %s: %s\n", fs.Arg(0), strings.Join(tags, ", "))
+	}
+	return nil
+}
+
+func audit(args []string) error {
+	fs, state := flags("audit", "")
+	node := fs.String("node", "", "only this `node` (hostname or ID)")
+	limit := fs.Int("n", 50, "show this many entries")
+	asJSON := fs.Bool("json", false, "print JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	list, err := ac.Audit(ctx, *node, *limit)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(list)
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(os.Stderr, "No tool calls recorded yet.")
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "TIME\tVIA\tTOOL\tNODE\tAS\tEXIT\tDURATION\tCOMMAND")
+	for i := len(list) - 1; i >= 0; i-- {
+		e := list[i]
+		exit := "-"
+		if e.ExitCode != nil {
+			exit = fmt.Sprint(*e.ExitCode)
+		}
+		if e.Error != "" {
+			exit = "error"
+		}
+		as := e.Identity
+		if e.Elevated {
+			as += " (elevated)"
+		}
+		cmd, _, more := strings.Cut(e.Command, "\n")
+		if more {
+			cmd += " …"
+		}
+		if len(cmd) > 80 {
+			cmd = cmd[:80] + "…"
+		}
+		if e.Error != "" {
+			cmd += "  [" + e.Error + "]"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", e.At.Local().Format("01-02 15:04:05"), e.Via,
+			strings.TrimPrefix(e.Tool, "fleet."), e.Hostname, as, exit, time.Duration(e.Duration)*time.Millisecond, cmd)
+	}
+	return tw.Flush()
+}
+
+func mcpToken(args []string) error {
+	fs, state := flags("mcp-token", "create <name> | list | revoke <id>")
+	if len(args) == 0 {
+		fs.Usage()
+		return fmt.Errorf("expected create, list or revoke")
+	}
+	action := args[0]
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	switch action {
+	case "create":
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: fleet-plane mcp-token create <name>")
+		}
+		res, err := ac.CreateMCPToken(ctx, fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		fmt.Println(res.Token)
+		fmt.Fprintf(os.Stderr, "\nToken %s (%s). It is shown only once. A remote agent on the tailnet connects\n"+
+			"to %s with the header:\n\n  Authorization: Bearer %s\n\n", res.ID, res.Name, res.URL, res.Token)
+		return nil
+	case "list":
+		list, err := ac.MCPTokens(ctx)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			fmt.Fprintln(os.Stderr, "No MCP tokens. Local agents need none ('fleet-plane mcp').")
+			return nil
+		}
+		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ID\tNAME\tCREATED\tLAST USED")
+		for _, t := range list {
+			used := "never"
+			if !t.LastUsed.IsZero() {
+				used = ago(t.LastUsed) + " ago"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", t.ID, t.Name, t.Created.Local().Format("2006-01-02"), used)
+		}
+		return tw.Flush()
+	case "revoke":
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: fleet-plane mcp-token revoke <id>")
+		}
+		if err := ac.RevokeMCPToken(ctx, fs.Arg(0)); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Token %s revoked.\n", fs.Arg(0))
+		return nil
+	}
+	return fmt.Errorf("unknown action %q; use create, list or revoke", action)
 }
