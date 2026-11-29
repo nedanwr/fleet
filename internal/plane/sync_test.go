@@ -133,7 +133,7 @@ func TestSyncSeveralNodes(t *testing.T) {
 	h.mustTool("fleet_sync", map[string]any{"source": src, "nodes": []string{"all"}}, "node-a: synced", "node-b: synced")
 }
 
-// TestSyncSpeed is the phase 4 gate: re-syncing a one-file change in a
+// TestSyncSpeed checks that re-syncing a one-file change in a
 // mid-size repository takes well under two seconds.
 func TestSyncSpeed(t *testing.T) {
 	if testing.Short() {

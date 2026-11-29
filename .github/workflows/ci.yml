@@ -60,7 +60,7 @@ jobs:
           include-hidden-files: true
           retention-days: 1
 
-  # Phase 0 gate: plane and node build for all 6 targets on every commit.
+  # Plane and node must build for all 6 targets on every commit.
   build:
     name: build (${{ matrix.goos }}/${{ matrix.goarch }})
     needs: web

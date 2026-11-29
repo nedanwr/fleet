@@ -1,7 +1,6 @@
 # Contributing to Fleet
 
-Fleet is pre-alpha. The design lives in [docs/design-spec.md](docs/design-spec.md);
-please open an issue before starting anything large.
+Fleet is pre-alpha. Please open an issue before starting anything large.
 
 ## Contributor License Agreement
 
