@@ -107,6 +107,11 @@ func InstallService(exe, stateDir string) error {
 	if err != nil {
 		return err
 	}
+	// Apply them when the service stops itself with an error too, which is
+	// how the supervisor restarts on an updated binary (see ErrRestart).
+	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
+		return err
+	}
 	return s.Start()
 }
 

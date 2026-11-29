@@ -461,7 +461,7 @@ func (c *Client) RotateKey(ctx context.Context) (ed25519.PublicKey, error) {
 		return nil, err
 	}
 	newPub := keys.Public(newKey)
-	if err := keys.Save(c.State.pendingKeyPath(), newKey); err != nil {
+	if err := keys.Save(c.State.PendingKeyPath(), newKey); err != nil {
 		return nil, err
 	}
 	req := gateway.RotateKey{
@@ -472,11 +472,11 @@ func (c *Client) RotateKey(ctx context.Context) (ed25519.PublicKey, error) {
 		var pe *proto.Error
 		if errors.As(err, &pe) {
 			// Definitely refused: the old key is still valid.
-			c.State.removePendingKey()
+			c.State.RemovePendingKey()
 		}
 		return nil, fmt.Errorf("plane refused rotation: %w", err)
 	}
-	if err := c.State.promotePendingKey(); err != nil {
+	if err := c.State.PromotePendingKey(); err != nil {
 		return nil, err
 	}
 	return newPub, nil

@@ -8,9 +8,8 @@ import (
 
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/ipc"
-	"github.com/nedanwr/fleet/internal/node"
+	"github.com/nedanwr/fleet/internal/nodestate"
 	"github.com/nedanwr/fleet/internal/proto"
-	"github.com/nedanwr/fleet/internal/runner"
 	"github.com/nedanwr/fleet/internal/version"
 )
 
@@ -91,6 +90,13 @@ func (c *Client) SetElevation(ctx context.Context, req gateway.SetElevation) (*S
 	return &res, c.call(ctx, MethodSetElevation, req, &res)
 }
 
+// Update installs a new node binary staged at req.Path; the supervisor
+// restarts on it shortly after replying.
+func (c *Client) Update(ctx context.Context, req NodeUpdate) (*gateway.UpdateResult, error) {
+	var res gateway.UpdateResult
+	return &res, c.call(ctx, MethodNodeUpdate, req, &res)
+}
+
 // SpawnWorker restarts the worker, optionally as a new run identity.
 func (c *Client) SpawnWorker(ctx context.Context, req WorkerSpawn) (*WorkerInfo, error) {
 	var res WorkerInfo
@@ -113,54 +119,26 @@ func (c *Client) SetGroups(ctx context.Context, req UserSetGroups) error {
 	return c.call(ctx, MethodUserSetGroups, req, nil)
 }
 
-// Keys returns a node.Keys that signs through the supervisor, for a worker
-// paired as cfg.
-func (c *Client) Keys(cfg *node.Config) node.Keys { return remoteKeys{c: c, cfg: cfg} }
-
-type remoteKeys struct {
-	c   *Client
-	cfg *node.Config
-}
-
-func (k remoteKeys) Config(context.Context) (*node.Config, error) { return k.cfg, nil }
-
-func (k remoteKeys) SignProof(ctx context.Context, nonce []byte, ts int64, pending bool) ([]byte, error) {
+// SignProof signs a live handshake challenge with the node key (or the
+// pending one), without the caller ever seeing it.
+func (c *Client) SignProof(ctx context.Context, req SignProof) ([]byte, error) {
 	var res Signature
-	err := k.c.call(ctx, MethodSignProof, SignProof{Nonce: nonce, Time: ts, Pending: pending}, &res)
+	err := c.call(ctx, MethodSignProof, req, &res)
 	var pe *proto.Error
 	if errors.As(err, &pe) && pe.Code == proto.CodeNotFound {
-		return nil, node.ErrNoPendingKey
+		return nil, nodestate.ErrNoPendingKey
 	}
 	return res.Sig, err
 }
 
-func (k remoteKeys) HasPendingKey(ctx context.Context) (bool, error) {
+// HasPendingKey reports whether an interrupted rotation left a key.
+func (c *Client) HasPendingKey(ctx context.Context) (bool, error) {
 	var res HasPending
-	err := k.c.call(ctx, MethodHasPendingKey, nil, &res)
+	err := c.call(ctx, MethodHasPendingKey, nil, &res)
 	return res.Pending, err
 }
 
-func (k remoteKeys) PromotePendingKey(ctx context.Context) error {
-	return k.c.call(ctx, MethodPromoteKey, nil, nil)
-}
-
-// Elevator returns a runner.Elevator that runs commands through the
-// supervisor's elevate.exec.
-func (c *Client) Elevator() runner.Elevator { return elevator{c} }
-
-type elevator struct{ c *Client }
-
-func (e elevator) Elevate(ctx context.Context, req runner.ElevateRequest, stdout, stderr io.Writer) (int, bool, error) {
-	reason := req.Reason
-	if len(reason) > 1000 {
-		reason = reason[:1000]
-	}
-	res, err := e.c.Elevate(ctx, ElevateExec{
-		Argv: req.Argv, Cwd: req.Cwd, Env: req.Env,
-		Timeout: min(req.Timeout, MaxElevateTimeout).Milliseconds(), Reason: reason,
-	}, stdout, stderr)
-	if err != nil {
-		return -1, false, err
-	}
-	return res.ExitCode, res.TimedOut, nil
+// PromoteKey makes the pending key current.
+func (c *Client) PromoteKey(ctx context.Context) error {
+	return c.call(ctx, MethodPromoteKey, nil, nil)
 }

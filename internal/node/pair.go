@@ -43,7 +43,7 @@ func NormalizeURL(s string) (string, error) {
 // already paired state directory is refused; remove it first.
 func Pair(ctx context.Context, st State, planeURL, token string, hc *http.Client) (*Config, error) {
 	if _, err := st.LoadConfig(); err == nil {
-		return nil, fmt.Errorf("already paired (%s); remove it to pair again", st.configPath())
+		return nil, fmt.Errorf("already paired (%s); remove it to pair again", st.ConfigPath())
 	} else if !errors.Is(err, ErrNotPaired) {
 		return nil, err
 	}
@@ -100,7 +100,7 @@ func Pair(ctx context.Context, st State, planeURL, token string, hc *http.Client
 		return nil, errors.New("plane ID does not match its public key")
 	}
 	cfg := &Config{NodeID: pr.NodeID, PlaneID: pr.PlaneID, PlaneURL: base, PlanePublicKey: planePub}
-	if err := st.saveConfig(cfg); err != nil {
+	if err := st.SaveConfig(cfg); err != nil {
 		return nil, err
 	}
 	return cfg, nil

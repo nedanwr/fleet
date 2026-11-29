@@ -38,8 +38,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
-
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/proto"
 )
@@ -74,10 +72,12 @@ const (
 )
 
 // WebSocket close codes the plane uses to end an authenticated session.
+// Untyped, so this package does not depend on the WebSocket library (the
+// supervisor imports it).
 const (
-	CloseRevoked  websocket.StatusCode = 4001 // node key deleted
-	CloseReplaced websocket.StatusCode = 4002 // a newer connection for the same node authenticated
-	CloseShutdown websocket.StatusCode = 4003 // plane is stopping
+	CloseRevoked  = 4001 // node key deleted
+	CloseReplaced = 4002 // a newer connection for the same node authenticated
+	CloseShutdown = 4003 // plane is stopping
 )
 
 // PairRequest is the body of a POST to PairPath.

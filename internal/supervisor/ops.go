@@ -24,14 +24,26 @@
 //	key.promote       worker   make that key current once the plane accepts it
 //	supervisor.status worker   identity, worker and setting, for diagnostics
 //	settings.set_elevation worker  change the elevation setting, if signed by the plane
-//	node.update       admin    not yet implemented
-//	service.install   admin    not yet implemented over IPC; use the CLI
+//	node.update       worker   replace the node binary and restart, if signed by the plane
+//	service.install   admin    not available over IPC; use the CLI
 //
-// settings.set_elevation is the one worker method that changes a setting. A
-// worker caller must present a request signed with the plane key pinned at
-// pairing (the dashboard's), so an agent command cannot loosen the setting
-// by calling the supervisor itself, and it is refused while an admin has
-// locked the setting locally. Admins need no signature.
+// settings.set_elevation and node.update are the worker methods that change
+// the node. A worker caller must present a request signed with the plane key
+// pinned at pairing (the dashboard's), so an agent command cannot loosen the
+// setting or swap the binary by calling the supervisor itself. A locked
+// elevation setting refuses changes from the plane. An update must also be
+// signed by the release key built into the running binary, unless the
+// elevation setting is "always" (the plane can then run anything as root
+// anyway); it must match the hash the plane signed, must run, and may not
+// downgrade a release. Admins need no plane signature.
+//
+// # Input validation
+//
+// Every request is decoded into a typed struct and checked before use: user
+// and group names against the platform's rules, paths for being absolute,
+// argv and environment for NUL bytes and size, timeouts for range. Nothing
+// is passed to a shell. The package deliberately imports nothing that
+// speaks to the network (enforced by TestDependencies).
 //
 // "admin" is root, SYSTEM or an elevated administrator. "worker" is any
 // process running as the run identity (agent commands included, which is
@@ -40,6 +52,7 @@
 package supervisor
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -47,7 +60,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nedanwr/fleet/internal/node"
+	"github.com/nedanwr/fleet/internal/nodestate"
 )
 
 // Method names.
@@ -86,7 +99,6 @@ var required = map[string]level{
 	MethodWorkerSpawn:    levelAdmin,
 	MethodElevatePending: levelAdmin,
 	MethodElevateDecide:  levelAdmin,
-	MethodNodeUpdate:     levelAdmin,
 	MethodServiceInstall: levelAdmin,
 	MethodElevateExec:    levelWorker,
 	MethodWorkerInit:     levelWorker,
@@ -95,6 +107,7 @@ var required = map[string]level{
 	MethodPromoteKey:     levelWorker,
 	MethodStatus:         levelWorker,
 	MethodSetElevation:   levelWorker,
+	MethodNodeUpdate:     levelWorker,
 }
 
 // UserCreate asks for a local user. Home is optional; the platform default
@@ -163,6 +176,8 @@ const (
 	DefaultElevateTimeout = 10 * time.Minute
 	MaxElevateTimeout     = 24 * time.Hour
 	DefaultApprovalWait   = 5 * time.Minute
+	// MaxPending bounds the elevation requests held for approval at once.
+	MaxPending = 32
 )
 
 // Pending is an elevation request awaiting approval.
@@ -183,12 +198,12 @@ type Decide struct {
 
 // WorkerInit is what the worker needs to connect to the plane.
 type WorkerInit struct {
-	Config    node.Config `json:"config"`
-	RunAs     string      `json:"run_as"`
-	Elevation Elevation   `json:"elevation"`
+	Config    nodestate.Config `json:"config"`
+	RunAs     string           `json:"run_as"`
+	Elevation Elevation        `json:"elevation"`
 }
 
-// SignProof asks for a handshake signature; see node.Keys.
+// SignProof asks for a handshake signature; see node.Keys in package node.
 type SignProof struct {
 	Nonce   []byte `json:"nonce"`
 	Time    int64  `json:"ts"`
@@ -234,7 +249,28 @@ func ValidUserName(name string) error {
 	return nil
 }
 
+// validHome checks a home directory asked for in user.create: empty (the
+// platform default) or a clean absolute path at least two levels deep, so it
+// can never be / or a top-level system directory.
+func validHome(home string) error {
+	if home == "" {
+		return nil
+	}
+	clean := filepath.Clean(home)
+	vol := filepath.VolumeName(clean)
+	depth := strings.Count(strings.Trim(filepath.ToSlash(clean[len(vol):]), "/"), "/") + 1
+	if !filepath.IsAbs(home) || clean != home || strings.ContainsRune(home, 0) || len(home) > 1024 || depth < 2 {
+		return fmt.Errorf("invalid home directory %q: it must be a clean absolute path at least two levels deep", home)
+	}
+	return nil
+}
+
+var approvalIDRE = regexp.MustCompile(`^[0-9a-f]{8}$`)
+
 func validGroups(groups []string) error {
+	if len(groups) > 64 {
+		return errors.New("too many groups")
+	}
 	for _, g := range groups {
 		if !groupRE.MatchString(g) || strings.TrimSpace(g) != g {
 			return fmt.Errorf("invalid group name %q", g)
@@ -243,16 +279,23 @@ func validGroups(groups []string) error {
 	return nil
 }
 
+// maxArgs bounds argv and the environment of an elevated command. (The IPC
+// frame limit bounds their total size.)
+const maxArgs = 4096
+
 func (r *ElevateExec) validate() error {
 	if len(r.Argv) == 0 || r.Argv[0] == "" {
 		return fmt.Errorf("argv is empty")
+	}
+	if len(r.Argv) > maxArgs || len(r.Env) > maxArgs {
+		return fmt.Errorf("at most %d arguments and %d environment variables", maxArgs, maxArgs)
 	}
 	for _, a := range r.Argv {
 		if strings.ContainsRune(a, 0) {
 			return fmt.Errorf("argv contains a NUL byte")
 		}
 	}
-	if r.Cwd != "" && !filepath.IsAbs(r.Cwd) {
+	if r.Cwd != "" && (!filepath.IsAbs(r.Cwd) || strings.ContainsRune(r.Cwd, 0)) {
 		return fmt.Errorf("cwd %q is not absolute", r.Cwd)
 	}
 	for k, v := range r.Env {

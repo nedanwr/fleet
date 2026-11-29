@@ -242,6 +242,9 @@ type NodeStatus struct {
 	Profile      json.RawMessage `json:"profile,omitempty"`
 	Tags         []string        `json:"tags,omitempty"`
 	Note         string          `json:"note,omitempty"` // FLEET.md
+	// UpdateAvailable means the node runs a different (or, for releases,
+	// older) version than the plane; see UpdateNode.
+	UpdateAvailable bool `json:"update_available,omitempty"`
 }
 
 // Nodes lists every paired node with its online status.
@@ -250,6 +253,7 @@ func (p *Plane) Nodes(ctx context.Context) ([]NodeStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	localID := p.LocalNodeID()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]NodeStatus, 0, len(nodes))
@@ -262,6 +266,12 @@ func (p *Plane) Nodes(ctx context.Context) ([]NodeStatus, error) {
 		}
 		if s := p.sessions[n.ID]; s != nil {
 			st.Online, st.Since = true, s.since
+		}
+		var prof struct {
+			Software string `json:"software"`
+		}
+		if json.Unmarshal(n.Profile, &prof) == nil && n.ID != localID {
+			st.UpdateAvailable = UpdateAvailable(prof.Software)
 		}
 		out = append(out, st)
 	}

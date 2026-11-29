@@ -101,3 +101,36 @@ func TestSignedElevation(t *testing.T) {
 		t.Fatal("request accepted under the wrong key")
 	}
 }
+
+func TestSignedUpdate(t *testing.T) {
+	k, _ := keys.Generate()
+	pub := keys.Public(k)
+	now := time.Now()
+	sha := "ab" + string(bytes.Repeat([]byte("0"), 62))
+	u := SignUpdate(k, "p-a", "n-b", sha, 1234, "v0.1.0", now)
+	if err := VerifyUpdate(pub, "p-a", "n-b", u, now); err != nil {
+		t.Fatalf("valid update rejected: %v", err)
+	}
+	if err := VerifyUpdate(pub, "p-a", "n-c", u, now); err == nil {
+		t.Fatal("update for another node accepted")
+	}
+	for name, change := range map[string]func(*NodeUpdate){
+		"hash":    func(u *NodeUpdate) { u.SHA256 = "cd" + sha[2:] },
+		"size":    func(u *NodeUpdate) { u.Size++ },
+		"version": func(u *NodeUpdate) { u.Version = "v0.0.9" },
+	} {
+		forged := u
+		change(&forged)
+		if err := VerifyUpdate(pub, "p-a", "n-b", forged, now); err == nil {
+			t.Errorf("changed %s accepted", name)
+		}
+	}
+	if err := VerifyUpdate(pub, "p-a", "n-b", u, now.Add(2*ClockSkew)); err == nil {
+		t.Fatal("stale update accepted")
+	}
+	// An elevation signature never passes as an update one.
+	e := SignElevation(k, "p-a", "n-b", "always", now)
+	if err := VerifyUpdate(pub, "p-a", "n-b", NodeUpdate{NodeID: "n-b", Nonce: e.Nonce, Time: e.Time, Sig: e.Sig}, now); err == nil {
+		t.Fatal("elevation signature accepted as an update")
+	}
+}

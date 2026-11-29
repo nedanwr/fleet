@@ -1,6 +1,6 @@
 //go:build !windows
 
-package node
+package nodestate
 
 import (
 	"fmt"

@@ -167,6 +167,19 @@ func (p *Plane) AdminHandler() http.Handler {
 		}
 		writeJSON(w, http.StatusOK, res)
 	})
+	mux.HandleFunc("POST /admin/nodes/{id}/update", func(w http.ResponseWriter, r *http.Request) {
+		res, err := p.UpdateNode(r.Context(), r.PathValue("id"))
+		if err != nil {
+			msg := err.Error()
+			var pe *proto.Error
+			if errors.As(err, &pe) {
+				msg = pe.Message
+			}
+			httpError(w, protoStatus(err), msg)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
 	mux.HandleFunc("GET /admin/audit", func(w http.ResponseWriter, r *http.Request) {
 		q := store.AuditQuery{}
 		if ref := r.URL.Query().Get("node"); ref != "" {
@@ -458,6 +471,18 @@ func (c *AdminClient) SetElevation(ctx context.Context, node, elevation string) 
 	var res gateway.ElevationResult
 	err := c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/elevation",
 		map[string]string{"elevation": elevation}, &res)
+	return res, err
+}
+
+// UpdateNode installs the plane's node binary on a node, which restarts on
+// it. The transfer can outlast the client's usual timeout, so only ctx
+// bounds it.
+func (c *AdminClient) UpdateNode(ctx context.Context, node string) (gateway.UpdateResult, error) {
+	var res gateway.UpdateResult
+	hc := *c.http
+	hc.Timeout = 0
+	long := AdminClient{http: &hc}
+	err := long.do(ctx, http.MethodPost, "/admin/nodes/"+url.PathEscape(node)+"/update", nil, &res)
 	return res, err
 }
 

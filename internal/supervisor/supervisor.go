@@ -17,7 +17,7 @@ import (
 
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/ipc"
-	"github.com/nedanwr/fleet/internal/node"
+	"github.com/nedanwr/fleet/internal/nodestate"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/version"
 )
@@ -53,13 +53,16 @@ var errReload = errors.New("reload")
 
 // Supervisor is the privileged half of a node.
 type Supervisor struct {
-	State  node.State
+	State  nodestate.State
 	Socket string       // defaults to DefaultSocket()
 	Logger *slog.Logger // defaults to slog.Default()
 	// Output receives the worker's stdout and stderr. Defaults to os.Stderr.
 	Output io.Writer
 	// Exe is the binary started as the worker. Defaults to os.Executable().
 	Exe string
+	// Binary is the installed binary node.update replaces. Defaults to the
+	// running executable.
+	Binary string
 	// ApprovalWait bounds how long an elevated command waits for approval
 	// when the setting is "approve". Defaults to DefaultApprovalWait.
 	ApprovalWait time.Duration
@@ -74,7 +77,10 @@ type Supervisor struct {
 	worker    WorkerInfo
 	reload    func()
 	approvals map[string]*approval
-	nonces    gateway.NonceCache // signed setting changes
+	nonces    gateway.NonceCache // signed setting changes and updates
+
+	updating   bool // node.update in progress, or done and awaiting restart
+	restarting bool // node.update installed a binary; Run returns ErrRestart
 }
 
 func (s *Supervisor) log() *slog.Logger {
@@ -95,7 +101,7 @@ func (s *Supervisor) socket() string {
 // (creating the fleet user if needed), listens for IPC, and keeps a worker
 // running as that identity, restarting it with backoff if it exits.
 func (s *Supervisor) Run(ctx context.Context) error {
-	if node.Privileged() {
+	if nodestate.Privileged() {
 		if err := s.State.Secure(); err != nil {
 			return fmt.Errorf("securing %s: %w", s.State.Dir, err)
 		}
@@ -110,6 +116,12 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 		err = s.runOnce(ctx, set)
 		if errors.Is(err, errReload) {
+			s.mu.Lock()
+			restarting := s.restarting
+			s.mu.Unlock()
+			if restarting {
+				return ErrRestart
+			}
 			s.log().Info("reloading with new settings")
 			continue
 		}
@@ -123,14 +135,14 @@ func (s *Supervisor) runOnce(ctx context.Context, set Settings) error {
 	if err != nil {
 		return err
 	}
-	if !id.Root && !node.Privileged() {
+	if !id.Root && !nodestate.Privileged() {
 		return fmt.Errorf("the supervisor must run as root (Administrator on Windows) to start the worker as %s", id.Name)
 	}
 	access := ipc.Access{GID: -1}
 	if runtime.GOOS == "windows" {
 		// SYSTEM and Administrators always have access; grant the worker's
 		// user too, unless it is SYSTEM (or, unprivileged, ourselves).
-		if !id.Root || !node.Privileged() {
+		if !id.Root || !nodestate.Privileged() {
 			access.SID = id.UID
 		}
 	} else if gid, err := strconv.Atoi(id.GID); err == nil {
@@ -321,6 +333,9 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 		if err := ValidUserName(req.Name); err != nil {
 			return nil, badRequest(err)
 		}
+		if err := validHome(req.Home); err != nil {
+			return nil, badRequest(err)
+		}
 		created, err := createUser(req.Name, req.Home)
 		if err != nil {
 			return nil, err
@@ -395,6 +410,9 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 		if err := call.Decode(&req); err != nil {
 			return nil, err
 		}
+		if !approvalIDRE.MatchString(req.ID) {
+			return nil, badRequest(fmt.Errorf("invalid request id %q", req.ID))
+		}
 		return nil, s.decide(req, call.Peer)
 
 	case MethodWorkerInit:
@@ -415,7 +433,7 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 			return nil, err
 		}
 		sig, err := s.State.SignProof(cfg, req.Nonce, req.Time, req.Pending)
-		if errors.Is(err, node.ErrNoPendingKey) {
+		if errors.Is(err, nodestate.ErrNoPendingKey) {
 			return nil, &proto.Error{Code: proto.CodeNotFound, Message: err.Error()}
 		} else if err != nil {
 			return nil, badRequest(err)
@@ -423,11 +441,11 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 		return Signature{Sig: sig}, nil
 
 	case MethodHasPendingKey:
-		ok, err := node.LocalKeys{State: s.State}.HasPendingKey(ctx)
+		ok, err := nodestate.LocalKeys{State: s.State}.HasPendingKey(ctx)
 		return HasPending{Pending: ok}, err
 
 	case MethodPromoteKey:
-		if err := (node.LocalKeys{State: s.State}).PromotePendingKey(ctx); err != nil {
+		if err := (nodestate.LocalKeys{State: s.State}).PromotePendingKey(ctx); err != nil {
 			return nil, err
 		}
 		s.log().Info("promoted the key left by an interrupted rotation")
@@ -444,7 +462,11 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 		return s.setElevation(call, req)
 
 	case MethodNodeUpdate:
-		return nil, proto.Errorf(proto.CodeUnsupported, "node.update is not implemented yet")
+		var req NodeUpdate
+		if err := call.Decode(&req); err != nil {
+			return nil, err
+		}
+		return s.update(ctx, call, req)
 	case MethodServiceInstall:
 		return nil, proto.Errorf(proto.CodeUnsupported, "use `fleet-node service install` as an administrator")
 	}

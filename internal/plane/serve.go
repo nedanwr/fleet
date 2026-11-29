@@ -129,7 +129,7 @@ func Serve(ctx context.Context, o ServeOptions) error {
 	}
 	p := New(Config{Store: st, Key: key, Identity: TailscaleIdentity{lc}, Logger: log, URL: url,
 		OutputLimit: o.OutputLimit, OutputRetention: o.OutputRetention, VaultKey: vaultKey,
-		Binaries: Binaries{Dirs: bins}, Devices: tailnetDevices(lc)})
+		Binaries: Binaries{Dirs: bins, Cache: filepath.Join(o.StateDir, "bin")}, Devices: tailnetDevices(lc)})
 	defer p.Close()
 
 	listeners := map[string]net.Listener{}

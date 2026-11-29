@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -41,6 +42,10 @@ type Binaries struct {
 	// <os>_<arch>/fleet-node[.exe] (the layout of 'make build-all'), and,
 	// for this machine's own platform, fleet-node[.exe].
 	Dirs []string
+	// Cache is where a release build of the plane keeps node binaries it
+	// fetched from its own GitHub release, to update nodes with; searched
+	// after Dirs. Empty disables fetching.
+	Cache string
 }
 
 // DefaultBinaryDirs are searched when no directory is configured: next to
@@ -72,7 +77,11 @@ func (b Binaries) Find(goos, goarch string) (string, error) {
 	if goos == runtime.GOOS && goarch == runtime.GOARCH {
 		names = append(names, "fleet-node"+ext)
 	}
-	for _, d := range b.Dirs {
+	dirs := b.Dirs
+	if b.Cache != "" {
+		dirs = append(slices.Clip(dirs), b.Cache)
+	}
+	for _, d := range dirs {
 		for _, n := range names {
 			p := filepath.Join(d, n)
 			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {

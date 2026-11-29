@@ -96,6 +96,10 @@ func (s *Supervisor) awaitApproval(ctx context.Context, peer ipc.Peer, req *Elev
 	if s.approvals == nil {
 		s.approvals = map[string]*approval{}
 	}
+	if len(s.approvals) >= MaxPending {
+		s.mu.Unlock()
+		return proto.Errorf(proto.CodeUnavailable, "%d elevated commands are already awaiting approval", MaxPending)
+	}
 	s.approvals[a.ID] = a
 	s.mu.Unlock()
 	defer func() {

@@ -1,4 +1,4 @@
-package node
+package nodestate
 
 import (
 	"context"
@@ -14,23 +14,8 @@ import (
 // ErrNoPendingKey means no key rotation was left half-done.
 var ErrNoPendingKey = errors.New("no pending key")
 
-// Keys gives a Client the node's pairing record and proves possession of the
-// node key without handing the key over.
-type Keys interface {
-	// Config returns the pairing record.
-	Config(ctx context.Context) (*Config, error)
-	// SignProof signs gateway.NodeProofPayload for the plane's nonce at ts,
-	// with the current key or, if pending, with the key left by an
-	// interrupted rotation (ErrNoPendingKey if there is none).
-	SignProof(ctx context.Context, nonce []byte, ts int64, pending bool) ([]byte, error)
-	// HasPendingKey reports whether an interrupted rotation left a key.
-	HasPendingKey(ctx context.Context) (bool, error)
-	// PromotePendingKey makes the pending key current, once the plane has
-	// accepted it.
-	PromotePendingKey(ctx context.Context) error
-}
-
-// LocalKeys reads the key files in a state directory directly.
+// LocalKeys reads the key files in a state directory directly. It
+// implements node.Keys.
 type LocalKeys struct {
 	State State
 }
@@ -46,14 +31,14 @@ func (k LocalKeys) SignProof(_ context.Context, nonce []byte, ts int64, pending 
 }
 
 func (k LocalKeys) HasPendingKey(context.Context) (bool, error) {
-	_, err := os.Stat(k.State.pendingKeyPath())
+	_, err := os.Stat(k.State.PendingKeyPath())
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
-func (k LocalKeys) PromotePendingKey(context.Context) error { return k.State.promotePendingKey() }
+func (k LocalKeys) PromotePendingKey(context.Context) error { return k.State.PromotePendingKey() }
 
 // SignProof signs a handshake proof for cfg with the state directory's
 // current or pending key. It refuses nonces of the wrong size and timestamps
@@ -71,7 +56,7 @@ func (s State) SignProof(cfg *Config, nonce []byte, ts int64, pending bool) ([]b
 		err error
 	)
 	if pending {
-		key, err = s.loadPendingKey()
+		key, err = s.LoadPendingKey()
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, ErrNoPendingKey
 		}

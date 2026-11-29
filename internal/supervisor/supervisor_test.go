@@ -34,9 +34,16 @@ const helperEnv = "FLEET_TEST_HELPER"
 // TestMain lets the test binary stand in for the worker and for commands run
 // through elevate.exec.
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "version" {
+		// Probed as the binary of a node.update.
+		fmt.Println("fleet-node test")
+		os.Exit(0)
+	}
 	switch os.Getenv(helperEnv) {
 	case "worker":
-		err := RunWorker(context.Background(), os.Getenv(SocketEnv), slog.New(slog.NewTextHandler(os.Stderr, nil)))
+		// Set by worker_test.go, in the external test package: package
+		// worker imports this one.
+		err := runTestWorker(context.Background(), os.Getenv(SocketEnv), slog.New(slog.NewTextHandler(os.Stderr, nil)))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "worker:", err)
 			os.Exit(1)
@@ -181,6 +188,16 @@ func TestValidation(t *testing.T) {
 			t.Errorf("validate(%+v) accepted", bad)
 		}
 	}
+	for _, bad := range []string{"relative/home", "/", "/var", "/var/../etc/x", "/home/a/"} {
+		if validHome(filepath.FromSlash(bad)) == nil && runtime.GOOS != "windows" {
+			t.Errorf("validHome(%q) accepted", bad)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err := validHome("/var/lib/fleet"); err != nil {
+			t.Error(err)
+		}
+	}
 	if err := validGroups([]string{"wheel", "docker", "Remote Desktop Users"}); err != nil {
 		t.Error(err)
 	}
@@ -215,8 +232,14 @@ func TestPermissions(t *testing.T) {
 	if err := c.call(ctx, MethodUserCreate, UserCreate{Name: "-oops"}, nil); code(err) != proto.CodeBadRequest {
 		t.Errorf("bad user name: %v", err)
 	}
-	if err := c.call(ctx, MethodNodeUpdate, nil, nil); code(err) != proto.CodeUnsupported {
-		t.Errorf("node.update: %v", err)
+	if err := c.call(ctx, MethodUserCreate, UserCreate{Name: "x", Home: "/"}, nil); code(err) != proto.CodeBadRequest {
+		t.Errorf("home /: %v", err)
+	}
+	if err := c.call(ctx, MethodElevateDecide, Decide{ID: "../x"}, nil); code(err) != proto.CodeBadRequest {
+		t.Errorf("bad approval id: %v", err)
+	}
+	if err := c.call(ctx, MethodNodeUpdate, NodeUpdate{Path: "relative"}, nil); code(err) != proto.CodeBadRequest {
+		t.Errorf("node.update with a relative path: %v", err)
 	}
 }
 
@@ -409,6 +432,7 @@ func TestSupervisedWorker(t *testing.T) {
 		Logger:   quiet(),
 		Output:   io.Discard,
 		Exe:      os.Args[0],
+		Binary:   filepath.Join(t.TempDir(), "fleet-node"),
 		classify: func(ipc.Peer) level { return levelAdmin },
 		extraEnv: []string{helperEnv + "=worker", "HOME=" + home, "USERPROFILE=" + home},
 	}
@@ -475,6 +499,29 @@ func TestSupervisedWorker(t *testing.T) {
 		return err == nil && after.Worker.PID != 0 && after.Worker.PID != before.Worker.PID
 	})
 	waitFor(t, "worker to reconnect", func() bool { return p.Online(cfg.NodeID) })
+
+	// node.update installs the binary, then ends Run with ErrRestart so the
+	// caller starts the new one.
+	c3, err := Dial(ctx, s.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	if _, err := c3.Update(ctx, NodeUpdate{Path: os.Args[0], AllowUnsigned: true}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-runErr:
+		if !errors.Is(err, ErrRestart) {
+			t.Fatalf("Run after update = %v, want ErrRestart", err)
+		}
+		runErr <- nil
+	case <-time.After(15 * time.Second):
+		t.Fatal("supervisor did not restart after the update")
+	}
+	if _, err := os.Stat(s.Binary); err != nil {
+		t.Errorf("binary not installed: %v", err)
+	}
 }
 
 func TestSetElevation(t *testing.T) {
