@@ -2,7 +2,9 @@
 
 Fleet gives the coding agent you already use (Claude Code, Codex, Cursor) hands on your other machines. The agent stays on your main machine with its one login; each remote machine runs only a small Fleet node, reachable over your Tailscale tailnet.
 
-> **Status:** pre-alpha, tracking toward beta.1. Agents can operate paired machines over MCP, sync projects to them and use vault secrets; machines join in one step from the dashboard.
+> **Status:** beta.1 release candidate. Agents can operate paired machines over MCP, sync projects to them and use vault secrets; machines join in one step from the dashboard and update from it.
+
+**Setting Fleet up with an agent?** Point it at [FLEET_SETUP.md](FLEET_SETUP.md); it walks through the whole install and checks each step.
 
 ## Why
 
@@ -47,6 +49,20 @@ Store a secret a node's commands may use without the agent ever seeing it; agent
 ```sh
 fleet-plane secret set prod-db --node vps1   # value read from stdin, never the command line
 ```
+
+## Updates and signed releases
+
+Release binaries are signed: each GitHub release carries `manifest.json` (every binary's SHA-256 under the release version), its Ed25519 signature `manifest.json.sig`, and `SHA256SUMS`. Release builds embed the public key, and a node only installs an update the release key signed, for a version no older than its own. Verify a download by hand with `shasum -a 256 -c SHA256SUMS --ignore-missing`.
+
+Update nodes from a machine's dashboard page, or:
+
+```sh
+fleet-plane update --all      # or name nodes
+```
+
+The plane streams its node binary for each machine's platform (from `--node-binaries`, or fetched once from its own release) with an order signed by the plane's key. The node's supervisor checks that signature, the release signature and the hash, makes sure the binary runs, installs it and restarts. A development build without a release signature is accepted only where the node's elevation setting is `always`, since the plane can already run anything as root there; an admin on the node can also run `fleet-node update <binary>`. To update the plane, replace `fleet-plane` and restart it.
+
+Maintainers cut a release by pushing a version tag; the release workflow builds, signs (`cmd/fleet-release`) and publishes it. `make release` does the same locally.
 
 ## License
 
