@@ -11,7 +11,8 @@ import {
   McpToken,
   McpTokenCreated,
   NodeStatus,
-  PlaneInfo
+  PlaneInfo,
+  UpdateResult
 } from "../domain/Fleet.ts"
 
 // All the dashboard's I/O goes through the plane's admin API, which the
@@ -27,6 +28,7 @@ export class FleetApi extends Context.Service<FleetApi, {
   setNote(id: string, note: string): Effect.Effect<void, ApiError>
   setTags(id: string, tags: ReadonlyArray<string>): Effect.Effect<void, ApiError>
   setElevation(id: string, elevation: string): Effect.Effect<ElevationResult, ApiError>
+  updateNode(id: string): Effect.Effect<UpdateResult, ApiError>
   revoke(id: string): Effect.Effect<void, ApiError>
   readonly issueToken: Effect.Effect<JoinToken, ApiError>
   startInstall(req: InstallRequest): Effect.Effect<InstallJob, ApiError>
@@ -87,6 +89,7 @@ export class FleetApi extends Context.Service<FleetApi, {
         setTags: (id, tags) => send(withBody("put", `${node(id)}/tags`, { tags })).pipe(Effect.asVoid),
         setElevation: (id, elevation) =>
           send(withBody("put", `${node(id)}/elevation`, { elevation })).pipe(Effect.flatMap(decode(ElevationResult))),
+        updateNode: (id) => send(withBody("post", `${node(id)}/update`, {})).pipe(Effect.flatMap(decode(UpdateResult))),
         revoke: (id) => send(HttpClientRequest.delete(node(id))).pipe(Effect.asVoid),
         issueToken: send(withBody("post", "/admin/tokens", {})).pipe(Effect.flatMap(decode(JoinToken))),
         startInstall: (req) => send(withBody("post", "/admin/installs", req)).pipe(Effect.flatMap(decode(InstallJob))),

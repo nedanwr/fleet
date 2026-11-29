@@ -30,7 +30,8 @@ export const MachinesPageNoDeps = Html.component({
           h.a.attr("href", machineUrl(node.id)).class("machine").children(
             StatusDot(h, node.online),
             h.strong(node.hostname),
-            node.id === localId && Badge(h, "neutral").children("this machine")
+            node.id === localId && Badge(h, "neutral").children("this machine"),
+            node.update_available === true && Badge(h, "warn").children("update available")
           )
         ),
         h.td.class("muted").children(statusText(node)),

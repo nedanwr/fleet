@@ -24,6 +24,9 @@ export const MachinePageMessage = UiSchema.TaggedEnum({
   PickedElevation: { value: Schema.String },
   SucceededSetElevation: { elevation: Schema.String },
   FailedSetElevation: { reason: Schema.String },
+  ClickedUpdate: {},
+  SucceededUpdateNode: { message: Schema.String },
+  FailedUpdateNode: { reason: Schema.String },
   ClickedRevoke: {},
   ClickedCancelRevoke: {},
   ClickedConfirmRevoke: {},
@@ -73,6 +76,26 @@ export class SetElevation extends Command.Service<SetElevation>()("machines/SetE
       api.setElevation(id, elevation).pipe(Effect.match({
         onSuccess: (res) => MachinePageMessage.SucceededSetElevation({ elevation: res.elevation }),
         onFailure: (e) => MachinePageMessage.FailedSetElevation({ reason: e.message })
+      }))
+  }))
+}
+
+export class UpdateNode extends Command.Service<UpdateNode>()("machines/UpdateNode", {
+  args: { id: Schema.String },
+  success: MachinePageMessage,
+  invalidates: () => [NodesTag, AuditTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ id }) =>
+      api.updateNode(id).pipe(Effect.match({
+        onSuccess: (res) =>
+          MachinePageMessage.SucceededUpdateNode({
+            message: res.restarting
+              ? `Updating from ${res.from} to ${res.to ?? "the plane's build"}; the node restarts and reconnects by itself.`
+              : `Already on ${res.from}.`
+          }),
+        onFailure: (e) => MachinePageMessage.FailedUpdateNode({ reason: e.message })
       }))
   }))
 }
@@ -205,6 +228,33 @@ const ElevationCard = MachinePageDef.fragment((h, node: NodeStatus) => {
   )
 })
 
+const SoftwareCard = MachinePageDef.fragment((h, node: NodeStatus, planeVersion: string | undefined) => {
+  const p = node.profile ?? {}
+  const busy = h.isRunning(UpdateNode)
+  return h.section.class("card").children(
+    h.h2("Node software"),
+    h.p.class("muted").children(
+      "Runs ",
+      h.strong(p.software ?? "an unknown version"),
+      planeVersion !== undefined ? `; the plane runs ${planeVersion}.` : "."
+    ),
+    node.update_available === true
+      ? h.div.class("stack").children(
+        h.p.class("muted").children(
+          "Updating sends this plane's node binary to the machine. Its supervisor checks the release signature ",
+          "(or that elevation is set to always) before installing it and restarting."
+        ),
+        h.div.class("actions").children(
+          h.button.attr("type", "button").class("button", "primary").disabled(!node.online || busy)
+            .on("click", MachinePageMessage.ClickedUpdate())
+            .children(busy ? "Updating…" : "Update node")
+        ),
+        !node.online && h.p.class("muted").children("The machine must be online to update.")
+      )
+      : h.p.class("muted").children("Up to date with the plane.")
+  )
+})
+
 const noteView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | null) => {
   const saved = node.note ?? ""
   const value = draft ?? saved
@@ -311,6 +361,9 @@ export const MachinePageNoDeps = MachinePageDef.make({
       $.evolve({ error: null, notice: null }).run(SetElevation.make({ id: $.props.id, elevation: value })),
     SucceededSetElevation: ($, { elevation }) => $.evolve({ notice: `Elevation set to ${elevation}.` }),
     FailedSetElevation: ($, { reason }) => $.evolve({ error: reason }),
+    ClickedUpdate: ($) => $.evolve({ error: null, notice: null }).run(UpdateNode.make({ id: $.props.id })),
+    SucceededUpdateNode: ($, { message }) => $.evolve({ notice: message }),
+    FailedUpdateNode: ($, { reason }) => $.evolve({ error: reason }),
     ClickedRevoke: ($) => $.evolve({ confirmingRevoke: true }),
     ClickedCancelRevoke: ($) => $.evolve({ confirmingRevoke: false }),
     ClickedConfirmRevoke: ($) => $.run(RevokeNode.make({ id: $.props.id })),
@@ -322,6 +375,7 @@ export const MachinePageNoDeps = MachinePageDef.make({
   head: ({ props, queries }) => [Head.title(nodeOf(queries.nodes, props.id)?.hostname ?? "Machine")],
   view: (h, model) => {
     const isLocal = AsyncResult.isSuccess(h.queries.plane) && h.queries.plane.value.local_node_id === h.props.id
+    const planeVersion = AsyncResult.isSuccess(h.queries.plane) ? h.queries.plane.value.version : undefined
     return AsyncResult.match(h.queries.nodes, {
       onInitial: () => h.p.class("muted").children("Loading…"),
       onFailure: ({ cause }) => h.p.class("error").attr("role", "alert").children(failureMessage(cause)),
@@ -369,6 +423,7 @@ export const MachinePageNoDeps = MachinePageDef.make({
                 ),
                 ProfileList(h, node)
               ),
+              !isLocal && SoftwareCard(h, node, planeVersion),
               activityView(h)
             )
           ),
@@ -388,6 +443,7 @@ export const MachinePage = MachinePageNoDeps.pipe(
       SaveNote.layer,
       SaveTags.layer,
       SetElevation.layer,
+      UpdateNode.layer,
       RevokeNode.layer
     ).pipe(Layer.provide(FleetApi.layerHttp))
   )

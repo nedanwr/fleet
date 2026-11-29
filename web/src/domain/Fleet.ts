@@ -34,7 +34,8 @@ export const NodeStatus = Schema.Struct({
   key_rotated_at: Schema.optionalKey(Schema.String),
   profile: Schema.optionalKey(Profile),
   tags: Schema.optionalKey(Schema.Array(Schema.String)),
-  note: Schema.optionalKey(Schema.String)
+  note: Schema.optionalKey(Schema.String),
+  update_available: Schema.optionalKey(Schema.Boolean)
 })
 export type NodeStatus = typeof NodeStatus.Type
 
@@ -131,6 +132,14 @@ export const ElevationResult = Schema.Struct({
   locked: Schema.optionalKey(Schema.Boolean)
 })
 export type ElevationResult = typeof ElevationResult.Type
+
+export const UpdateResult = Schema.Struct({
+  from: Schema.String,
+  to: Schema.optionalKey(Schema.String),
+  restarting: Schema.Boolean,
+  trust: Schema.optionalKey(Schema.String)
+})
+export type UpdateResult = typeof UpdateResult.Type
 
 export const Elevation = Schema.Literals(["always", "approve", "off"])
 export type Elevation = typeof Elevation.Type
