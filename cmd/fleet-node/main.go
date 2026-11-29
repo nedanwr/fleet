@@ -23,9 +23,11 @@ import (
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/node"
+	"github.com/nedanwr/fleet/internal/release"
 	"github.com/nedanwr/fleet/internal/runner"
 	"github.com/nedanwr/fleet/internal/supervisor"
 	"github.com/nedanwr/fleet/internal/version"
+	"github.com/nedanwr/fleet/internal/worker"
 )
 
 const usage = `fleet-node: the Fleet node
@@ -42,6 +44,7 @@ Commands:
   elevate     Run a command as root/SYSTEM through the supervisor
   approvals   List, approve or deny elevated commands awaiting approval
   run         Connect to the plane directly, without a supervisor
+  update      Replace the node binary from a file and restart (as an admin)
   rotate-key  Replace this node's key, signed by the old one
   status      Show this node's pairing, key and supervisor
   version     Print build information
@@ -75,7 +78,7 @@ func run(args []string) int {
 	case "supervise":
 		err = supervise(rest)
 	case "worker":
-		err = worker(rest)
+		err = runWorker(rest)
 	case runner.EnvDumpCommand: // run by wrapped commands; see package runner
 		return runner.EnvDump(rest)
 	case "service":
@@ -90,6 +93,8 @@ func run(args []string) int {
 		}
 	case "approvals":
 		err = approvals(rest)
+	case "update":
+		err = updateNode(rest)
 	case "rotate-key":
 		err = rotateKey(rest)
 	case "status":
@@ -260,16 +265,31 @@ func supervise(args []string) error {
 		out = f
 		log = slog.New(slog.NewTextHandler(f, nil))
 	}
-	s := &supervisor.Supervisor{State: node.State{Dir: *state}, Socket: *socket, Logger: log, Output: out}
+	// The binary node.update replaces, and restarts from.
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return err
+	}
+	s := &supervisor.Supervisor{State: node.State{Dir: *state}, Socket: *socket, Logger: log, Output: out, Exe: exe, Binary: exe}
 	if handled, err := supervisor.RunAsService(s.Run); handled {
+		// On ErrRestart the service manager's recovery actions start the
+		// new binary.
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return s.Run(ctx)
+	err = s.Run(ctx)
+	stop()
+	if errors.Is(err, supervisor.ErrRestart) {
+		log.Info("restarting on the updated binary", "path", exe)
+		return supervisor.Reexec(exe)
+	}
+	return err
 }
 
-func worker(args []string) error {
+func runWorker(args []string) error {
 	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
 	socket := socketFlag(fs)
 	verbose := fs.Bool("verbose", false, "debug logging")
@@ -278,7 +298,7 @@ func worker(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return supervisor.RunWorker(ctx, *socket, logger(*verbose).With("proc", "worker"))
+	return worker.Run(ctx, *socket, logger(*verbose).With("proc", "worker"))
 }
 
 func service(args []string) error {
@@ -443,6 +463,68 @@ func elevate(args []string) (int, error) {
 		return 128, nil
 	}
 	return res.ExitCode, nil
+}
+
+func updateNode(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: fleet-node update [flags] <binary>\n\n"+
+			"Replaces this node's binary with <binary> through the supervisor, which\n"+
+			"restarts on it. The binary must be signed by the release key built into\n"+
+			"this one: pass --release with the release directory holding its\n"+
+			"manifest.json and manifest.json.sig, or --allow-unsigned. Run it as root\n"+
+			"(an elevated administrator on Windows). The plane's dashboard and\n"+
+			"'fleet-plane update' update nodes without logging in to them.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	socket := socketFlag(fs)
+	rel := fs.String("release", "", "release `directory` with manifest.json and manifest.json.sig (default: the binary's directory)")
+	allowUnsigned := fs.Bool("allow-unsigned", false, "install a binary no release key signed")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return errUsage
+	}
+	if !node.Privileged() {
+		return errors.New("run this as root (an elevated administrator on Windows)")
+	}
+	bin, err := filepath.Abs(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	dir := *rel
+	if dir == "" {
+		dir = filepath.Dir(bin)
+	}
+	var req supervisor.NodeUpdate
+	req.Path, req.AllowUnsigned = bin, *allowUnsigned
+	manifest, err1 := os.ReadFile(filepath.Join(dir, release.ManifestName))
+	sig, err2 := os.ReadFile(filepath.Join(dir, release.SigName))
+	switch {
+	case err1 == nil && err2 == nil:
+		req.Request.Manifest, req.Request.ManifestSig = manifest, sig
+	case *rel != "":
+		return fmt.Errorf("no signed manifest in %s: %v", dir, errors.Join(err1, err2))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	sc, err := supervisor.Dial(ctx, *socket)
+	if err != nil {
+		return err
+	}
+	defer sc.Close()
+	res, err := sc.Update(ctx, req)
+	if err != nil {
+		return err
+	}
+	to := res.To
+	if to == "" {
+		to = "the new binary"
+	}
+	fmt.Fprintf(os.Stderr, "Updated %s -> %s (%s); the supervisor is restarting.\n", res.From, to, res.Trust)
+	return nil
 }
 
 func approvals(args []string) error {

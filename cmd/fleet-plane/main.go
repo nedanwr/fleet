@@ -43,6 +43,7 @@ Commands:
   audit      Show the audit log of agent tool calls
   mcp-token  Create, list or revoke tokens for the tailnet MCP endpoint
   secret     Set, list or remove secrets in the vault
+  update     Update nodes to the node binary this plane serves
   revoke     Revoke a node's key and drop its connection
   version    Print build information
   help       Show this help
@@ -82,6 +83,8 @@ func run(args []string) int {
 		err = nodes(rest)
 	case "revoke":
 		err = revoke(rest)
+	case "update":
+		err = update(rest)
 	case "mcp":
 		err = mcpStdio(rest)
 	case "note":
@@ -211,9 +214,9 @@ func nodes(args []string) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tHOSTNAME\tOS/ARCH\tSTATUS\tKEY")
+	fmt.Fprintln(tw, "ID\tHOSTNAME\tOS/ARCH\tSTATUS\tVERSION\tKEY")
 	for _, n := range list {
-		var prof struct{ OS, Arch string }
+		var prof struct{ OS, Arch, Software string }
 		json.Unmarshal(n.Profile, &prof) //nolint:errcheck
 		status := "offline"
 		switch {
@@ -222,7 +225,11 @@ func nodes(args []string) error {
 		case !n.LastSeen.IsZero():
 			status = "offline, seen " + ago(n.LastSeen) + " ago"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s/%s\t%s\t%s\n", n.ID, n.Hostname, prof.OS, prof.Arch, status, n.Fingerprint)
+		sw := prof.Software
+		if n.UpdateAvailable {
+			sw += " (update available)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s/%s\t%s\t%s\t%s\n", n.ID, n.Hostname, prof.OS, prof.Arch, status, sw, n.Fingerprint)
 	}
 	return tw.Flush()
 }
@@ -256,6 +263,58 @@ func revoke(args []string) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "Revoked %s. Its key is deleted and any live connection dropped.\n", fs.Arg(0))
+	return nil
+}
+
+func update(args []string) error {
+	fs, state := flags("update", "<node>... | --all")
+	all := fs.Bool("all", false, "update every online node that runs a different version")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if (fs.NArg() == 0) == !*all {
+		fs.Usage()
+		return fmt.Errorf("name nodes to update, or pass --all")
+	}
+	ac := plane.NewAdminClient(plane.SocketPath(*state))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	targets := fs.Args()
+	if *all {
+		list, err := ac.Nodes(ctx)
+		if err != nil {
+			return err
+		}
+		for _, n := range list {
+			if n.Online && n.UpdateAvailable {
+				targets = append(targets, n.ID)
+			}
+		}
+		if len(targets) == 0 {
+			fmt.Fprintln(os.Stderr, "Every online node already runs this plane's version.")
+			return nil
+		}
+	}
+	failed := 0
+	for _, t := range targets {
+		res, err := ac.UpdateNode(ctx, t)
+		switch {
+		case err != nil:
+			failed++
+			fmt.Fprintf(os.Stderr, "%s: %v\n", t, err)
+		case !res.Restarting:
+			fmt.Fprintf(os.Stderr, "%s: already runs %s\n", t, res.From)
+		default:
+			to := res.To
+			if to == "" {
+				to = "the plane's build"
+			}
+			fmt.Fprintf(os.Stderr, "%s: updating %s -> %s (%s); it restarts and reconnects by itself\n", t, res.From, to, res.Trust)
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d updates failed", failed, len(targets))
+	}
 	return nil
 }
 

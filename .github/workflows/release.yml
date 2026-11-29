@@ -1,0 +1,67 @@
+name: Release
+
+# Pushing a version tag (v0.1.0-beta.1) builds the dashboard and all six
+# targets, signs them with the release key and publishes a GitHub release.
+#
+# Needs the repository variable FLEET_RELEASE_PUBKEY (the base64 public key
+# from 'fleet-release keygen', built into the binaries so nodes can verify
+# updates) and the secret FLEET_RELEASE_KEY (the private key file's PEM text).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release
+    env:
+      VERSION: ${{ github.ref_name }}
+      RELEASE_PUBKEY: ${{ vars.FLEET_RELEASE_PUBKEY }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: check release inputs
+        run: |
+          [ -n "$RELEASE_PUBKEY" ] || { echo "::error::set the FLEET_RELEASE_PUBKEY repository variable"; exit 1; }
+          case "$VERSION" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::$VERSION is not a release tag"; exit 1 ;;
+          esac
+      - run: go test ./...
+      - run: make web
+      - name: build and sign
+        env:
+          FLEET_RELEASE_KEY: ${{ secrets.FLEET_RELEASE_KEY }}
+        run: make release VERSION="$VERSION" RELEASE_PUBKEY="$RELEASE_PUBKEY"
+      - name: smoke test
+        run: |
+          dist/release/fleet-node_linux_amd64 version | grep -F "$VERSION"
+          dist/release/fleet-plane_linux_amd64 version | tee /dev/stderr | grep -q "ui embedded"
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$VERSION" in *-*) pre="--prerelease" ;; esac
+          gh release create "$VERSION" dist/release/* --verify-tag --generate-notes $pre \
+            --title "Fleet $VERSION"
