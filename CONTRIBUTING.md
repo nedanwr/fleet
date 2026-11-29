@@ -15,8 +15,8 @@ You only need to do this once. Comment `recheck` to re-run the check.
 
 | Path | What |
 | --- | --- |
-| `cmd/fleet-plane` | Control plane binary |
-| `cmd/fleet-node` | Node binary (supervisor and worker) |
+| `cmd/fleet-plane` | Control plane binary (`fleet plane`) |
+| `cmd/fleet-node` | Node binary, supervisor and worker (`fleet node`) |
 | `internal/proto` | Plane–node wire protocol: frame envelope, streaming, version negotiation |
 | `internal/gateway` | Pairing and handshake messages, signed payloads, replay checks |
 | `internal/transport` | Proto frames over a WebSocket |
@@ -25,6 +25,7 @@ You only need to do this once. Comment `recheck` to re-run the check.
 | `internal/plane` | Node gateway, sessions, revocation, admin socket, tsnet wiring |
 | `internal/node` | Node pairing, authenticated connection, reconnect, key rotation |
 | `internal/tools` | Catalog of agent-facing tools |
+| `internal/fleetcmd` | The `fleet` command: routes `fleet node` and `fleet plane` to their binaries |
 | `internal/version` | Build information |
 | `web/` | Effect UI dashboard, embedded into `fleet-plane` |
 
@@ -34,7 +35,7 @@ Requirements: Go (version in `go.mod`), and for the dashboard Node 22+ and pnpm.
 
 ```sh
 make check      # gofmt, go vet, go test -race
-make build      # bin/fleet-plane, bin/fleet-node for this machine
+make build      # bin/fleet-plane, bin/fleet-node and bin/fleet for this machine
 make build-all  # all 6 release targets into dist/
 make web        # compile the dashboard into web/dist before building the plane
 ```
