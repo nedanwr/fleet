@@ -26,7 +26,7 @@ import (
 )
 
 // The admin API is served on a Unix socket in the plane's state directory,
-// readable only by the plane's user. The fleet-plane CLI uses it to issue
+// readable only by the plane's user. The fleet plane CLI uses it to issue
 // tokens, manage nodes, read the audit log and bridge stdio MCP; the
 // dashboard will use the same calls.
 
@@ -265,7 +265,7 @@ func (p *Plane) AdminHandler() http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 		}
 	})
-	// The stdio bridge ('fleet-plane mcp') forwards here. Only the plane's
+	// The stdio bridge ('fleet plane mcp') forwards here. Only the plane's
 	// own user can open the socket, so no token is needed.
 	local := p.mcp.HTTPHandler()
 	mux.Handle(MCPPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -379,7 +379,7 @@ func (p *Plane) tokenAuth(next http.Handler) http.Handler {
 		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || tok == "" {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="fleet"`)
-			httpError(w, http.StatusUnauthorized, "an MCP token is required; create one with 'fleet-plane mcp-token create'")
+			httpError(w, http.StatusUnauthorized, "an MCP token is required; create one with 'fleet plane mcp-token create'")
 			return
 		}
 		t, err := p.store.MCPTokenByHash(r.Context(), tokenHash(strings.TrimSpace(tok)), p.now())
@@ -571,7 +571,7 @@ func MCPBridge(socket string) func(ctx context.Context, msg []byte) ([]byte, err
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		res, err := hc.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("fleet-plane is not reachable at %s; start it with 'fleet-plane serve' (%v)", socket, err)
+			return nil, fmt.Errorf("fleet-plane is not reachable at %s; start it with 'fleet plane serve' (%v)", socket, err)
 		}
 		defer res.Body.Close()
 		body, err := io.ReadAll(res.Body)
@@ -604,7 +604,7 @@ func (c *AdminClient) do(ctx context.Context, method, path string, body, result 
 	res, err := c.http.Do(req)
 	if err != nil {
 		if strings.Contains(err.Error(), "connect:") {
-			return fmt.Errorf("cannot reach the plane's admin socket; is `fleet-plane serve` running? (%w)", err)
+			return fmt.Errorf("cannot reach the plane's admin socket; is `fleet plane serve` running? (%w)", err)
 		}
 		return err
 	}

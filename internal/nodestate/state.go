@@ -26,7 +26,7 @@ type Config struct {
 }
 
 // ErrNotPaired is returned when the state directory has no pairing.
-var ErrNotPaired = errors.New("node is not paired; run `fleet-node pair` first")
+var ErrNotPaired = errors.New("node is not paired; run `fleet node pair` first")
 
 // State is a node's state directory.
 type State struct {

@@ -201,7 +201,7 @@ func (p *Plane) UpdateNode(ctx context.Context, ref string) (gateway.UpdateResul
 	var pe *proto.Error
 	if errors.As(err, &pe) && pe.Code == proto.CodeUnsupported {
 		err = &proto.Error{Code: proto.CodeUnsupported, Message: fmt.Sprintf(
-			"%s runs without a supervisor, so it cannot update itself; run 'fleet-node install' there again", t.Hostname)}
+			"%s runs without a supervisor, so it cannot update itself; reinstall it from the dashboard's Add machine page", t.Hostname)}
 	}
 	if err != nil {
 		entry.Error = err.Error()

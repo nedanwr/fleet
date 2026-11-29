@@ -468,7 +468,7 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 		}
 		return s.update(ctx, call, req)
 	case MethodServiceInstall:
-		return nil, proto.Errorf(proto.CodeUnsupported, "use `fleet-node service install` as an administrator")
+		return nil, proto.Errorf(proto.CodeUnsupported, "use `fleet node service install` as an administrator")
 	}
 	return nil, proto.Errorf(proto.CodeUnsupported, "unknown method %q", call.Method)
 }
@@ -527,7 +527,7 @@ func (s *Supervisor) setElevation(call *ipc.Call, req gateway.SetElevation) (any
 	set := s.settings()
 	if set.ElevationLocked && !admin {
 		return nil, proto.Errorf(proto.CodeDenied,
-			"elevation is locked to %s on this node; an admin there can change it with 'fleet-node config'", set.Elevation)
+			"elevation is locked to %s on this node; an admin there can change it with 'fleet node config'", set.Elevation)
 	}
 	set.Elevation = e
 	if err := SaveSettings(s.State.Dir, set); err != nil {

@@ -308,7 +308,7 @@ func (p *Plane) scrubString(ctx context.Context, s string) string {
 
 // --- fleet_secrets_list ---
 
-const descSecretsList = `List the secrets (names only) a node may use. Values are never shown. Pass one to a command through its environment as a reference, e.g. env {"PGPASSWORD": "secret://prod-db"} on fleet_exec, fleet_exec_many or fleet_shell: the node fills in the value when the command starts, and the value is redacted from any output. Without node, lists every secret and which nodes may use it. The user adds secrets with 'fleet-plane secret set'.`
+const descSecretsList = `List the secrets (names only) a node may use. Values are never shown. Pass one to a command through its environment as a reference, e.g. env {"PGPASSWORD": "secret://prod-db"} on fleet_exec, fleet_exec_many or fleet_shell: the node fills in the value when the command starts, and the value is redacted from any output. Without node, lists every secret and which nodes may use it. The user adds secrets with 'fleet plane secret set'.`
 
 const schemaSecretsList = `{"type":"object","properties":{
 "node":{"type":"string","description":"Node hostname or ID (omit for every secret)"}
@@ -332,7 +332,7 @@ func (p *Plane) toolSecretsList(ctx context.Context, a *audit, args json.RawMess
 			return nil, err
 		}
 		if len(infos) == 0 {
-			return mcp.Text("No secrets in the vault. The user adds them with 'fleet-plane secret set <name> --node <node>'."), nil
+			return mcp.Text("No secrets in the vault. The user adds them with 'fleet plane secret set <name> --node <node>'."), nil
 		}
 		var w strings.Builder
 		for _, s := range infos {

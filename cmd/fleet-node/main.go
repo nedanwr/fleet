@@ -1,7 +1,8 @@
 // Command fleet-node runs on every machine in the fleet. It starts as a
 // root/SYSTEM supervisor and spawns an unprivileged worker that holds the
 // connection to the plane. Without root it can also run unsupervised, as the
-// current user ('fleet-node run').
+// current user ('fleet node run'). Users type it as `fleet node`; see
+// package fleetcmd.
 package main
 
 import (
@@ -20,7 +21,9 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/nedanwr/fleet/internal/fleetcmd"
 	"github.com/nedanwr/fleet/internal/gateway"
+	"github.com/nedanwr/fleet/internal/install"
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/release"
@@ -30,10 +33,10 @@ import (
 	"github.com/nedanwr/fleet/internal/worker"
 )
 
-const usage = `fleet-node: the Fleet node
+const usage = `fleet node: the Fleet node
 
 Usage:
-  fleet-node <command> [flags]
+  fleet node <command> [flags]
 
 Commands:
   install     Install this machine as a node in one step (Tailscale, pairing, service)
@@ -52,13 +55,13 @@ Commands:
 
 Typical setup, as root or an elevated administrator (the dashboard's Add
 machine page gives the full command, or installs over SSH for you):
-  fleet-node install --plane http://fleet.<tailnet>.ts.net --token <token>
+  fleet node install --plane http://fleet.<tailnet>.ts.net --token <token>
 
-Run 'fleet-node <command> -h' for a command's flags.
+Run 'fleet node <command> -h' for a command's flags.
 `
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	os.Exit(fleetcmd.Main(fleetcmd.Node, os.Args[1:], run))
 }
 
 func run(args []string) int {
@@ -106,7 +109,7 @@ func run(args []string) int {
 		fmt.Print(usage)
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "fleet-node: unknown command %q\n\n%s", cmd, usage)
+		fmt.Fprintf(os.Stderr, "fleet node: unknown command %q\n\n%s", cmd, usage)
 		return 2
 	}
 	if errors.Is(err, flag.ErrHelp) {
@@ -116,7 +119,7 @@ func run(args []string) int {
 		return 2
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "fleet-node %s: %v\n", cmd, err)
+		fmt.Fprintf(os.Stderr, "fleet node %s: %v\n", cmd, err)
 		return 1
 	}
 	return 0
@@ -125,7 +128,7 @@ func run(args []string) int {
 func flags(name string) (*flag.FlagSet, *string) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: fleet-node %s [flags]\n\nFlags:\n", name)
+		fmt.Fprintf(fs.Output(), "Usage: fleet node %s [flags]\n\nFlags:\n", name)
 		fs.PrintDefaults()
 	}
 	state := fs.String("state", node.DefaultDir(), "state `directory` (key and pairing record)")
@@ -143,7 +146,7 @@ func logger(verbose bool) *slog.Logger {
 func pair(args []string) error {
 	fs, state := flags("pair")
 	planeURL := fs.String("plane", "fleet", "plane address on the tailnet, e.g. fleet or https://fleet.<tailnet>.ts.net")
-	tok := fs.String("token", "", "join token from 'fleet-plane token' (required)")
+	tok := fs.String("token", "", "join token from 'fleet plane token' (required)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -157,7 +160,7 @@ func pair(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "Paired as %s with plane %s (%s).\nRun 'fleet-node run' to connect.\n",
+	fmt.Fprintf(os.Stderr, "Paired as %s with plane %s (%s).\nRun 'fleet node run' to connect.\n",
 		cfg.NodeID, cfg.PlaneID, cfg.PlaneURL)
 	return nil
 }
@@ -273,6 +276,15 @@ func supervise(args []string) error {
 	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
 	}
+	// Nodes installed before the fleet command existed get its link on
+	// their first start after an update.
+	if exe == install.SystemBinary() {
+		if link, created, err := install.Link(exe); err != nil {
+			log.Warn("not linking the fleet command", "err", err)
+		} else if created {
+			log.Info("linked the fleet command", "path", link)
+		}
+	}
 	s := &supervisor.Supervisor{State: node.State{Dir: *state}, Socket: *socket, Logger: log, Output: out, Exe: exe, Binary: exe}
 	if handled, err := supervisor.RunAsService(s.Run); handled {
 		// On ErrRestart the service manager's recovery actions start the
@@ -304,7 +316,7 @@ func runWorker(args []string) error {
 func service(args []string) error {
 	fs, state := flags("service")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: fleet-node service install|uninstall [flags]\n\nFlags:\n")
+		fmt.Fprintf(fs.Output(), "Usage: fleet node service install|uninstall [flags]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	if len(args) == 0 {
@@ -333,7 +345,7 @@ func service(args []string) error {
 		if err := supervisor.InstallService(exe, *state); err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "Service %s installed and started. Check it with 'fleet-node status'.\n", supervisor.ServiceName)
+		fmt.Fprintf(os.Stderr, "Service %s installed and started. Check it with 'fleet node status'.\n", supervisor.ServiceName)
 	case "uninstall":
 		if err := supervisor.UninstallService(); err != nil {
 			return err
@@ -427,7 +439,7 @@ func config(args []string) error {
 func elevate(args []string) (int, error) {
 	fs := flag.NewFlagSet("elevate", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: fleet-node elevate [flags] -- command [args...]\n\n"+
+		fmt.Fprintf(fs.Output(), "Usage: fleet node elevate [flags] -- command [args...]\n\n"+
 			"Runs one command as root (SYSTEM on Windows) through the supervisor, subject to\n"+
 			"the node's elevation setting. No password is asked for.\n\nFlags:\n")
 		fs.PrintDefaults()
@@ -457,7 +469,7 @@ func elevate(args []string) (int, error) {
 		return 0, err
 	}
 	if res.TimedOut {
-		fmt.Fprintf(os.Stderr, "fleet-node elevate: timed out after %s\n", *timeout)
+		fmt.Fprintf(os.Stderr, "fleet node elevate: timed out after %s\n", *timeout)
 	}
 	if res.ExitCode < 0 {
 		return 128, nil
@@ -468,13 +480,13 @@ func elevate(args []string) (int, error) {
 func updateNode(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: fleet-node update [flags] <binary>\n\n"+
+		fmt.Fprintf(fs.Output(), "Usage: fleet node update [flags] <binary>\n\n"+
 			"Replaces this node's binary with <binary> through the supervisor, which\n"+
 			"restarts on it. The binary must be signed by the release key built into\n"+
 			"this one: pass --release with the release directory holding its\n"+
 			"manifest.json and manifest.json.sig, or --allow-unsigned. Run it as root\n"+
 			"(an elevated administrator on Windows). The plane's dashboard and\n"+
-			"'fleet-plane update' update nodes without logging in to them.\n\nFlags:\n")
+			"'fleet plane update' update nodes without logging in to them.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	socket := socketFlag(fs)
@@ -530,7 +542,7 @@ func updateNode(args []string) error {
 func approvals(args []string) error {
 	fs := flag.NewFlagSet("approvals", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: fleet-node approvals [approve|deny <id>] [flags]\n\nFlags:\n")
+		fmt.Fprintf(fs.Output(), "Usage: fleet node approvals [approve|deny <id>] [flags]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	socket := socketFlag(fs)

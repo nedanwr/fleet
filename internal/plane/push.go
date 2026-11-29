@@ -407,7 +407,7 @@ func (p *Plane) pushInstall(ctx context.Context, j *installJob, req InstallReque
 	deadline := time.Now().Add(time.Minute)
 	for !p.Online(nodeID) {
 		if time.Now().After(deadline) {
-			return nodeID, fmt.Errorf("node %s paired but has not connected; check 'fleet-node status' on it", nodeID)
+			return nodeID, fmt.Errorf("node %s paired but has not connected; check 'fleet node status' on it", nodeID)
 		}
 		select {
 		case <-ctx.Done():

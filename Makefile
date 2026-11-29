@@ -19,9 +19,11 @@ export CGO_ENABLED := 0
 
 all: check build
 
-## build: binaries for this machine into bin/
+## build: binaries for this machine into bin/, with bin/fleet linked to the
+## plane so 'bin/fleet plane …' and 'bin/fleet node …' both work
 build:
 	@for c in $(CMDS); do go build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o bin/$$c ./cmd/$$c || exit 1; done
+	@ln -sfn fleet-plane bin/fleet
 
 ## build-all: binaries for all 6 release targets into dist/<os>_<arch>/
 build-all:

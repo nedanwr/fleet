@@ -1,5 +1,6 @@
 // Command fleet-plane is the Fleet control plane: it joins the tailnet, serves
-// the dashboard and MCP endpoint, and accepts node connections.
+// the dashboard and MCP endpoint, and accepts node connections. Users type it
+// as `fleet plane`; see package fleetcmd.
 package main
 
 import (
@@ -19,6 +20,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/nedanwr/fleet/internal/fleetcmd"
 	"github.com/nedanwr/fleet/internal/mcp"
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/runner"
@@ -26,10 +28,10 @@ import (
 	"github.com/nedanwr/fleet/web"
 )
 
-const usage = `fleet-plane: the Fleet control plane
+const usage = `fleet plane: the Fleet control plane
 
 Usage:
-  fleet-plane <command> [flags]
+  fleet plane <command> [flags]
 
 Commands:
   serve      Join the tailnet and accept node connections
@@ -51,14 +53,14 @@ Commands:
 The dashboard runs at http://localhost:7700 while 'serve' is running.
 
 Connect a local agent:
-  claude mcp add fleet -- fleet-plane mcp
-  codex mcp add fleet -- fleet-plane mcp
+  claude mcp add fleet -- fleet plane mcp
+  codex mcp add fleet -- fleet plane mcp
 
-Run 'fleet-plane <command> -h' for a command's flags.
+Run 'fleet plane <command> -h' for a command's flags.
 `
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	os.Exit(fleetcmd.Main(fleetcmd.Plane, os.Args[1:], run))
 }
 
 func run(args []string) int {
@@ -108,14 +110,14 @@ func run(args []string) int {
 		fmt.Print(usage)
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "fleet-plane: unknown command %q\n\n%s", cmd, usage)
+		fmt.Fprintf(os.Stderr, "fleet plane: unknown command %q\n\n%s", cmd, usage)
 		return 2
 	}
 	if err == flag.ErrHelp {
 		return 0
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "fleet-plane %s: %v\n", cmd, err)
+		fmt.Fprintf(os.Stderr, "fleet plane %s: %v\n", cmd, err)
 		return 1
 	}
 	return 0
@@ -124,7 +126,7 @@ func run(args []string) int {
 func flags(name, args string) (*flag.FlagSet, *string) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: fleet-plane %s [flags] %s\n\nFlags:\n", name, args)
+		fmt.Fprintf(fs.Output(), "Usage: fleet plane %s [flags] %s\n\nFlags:\n", name, args)
 		fs.PrintDefaults()
 	}
 	state := fs.String("state", plane.DefaultStateDir(), "state `directory` (keys, database, admin socket)")
@@ -210,7 +212,7 @@ func nodes(args []string) error {
 		return enc.Encode(list)
 	}
 	if len(list) == 0 {
-		fmt.Fprintln(os.Stderr, "No nodes paired yet. Run 'fleet-plane token' to add one.")
+		fmt.Fprintln(os.Stderr, "No nodes paired yet. Run 'fleet plane token' to add one.")
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -321,11 +323,11 @@ func update(args []string) error {
 func mcpStdio(args []string) error {
 	fs, state := flags("mcp", "")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: fleet-plane mcp [flags]\n\n"+
+		fmt.Fprintf(fs.Output(), "Usage: fleet plane mcp [flags]\n\n"+
 			"Serves the Model Context Protocol on stdin and stdout, forwarding to the\n"+
-			"running 'fleet-plane serve' over its admin socket. Agents start it themselves:\n\n"+
-			"  claude mcp add fleet -- fleet-plane mcp\n"+
-			"  codex mcp add fleet -- fleet-plane mcp\n\nFlags:\n")
+			"running 'fleet plane serve' over its admin socket. Agents start it themselves:\n\n"+
+			"  claude mcp add fleet -- fleet plane mcp\n"+
+			"  codex mcp add fleet -- fleet plane mcp\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -415,9 +417,9 @@ func pushInstall(args []string) error {
 	allowRoot := fs.Bool("allow-root", false, "confirm --run-as root")
 	elev := fs.String("elevation", "", "elevated commands: always, approve or off")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: fleet-plane install [flags] <ssh-destination>\n\n"+
+		fmt.Fprintf(fs.Output(), "Usage: fleet plane install [flags] <ssh-destination>\n\n"+
 			"Installs a node on a machine over SSH, using your ssh config and agent: detects\n"+
-			"its OS and architecture, copies fleet-node there and runs 'fleet-node install'.\n"+
+			"its OS and architecture, copies fleet-node there and runs 'fleet node install'.\n"+
 			"The SSH user must be root, have passwordless sudo, or be a Windows administrator.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
@@ -551,7 +553,7 @@ func mcpToken(args []string) error {
 	switch action {
 	case "create":
 		if fs.NArg() != 1 {
-			return fmt.Errorf("usage: fleet-plane mcp-token create <name>")
+			return fmt.Errorf("usage: fleet plane mcp-token create <name>")
 		}
 		res, err := ac.CreateMCPToken(ctx, fs.Arg(0))
 		if err != nil {
@@ -567,7 +569,7 @@ func mcpToken(args []string) error {
 			return err
 		}
 		if len(list) == 0 {
-			fmt.Fprintln(os.Stderr, "No MCP tokens. Local agents need none ('fleet-plane mcp').")
+			fmt.Fprintln(os.Stderr, "No MCP tokens. Local agents need none ('fleet plane mcp').")
 			return nil
 		}
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -582,7 +584,7 @@ func mcpToken(args []string) error {
 		return tw.Flush()
 	case "revoke":
 		if fs.NArg() != 1 {
-			return fmt.Errorf("usage: fleet-plane mcp-token revoke <id>")
+			return fmt.Errorf("usage: fleet plane mcp-token revoke <id>")
 		}
 		if err := ac.RevokeMCPToken(ctx, fs.Arg(0)); err != nil {
 			return err
@@ -607,9 +609,9 @@ func secret(args []string) error {
 	all := fs.Bool("all", false, "set: every node may use the secret")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage:\n"+
-			"  fleet-plane secret set <name> (--node <node> | --tag <tag> | --all)...  # value read from stdin\n"+
-			"  fleet-plane secret list\n"+
-			"  fleet-plane secret rm <name>\n\n"+
+			"  fleet plane secret set <name> (--node <node> | --tag <tag> | --all)...  # value read from stdin\n"+
+			"  fleet plane secret list\n"+
+			"  fleet plane secret rm <name>\n\n"+
 			"Agents see only names, and pass them in a command's environment as\n"+
 			"secret://<name>; the value is filled in on the node and redacted from output.\n\nFlags:\n")
 		fs.PrintDefaults()
@@ -637,7 +639,7 @@ func secret(args []string) error {
 	switch action {
 	case "set":
 		if name == "" {
-			return fmt.Errorf("usage: fleet-plane secret set <name> --node <node>")
+			return fmt.Errorf("usage: fleet plane secret set <name> --node <node>")
 		}
 		scope := append([]string{}, nodes...)
 		for _, t := range tags {
@@ -664,7 +666,7 @@ func secret(args []string) error {
 			return err
 		}
 		if len(list) == 0 {
-			fmt.Fprintln(os.Stderr, "No secrets. Add one with 'fleet-plane secret set <name> --node <node>'.")
+			fmt.Fprintln(os.Stderr, "No secrets. Add one with 'fleet plane secret set <name> --node <node>'.")
 			return nil
 		}
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -679,7 +681,7 @@ func secret(args []string) error {
 		return tw.Flush()
 	case "rm", "delete":
 		if name == "" {
-			return fmt.Errorf("usage: fleet-plane secret rm <name>")
+			return fmt.Errorf("usage: fleet plane secret rm <name>")
 		}
 		if err := ac.DeleteSecret(ctx, name); err != nil {
 			return err

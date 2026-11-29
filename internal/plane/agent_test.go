@@ -340,7 +340,7 @@ func TestMCPBridge(t *testing.T) {
 	out.Reset()
 	in = strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"ping"}` + "\n")
 	mcpRelay(context.Background(), in, &out, plane.MCPBridge(sock+".gone"))
-	if !strings.Contains(out.String(), `"id":7`) || !strings.Contains(out.String(), "fleet-plane serve") {
+	if !strings.Contains(out.String(), `"id":7`) || !strings.Contains(out.String(), "fleet plane serve") {
 		t.Fatalf("unreachable plane: %s", out.String())
 	}
 }

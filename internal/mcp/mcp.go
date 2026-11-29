@@ -264,7 +264,7 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 // handle concurrently and writes non-empty answers to w, one per line. A
 // notifications/cancelled message cancels the context of the request it
 // names. If handle fails, the request gets a JSON-RPC error carrying the
-// error's text. The fleet-plane stdio bridge uses it to forward to a
+// error's text. The fleet plane mcp stdio bridge uses it to forward to a
 // running plane.
 func Relay(ctx context.Context, r io.Reader, w io.Writer, handle func(context.Context, []byte) ([]byte, error)) error {
 	ctx, cancelAll := context.WithCancel(ctx)

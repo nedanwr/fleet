@@ -324,7 +324,7 @@ func (r *Runner) runLocal(ctx context.Context, sh shell, st *state, command stri
 }
 
 // errNoSupervisor explains why an unsupervised node cannot elevate.
-var errNoSupervisor = errors.New("elevation needs the node supervisor, and this node runs without one ('fleet-node run'); install the service to enable it")
+var errNoSupervisor = errors.New("elevation needs the node supervisor, and this node runs without one ('fleet node run'); install the service to enable it")
 
 func (r *Runner) runElevated(ctx context.Context, sh shell, st *state, s *step, env map[string]string, reason string) (int, bool, error) {
 	if r.elevator == nil {

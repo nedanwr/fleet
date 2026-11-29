@@ -27,7 +27,7 @@ import (
 // must not open the plane machine's files.
 func localPath(ctx context.Context, p, what string) (string, error) {
 	if strings.HasPrefix(viaOf(ctx), "token:") {
-		return "", fmt.Errorf("%s reads and writes files on the plane's machine, so it is only available to local agents ('fleet-plane mcp')", what)
+		return "", fmt.Errorf("%s reads and writes files on the plane's machine, so it is only available to local agents ('fleet plane mcp')", what)
 	}
 	switch {
 	case p == "":

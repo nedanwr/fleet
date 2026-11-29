@@ -23,16 +23,17 @@ import (
 func installNode(args []string) error {
 	fs, state := flags("install")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: fleet-node install --plane <url> --token <token> [flags]\n\n"+
+		fmt.Fprintf(fs.Output(), "Usage: fleet node install --plane <url> --token <token> [flags]\n\n"+
 			"Installs this machine as a Fleet node: checks Tailscale (installing it and\n"+
-			"bringing it up if needed), copies fleet-node to %s, pairs with\n"+
-			"the plane, asks which user agent commands run as, and registers the service.\n"+
+			"bringing it up if needed), copies fleet-node to %s (linked as fleet),\n"+
+			"pairs with the plane, asks which user agent commands run as, and registers\n"+
+			"the service.\n"+
 			"Run it as root (an elevated administrator on Windows). Running it again\n"+
 			"upgrades the binary and keeps the pairing and settings.\n\nFlags:\n", install.SystemBinary())
 		fs.PrintDefaults()
 	}
 	planeURL := fs.String("plane", "", "plane address on the tailnet, e.g. http://fleet.<tailnet>.ts.net")
-	tok := fs.String("token", "", "join token from the dashboard or 'fleet-plane token'")
+	tok := fs.String("token", "", "join token from the dashboard or 'fleet plane token'")
 	runAs := fs.String("run-as", "", "run agent work as `who`: fleet (a new dedicated user), an existing user, or root; asked if not given")
 	allowRoot := fs.Bool("allow-root", false, "confirm --run-as root (no privilege separation)")
 	elevation := fs.String("elevation", "", "elevated commands: always, approve (each one) or off (default always)")
@@ -147,6 +148,11 @@ func installNode(args []string) error {
 	} else if changed {
 		step("Installed %s", bin)
 	}
+	if link, created, err := install.Link(bin); err != nil {
+		fmt.Fprintf(out, "    not linking the fleet command: %v; use %s directly\n", err, bin)
+	} else if created {
+		step("Linked %s, so 'fleet node' runs this node", link)
+	}
 
 	if paired {
 		step("Already paired as %s with %s", cfg.NodeID, cfg.PlaneURL)
@@ -176,7 +182,7 @@ func installNode(args []string) error {
 	if w := waitForWorker(ctx, out); w != nil {
 		step("Done. The worker runs as %s (pid %d); this machine is now online in the dashboard.", w.User, w.PID)
 	} else {
-		step("Done. The service is installed; check it with 'fleet-node status'.")
+		step("Done. The service is installed; check it with 'fleet node status'.")
 	}
 	return nil
 }

@@ -191,7 +191,7 @@ func (s *Supervisor) trustUpdate(req *NodeUpdate, f release.File, admin bool) (t
 	}
 	return "", "", proto.Errorf(proto.CodeDenied,
 		"%s, and elevation on this node is %s, so the plane may not install unsigned binaries; "+
-			"set elevation to always, or update from the node with 'fleet-node update'", why, s.settings().Elevation)
+			"set elevation to always, or update from the node with 'fleet node update'", why, s.settings().Elevation)
 }
 
 // stage copies the binary at path into the state directory, where only the

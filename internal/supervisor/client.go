@@ -13,7 +13,7 @@ import (
 	"github.com/nedanwr/fleet/internal/version"
 )
 
-// Client calls a supervisor over IPC. The worker and the fleet-node CLI use
+// Client calls a supervisor over IPC. The worker and the fleet node CLI use
 // it.
 type Client struct {
 	c *ipc.Client

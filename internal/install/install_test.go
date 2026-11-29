@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -160,5 +161,49 @@ func TestBinary(t *testing.T) {
 	}
 	if _, err := os.Stat(dst + ".new"); !os.IsNotExist(err) {
 		t.Error("temporary file left behind")
+	}
+}
+
+func TestLink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs a privilege test runners may lack")
+	}
+	dir := t.TempDir()
+	node := filepath.Join(dir, "fleet-node")
+	plane := filepath.Join(dir, "fleet-plane")
+	os.WriteFile(node, []byte("node"), 0o755)
+	os.WriteFile(plane, []byte("plane"), 0o755)
+	link, created, err := Link(node)
+	if err != nil || !created {
+		t.Fatalf("first link: %v, %v", created, err)
+	}
+	if target, _ := os.Readlink(link); target != "fleet-node" {
+		t.Fatalf("link points to %q", target)
+	}
+	// The second binary keeps the first one's link: either forwards.
+	if _, created, err := Link(plane); err != nil || created {
+		t.Fatalf("second binary: %v, %v", created, err)
+	}
+	// A dangling link to a removed Fleet binary is replaced.
+	os.Remove(node)
+	if _, created, err := Link(plane); err != nil || !created {
+		t.Fatalf("dangling link: %v, %v", created, err)
+	}
+	if target, _ := os.Readlink(link); target != "fleet-plane" {
+		t.Fatalf("link points to %q after replacing a dangling one", target)
+	}
+	// Anything Fleet did not make is left alone.
+	os.Remove(link)
+	os.Symlink("/usr/bin/true", link)
+	if _, _, err := Link(plane); err == nil {
+		t.Error("replaced a foreign link")
+	}
+	os.Remove(link)
+	os.WriteFile(link, []byte("mine"), 0o755)
+	if _, _, err := Link(plane); err == nil {
+		t.Error("replaced a regular file")
+	}
+	if b, _ := os.ReadFile(link); string(b) != "mine" {
+		t.Error("regular file changed")
 	}
 }

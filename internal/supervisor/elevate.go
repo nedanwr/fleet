@@ -113,7 +113,7 @@ func (s *Supervisor) awaitApproval(ctx context.Context, peer ipc.Peer, req *Elev
 		wait = DefaultApprovalWait
 	}
 	s.log().Warn("elevated command awaiting approval", "id", a.ID, "argv", req.Argv, "reason", req.Reason,
-		"peer", peer, "approve_with", "fleet-node approvals approve "+a.ID)
+		"peer", peer, "approve_with", "fleet node approvals approve "+a.ID)
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
