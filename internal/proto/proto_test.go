@@ -191,3 +191,19 @@ func FuzzDecode(f *testing.F) {
 		}
 	})
 }
+
+func TestStepChannel(t *testing.T) {
+	c := StepChannel(ChannelStderr, 12)
+	if c != "stderr.12" {
+		t.Fatalf("got %q", c)
+	}
+	base, i, ok := ParseStepChannel(c)
+	if !ok || base != ChannelStderr || i != 12 {
+		t.Fatalf("parse: %q %d %v", base, i, ok)
+	}
+	for _, bad := range []Channel{"stdout", ".1", "stdout.x", "stdout.-1"} {
+		if _, _, ok := ParseStepChannel(bad); ok {
+			t.Errorf("ParseStepChannel(%q) accepted", bad)
+		}
+	}
+}

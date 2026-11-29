@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -27,10 +28,20 @@ type session struct {
 	since    time.Time
 	software string
 	done     chan struct{} // closed when serve returns
+	ids      *proto.IDs
 
-	mu     sync.Mutex
-	why    string // why the session ended, if the plane ended it
-	closed bool
+	mu      sync.Mutex
+	why     string // why the session ended, if the plane ended it
+	closed  bool
+	pending map[uint64]*pcall
+}
+
+// pcall is a call the plane opened on the node. The read loop is the only
+// sender on ch and closes it when the session ends; gone is closed when the
+// caller stops listening.
+type pcall struct {
+	ch   chan *proto.Frame
+	gone chan struct{}
 }
 
 // close ends the session from the plane side. It does not wait; receive from
@@ -63,6 +74,7 @@ func (s *session) setReason(err error) {
 func (s *session) serve() {
 	defer close(s.done)
 	defer s.plane.unregister(s)
+	defer s.failPending()
 	defer s.conn.CloseNow() //nolint:errcheck
 
 	for {
@@ -83,8 +95,10 @@ func (s *session) serve() {
 			s.send(&proto.Frame{Header: proto.Header{Kind: proto.KindPong, ID: f.ID}})
 		case proto.KindRequest:
 			s.handle(f)
-		case proto.KindPong, proto.KindResponse, proto.KindError, proto.KindStream, proto.KindCancel:
-			// The plane opens no calls yet (Phase 3 adds exec and friends).
+		case proto.KindResponse, proto.KindError, proto.KindStream:
+			s.deliver(f)
+		case proto.KindPong, proto.KindCancel:
+			// The node opens no long calls the plane could cancel.
 		default:
 			s.setReason(fmt.Errorf("unexpected %s frame", f.Kind))
 			return
@@ -170,4 +184,140 @@ func (s *session) rotateKey(body json.RawMessage) *proto.Error {
 	s.plane.log.Info("node key rotated", "node", s.nodeID,
 		"old", keys.Fingerprint(node.PublicKey), "new", keys.Fingerprint(newPub))
 	return nil
+}
+
+// deliver routes a frame to the call the plane opened.
+func (s *session) deliver(f *proto.Frame) {
+	if proto.OpenedBy(f.ID) != proto.RolePlane {
+		return
+	}
+	s.mu.Lock()
+	pc := s.pending[f.ID]
+	if pc != nil && f.Kind != proto.KindStream {
+		delete(s.pending, f.ID)
+	}
+	s.mu.Unlock()
+	if pc == nil {
+		return
+	}
+	select {
+	case pc.ch <- f:
+	case <-pc.gone:
+	}
+}
+
+func (s *session) failPending() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	for id, pc := range s.pending {
+		close(pc.ch)
+		delete(s.pending, id)
+	}
+}
+
+// StreamFunc receives a call's stream frames in order.
+type StreamFunc func(ch proto.Channel, data []byte)
+
+// inputChunk bounds the stream frames the plane sends.
+const inputChunk = 256 << 10
+
+// call sends a request to the node and waits for the result, decoding it
+// into result and passing stream frames to stream. If input is non-nil it is
+// streamed to the node on proto.ChannelData after the request. If ctx ends
+// first, the call is cancelled on the node.
+func (s *session) call(ctx context.Context, method string, params any, input io.Reader, stream StreamFunc, result any) error {
+	id := s.ids.Next()
+	req, err := proto.Request(id, method, params)
+	if err != nil {
+		return err
+	}
+	pc := &pcall{ch: make(chan *proto.Frame, 64), gone: make(chan struct{})}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nodeOffline(s.nodeID)
+	}
+	s.pending[id] = pc
+	s.mu.Unlock()
+	defer close(pc.gone)
+	forget := func() {
+		s.mu.Lock()
+		delete(s.pending, id)
+		s.mu.Unlock()
+	}
+	if err := s.conn.Send(ctx, req); err != nil {
+		forget()
+		return err
+	}
+	if input != nil {
+		go s.sendInput(ctx, id, input)
+	}
+	var big []byte // a result sent on proto.ChannelResult
+	for {
+		select {
+		case <-ctx.Done():
+			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			s.conn.Send(cctx, &proto.Frame{Header: proto.Header{Kind: proto.KindCancel, ID: id}}) //nolint:errcheck
+			cancel()
+			forget()
+			return ctx.Err()
+		case f, ok := <-pc.ch:
+			if !ok {
+				return &proto.Error{Code: proto.CodeUnavailable, Retryable: true,
+					Message: fmt.Sprintf("node %s disconnected during the call", s.nodeID)}
+			}
+			switch f.Kind {
+			case proto.KindStream:
+				if f.Channel == proto.ChannelResult {
+					if len(big)+len(f.Payload) > maxResult {
+						forget()
+						return proto.Errorf(proto.CodeInternal, "node result exceeds %d bytes", maxResult)
+					}
+					big = append(big, f.Payload...)
+				} else if stream != nil {
+					stream(f.Channel, f.Payload)
+				}
+			case proto.KindError:
+				return f.Error
+			default:
+				if result == nil {
+					return nil
+				}
+				body := f.Body
+				if len(body) == 0 {
+					body = big
+				}
+				if len(body) == 0 {
+					return nil
+				}
+				return json.Unmarshal(body, result)
+			}
+		}
+	}
+}
+
+// maxResult bounds a JSON result sent on proto.ChannelResult.
+const maxResult = 16 << 20
+
+func (s *session) sendInput(ctx context.Context, id uint64, r io.Reader) {
+	buf := make([]byte, inputChunk)
+	var seq uint64
+	for {
+		n, err := io.ReadFull(r, buf)
+		eof := err != nil
+		if n > 0 || eof {
+			seq++
+			if serr := s.conn.Send(ctx, proto.Chunk(id, proto.ChannelData, seq, buf[:n], eof)); serr != nil {
+				return
+			}
+		}
+		if eof {
+			return
+		}
+	}
+}
+
+func nodeOffline(id string) *proto.Error {
+	return &proto.Error{Code: proto.CodeUnavailable, Retryable: true, Message: fmt.Sprintf("node %s is offline", id)}
 }

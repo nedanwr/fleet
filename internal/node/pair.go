@@ -8,15 +8,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/keys"
-	"github.com/nedanwr/fleet/internal/proto"
-	"github.com/nedanwr/fleet/internal/version"
 )
 
 // NormalizeURL accepts "fleet", "fleet.tailnet.ts.net", "http://fleet" or
@@ -108,28 +104,4 @@ func Pair(ctx context.Context, st State, planeURL, token string, hc *http.Client
 		return nil, err
 	}
 	return cfg, nil
-}
-
-// CollectProfile describes this machine. Phase 3 adds toolchains, package
-// managers and services.
-func CollectProfile() gateway.Profile {
-	host, _ := os.Hostname()
-	return gateway.Profile{
-		Hostname: host,
-		OS:       runtime.GOOS,
-		Arch:     runtime.GOARCH,
-		Shell:    defaultShell(),
-		Software: version.Version,
-		Protocol: proto.Version,
-	}
-}
-
-func defaultShell() string {
-	if runtime.GOOS == "windows" {
-		return "powershell"
-	}
-	if sh := os.Getenv("SHELL"); sh != "" {
-		return sh[strings.LastIndexByte(sh, '/')+1:]
-	}
-	return "sh"
 }

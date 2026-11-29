@@ -1,6 +1,6 @@
-// Package tools is the catalog of Fleet's agent-facing tools. The MCP server
-// (Phase 3) exposes these to agents; the node implements the ones that run
-// remotely. Keeping the catalog in one place lets the plane, node and docs
+// Package tools is the catalog of Fleet's agent-facing tools and the wire
+// types for the ones a node runs. The plane's MCP server exposes them to
+// agents; the node's runner implements the ones that run remotely. Keeping the catalog in one place lets the plane, node and docs
 // agree on names and on what ships in each release.
 package tools
 

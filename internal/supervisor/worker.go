@@ -6,15 +6,15 @@ import (
 	"log/slog"
 	"os"
 	"os/user"
-	"path/filepath"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/node"
+	"github.com/nedanwr/fleet/internal/runner"
 )
 
 // RunWorker is the worker process: started by the supervisor as the run
-// identity, it holds the plane connection and will execute all agent work.
+// identity, it holds the plane connection and executes all agent work.
 // It never sees the node key; handshakes are signed by the supervisor. It
 // exits when ctx ends or the supervisor goes away (which then restarts it).
 func RunWorker(ctx context.Context, socket string, log *slog.Logger) error {
@@ -26,11 +26,6 @@ func RunWorker(ctx context.Context, socket string, log *slog.Logger) error {
 	init, err := cl.WorkerInit(ctx)
 	if err != nil {
 		return err
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		if err := os.MkdirAll(filepath.Join(home, "workspace"), 0o750); err != nil {
-			log.Warn("creating workspace", "err", err)
-		}
 	}
 	me := init.RunAs
 	if u, err := user.Current(); err == nil {
@@ -49,11 +44,14 @@ func RunWorker(ctx context.Context, socket string, log *slog.Logger) error {
 		}
 	}()
 
+	r := runner.New(runner.Options{Elevator: cl.Elevator(), Logger: log})
 	c := &node.Client{
-		Keys:   cl.Keys(&init.Config),
-		Logger: log,
+		Keys:    cl.Keys(&init.Config),
+		Logger:  log,
+		Handler: r.Handle,
 		Profile: func() gateway.Profile {
 			p := node.CollectProfile()
+			r.Decorate(&p)
 			p.RunAs, p.Elevation = me, string(init.Elevation)
 			sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()

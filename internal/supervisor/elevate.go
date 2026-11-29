@@ -71,7 +71,7 @@ func (s *Supervisor) runElevated(ctx context.Context, call *ipc.Call, req *Eleva
 		return nil, &proto.Error{Code: proto.CodeCancelled, Message: "cancelled"}
 	}
 	res.TimedOut = errors.Is(tctx.Err(), context.DeadlineExceeded)
-	// The audit record: the plane's audit log (Phase 3) tags these calls as
+	// The node's own record; the plane's audit log tags these calls as
 	// elevated too.
 	s.log().Info("elevated command", "argv", req.Argv, "cwd", req.Cwd, "peer", call.Peer,
 		"exit_code", res.ExitCode, "timed_out", res.TimedOut, "duration_ms", res.Duration)

@@ -27,6 +27,10 @@ type ServeOptions struct {
 	HTTPS    bool   // also serve HTTPS on :443 with a tailnet certificate
 	Verbose  bool   // include tsnet's own logs
 	Logger   *slog.Logger
+	// OutputLimit and OutputRetention configure output trimming; zero
+	// values use the defaults.
+	OutputLimit     int
+	OutputRetention time.Duration
 }
 
 // Files inside the state directory.
@@ -103,7 +107,8 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		url = "https://" + dnsName
 	}
 
-	p := New(Config{Store: st, Key: key, Identity: TailscaleIdentity{lc}, Logger: log, URL: url})
+	p := New(Config{Store: st, Key: key, Identity: TailscaleIdentity{lc}, Logger: log, URL: url,
+		OutputLimit: o.OutputLimit, OutputRetention: o.OutputRetention})
 	defer p.Close()
 
 	listeners := map[string]net.Listener{}
@@ -141,7 +146,7 @@ func Serve(ctx context.Context, o ServeOptions) error {
 	}
 	serve("admin", adminLn, p.AdminHandler())
 
-	log.Info("plane ready", "plane_id", p.ID(), "url", url, "admin_socket", SocketPath(o.StateDir))
+	log.Info("plane ready", "plane_id", p.ID(), "url", url, "mcp", url+MCPPath, "admin_socket", SocketPath(o.StateDir))
 
 	select {
 	case <-ctx.Done():

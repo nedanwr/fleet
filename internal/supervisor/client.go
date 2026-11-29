@@ -9,6 +9,7 @@ import (
 	"github.com/nedanwr/fleet/internal/ipc"
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/proto"
+	"github.com/nedanwr/fleet/internal/runner"
 	"github.com/nedanwr/fleet/internal/version"
 )
 
@@ -133,4 +134,25 @@ func (k remoteKeys) HasPendingKey(ctx context.Context) (bool, error) {
 
 func (k remoteKeys) PromotePendingKey(ctx context.Context) error {
 	return k.c.call(ctx, MethodPromoteKey, nil, nil)
+}
+
+// Elevator returns a runner.Elevator that runs commands through the
+// supervisor's elevate.exec.
+func (c *Client) Elevator() runner.Elevator { return elevator{c} }
+
+type elevator struct{ c *Client }
+
+func (e elevator) Elevate(ctx context.Context, req runner.ElevateRequest, stdout, stderr io.Writer) (int, bool, error) {
+	reason := req.Reason
+	if len(reason) > 1000 {
+		reason = reason[:1000]
+	}
+	res, err := e.c.Elevate(ctx, ElevateExec{
+		Argv: req.Argv, Cwd: req.Cwd, Env: req.Env,
+		Timeout: min(req.Timeout, MaxElevateTimeout).Milliseconds(), Reason: reason,
+	}, stdout, stderr)
+	if err != nil {
+		return -1, false, err
+	}
+	return res.ExitCode, res.TimedOut, nil
 }

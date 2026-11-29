@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/keys"
+	"github.com/nedanwr/fleet/internal/mcp"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/store"
 	"github.com/nedanwr/fleet/internal/transport"
@@ -52,36 +54,55 @@ type Config struct {
 	// URL is the address nodes use to reach the plane, shown in pairing
 	// instructions. Optional.
 	URL string
+	// OutputLimit is the size above which a tool result's output stream is
+	// trimmed to head and tail. Defaults to DefaultOutputLimit.
+	OutputLimit int
+	// OutputRetention is how long full output is kept for fleet_output.
+	// Defaults to DefaultOutputRetention.
+	OutputRetention time.Duration
 }
 
 // Plane serves the node gateway.
 type Plane struct {
-	store    *store.Store
-	key      ed25519.PrivateKey
-	id       string
-	identity Identity
-	log      *slog.Logger
-	now      func() time.Time
-	url      string
-	nonces   gateway.NonceCache
+	store     *store.Store
+	key       ed25519.PrivateKey
+	id        string
+	identity  Identity
+	log       *slog.Logger
+	now       func() time.Time
+	url       string
+	nonces    gateway.NonceCache
+	limit     int
+	retention time.Duration
+	mcp       *mcp.Server
 
-	mu       sync.Mutex
-	sessions map[string]*session
-	closed   bool
+	mu        sync.Mutex
+	sessions  map[string]*session
+	closed    bool
+	lastPrune time.Time
 }
 
 // New returns a Plane. Call Close to drop all sessions.
 func New(cfg Config) *Plane {
 	p := &Plane{
-		store:    cfg.Store,
-		key:      cfg.Key,
-		id:       gateway.PlaneID(keys.Public(cfg.Key)),
-		identity: cfg.Identity,
-		log:      cfg.Logger,
-		now:      cfg.Now,
-		url:      cfg.URL,
-		sessions: make(map[string]*session),
+		store:     cfg.Store,
+		key:       cfg.Key,
+		id:        gateway.PlaneID(keys.Public(cfg.Key)),
+		identity:  cfg.Identity,
+		log:       cfg.Logger,
+		now:       cfg.Now,
+		url:       cfg.URL,
+		limit:     cfg.OutputLimit,
+		retention: cfg.OutputRetention,
+		sessions:  make(map[string]*session),
 	}
+	if p.limit <= 0 {
+		p.limit = DefaultOutputLimit
+	}
+	if p.retention <= 0 {
+		p.retention = DefaultOutputRetention
+	}
+	p.mcp = p.MCP()
 	if p.log == nil {
 		p.log = slog.Default()
 	}
@@ -94,12 +115,18 @@ func New(cfg Config) *Plane {
 // ID returns the plane's ID.
 func (p *Plane) ID() string { return p.id }
 
-// Handler serves the node-facing endpoints. It must only be exposed on the
-// tailnet, since Identity resolves callers by their tailnet address.
+// MCPPath is where the MCP endpoint is served, on the tailnet (with a bearer
+// token) and on the admin socket (for the stdio bridge).
+const MCPPath = "/mcp"
+
+// Handler serves the node-facing endpoints and the token-protected MCP
+// endpoint. It must only be exposed on the tailnet, since Identity resolves
+// callers by their tailnet address.
 func (p *Plane) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+gateway.PairPath, p.handlePair)
 	mux.HandleFunc("GET "+gateway.ConnectPath, p.handleConnect)
+	mux.Handle(MCPPath, p.tokenAuth(p.mcp.HTTPHandler()))
 	return mux
 }
 
@@ -174,6 +201,8 @@ type NodeStatus struct {
 	PairedAt     time.Time       `json:"paired_at"`
 	KeyRotatedAt time.Time       `json:"key_rotated_at,omitzero"`
 	Profile      json.RawMessage `json:"profile,omitempty"`
+	Tags         []string        `json:"tags,omitempty"`
+	Note         string          `json:"note,omitempty"` // FLEET.md
 }
 
 // Nodes lists every paired node with its online status.
@@ -190,6 +219,7 @@ func (p *Plane) Nodes(ctx context.Context) ([]NodeStatus, error) {
 			ID: n.ID, Hostname: n.Hostname, TailscaleID: n.TailscaleID,
 			Fingerprint: keys.Fingerprint(n.PublicKey), LastSeen: n.LastSeen,
 			PairedAt: n.PairedAt, KeyRotatedAt: n.KeyRotatedAt, Profile: n.Profile,
+			Tags: n.Tags, Note: n.Note,
 		}
 		if s := p.sessions[n.ID]; s != nil {
 			st.Online, st.Since = true, s.since
@@ -283,6 +313,7 @@ func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
 	s := &session{
 		plane: p, conn: conn, nodeID: node.ID, peer: peer,
 		since: p.now(), software: hello.Software, done: make(chan struct{}),
+		ids: proto.NewIDs(proto.RolePlane), pending: map[uint64]*pcall{},
 	}
 	if err := p.register(s); err != nil {
 		p.log.Warn("handshake rejected", "node", node.ID, "err", err)
@@ -405,4 +436,15 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(v) //nolint:errcheck // client went away
+}
+
+// Call forwards a tool call to a connected node; see session.call.
+func (p *Plane) Call(ctx context.Context, nodeID, method string, params any, input io.Reader, stream StreamFunc, result any) error {
+	p.mu.Lock()
+	s := p.sessions[nodeID]
+	p.mu.Unlock()
+	if s == nil {
+		return nodeOffline(nodeID)
+	}
+	return s.call(ctx, method, params, input, stream, result)
 }

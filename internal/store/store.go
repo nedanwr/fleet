@@ -1,5 +1,6 @@
 // Package store is the plane's SQLite database: join tokens, nodes, their
-// keys and profiles. It uses a pure-Go SQLite driver so the plane stays a
+// keys, profiles and notes, stored command output, the audit log and MCP
+// tokens. It uses a pure-Go SQLite driver so the plane stays a
 // static binary.
 package store
 
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -36,6 +38,8 @@ type Node struct {
 	KeyRotatedAt time.Time // zero if never rotated
 	LastSeen     time.Time // zero if never connected
 	Profile      json.RawMessage
+	Tags         []string
+	Note         string // the node's FLEET.md
 }
 
 // Store wraps the database.
@@ -65,6 +69,38 @@ var migrations = []string{
 		node_id    TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
 		data       TEXT NOT NULL,
 		updated_at INTEGER NOT NULL
+	);`,
+	`ALTER TABLE nodes ADD COLUMN tags TEXT NOT NULL DEFAULT '';
+	ALTER TABLE nodes ADD COLUMN note TEXT NOT NULL DEFAULT '';
+	CREATE TABLE outputs (
+		id         TEXT PRIMARY KEY,
+		node_id    TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		expires_at INTEGER NOT NULL,
+		data       BLOB NOT NULL
+	);
+	CREATE INDEX outputs_expiry ON outputs (expires_at);
+	CREATE TABLE audit (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		at          INTEGER NOT NULL,
+		via         TEXT NOT NULL,
+		tool        TEXT NOT NULL,
+		node_id     TEXT NOT NULL DEFAULT '',
+		hostname    TEXT NOT NULL DEFAULT '',
+		identity    TEXT NOT NULL DEFAULT '',
+		elevated    INTEGER NOT NULL DEFAULT 0,
+		command     TEXT NOT NULL DEFAULT '',
+		exit_code   INTEGER,
+		duration_ms INTEGER NOT NULL DEFAULT 0,
+		error       TEXT NOT NULL DEFAULT ''
+	);
+	CREATE INDEX audit_node ON audit (node_id, id);
+	CREATE TABLE mcp_tokens (
+		id         TEXT PRIMARY KEY,
+		name       TEXT NOT NULL,
+		hash       BLOB NOT NULL UNIQUE,
+		created_at INTEGER NOT NULL,
+		last_used  INTEGER
 	);`,
 }
 
@@ -174,7 +210,7 @@ func (s *Store) PairNode(ctx context.Context, tokenHash []byte, n Node, now time
 }
 
 const nodeColumns = `n.id, n.public_key, n.tailscale_id, n.hostname, n.paired_at,
-	n.key_rotated_at, n.last_seen, p.data`
+	n.key_rotated_at, n.last_seen, p.data, n.tags, n.note`
 
 const nodeFrom = ` FROM nodes n LEFT JOIN profiles p ON p.node_id = n.id`
 
@@ -185,9 +221,13 @@ func scanNode(row interface{ Scan(...any) error }) (Node, error) {
 		paired            int64
 		rotated, lastSeen sql.NullInt64
 		profile           sql.NullString
+		tags              string
 	)
-	if err := row.Scan(&n.ID, &pub, &n.TailscaleID, &n.Hostname, &paired, &rotated, &lastSeen, &profile); err != nil {
+	if err := row.Scan(&n.ID, &pub, &n.TailscaleID, &n.Hostname, &paired, &rotated, &lastSeen, &profile, &tags, &n.Note); err != nil {
 		return Node{}, err
+	}
+	if tags != "" {
+		n.Tags = strings.Split(tags, ",")
 	}
 	n.PublicKey = pub
 	n.PairedAt = time.Unix(paired, 0)

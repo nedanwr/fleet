@@ -1,9 +1,11 @@
 package node
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -44,10 +46,19 @@ type Client struct {
 	// LocalKeys{State}; a worker uses its supervisor instead, so it never
 	// reads the private key.
 	Keys Keys
-	// Profile describes this machine to the plane after each handshake.
-	// Defaults to CollectProfile.
+	// Profile describes this machine to the plane after each handshake,
+	// and again whenever it changes. Defaults to CollectProfile.
 	Profile func() gateway.Profile
+	// ProfileInterval is how often the profile is recomputed to look for
+	// changes. Defaults to DefaultProfileInterval.
+	ProfileInterval time.Duration
+	// Handler answers the plane's calls (the node's tools). Without one,
+	// every call is refused as unsupported.
+	Handler Handler
 }
+
+// DefaultProfileInterval is how often a connected node re-checks its profile.
+const DefaultProfileInterval = 5 * time.Minute
 
 func (c *Client) keys() Keys {
 	if c.Keys != nil {
@@ -97,13 +108,7 @@ func (c *Client) Run(ctx context.Context) error {
 		if c.OnConnect != nil {
 			c.OnConnect(s)
 		}
-		go func() {
-			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-			if err := s.Call(cctx, gateway.MethodProfile, c.profile(), nil); err != nil {
-				log.Warn("sending profile", "err", err)
-			}
-		}()
+		go c.pushProfiles(ctx, s)
 
 		select {
 		case <-ctx.Done():
@@ -121,6 +126,41 @@ func (c *Client) Run(ctx context.Context) error {
 		log.Info("reconnecting", "in", d.Round(100*time.Millisecond))
 		if !sleep(ctx, d) {
 			return nil
+		}
+	}
+}
+
+// pushProfiles sends the profile once, then again whenever it changes, until
+// the session ends.
+func (c *Client) pushProfiles(ctx context.Context, s *Session) {
+	every := c.ProfileInterval
+	if every <= 0 {
+		every = DefaultProfileInterval
+	}
+	var last []byte
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		prof := c.profile()
+		if b, err := json.Marshal(prof); err == nil && !bytes.Equal(b, last) {
+			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			err := s.Call(cctx, gateway.MethodProfile, prof, nil)
+			cancel()
+			if err != nil {
+				c.log().Warn("sending profile", "err", err)
+			} else {
+				if last != nil {
+					c.log().Info("profile changed; sent to plane")
+				}
+				last = b
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.Done():
+			return
+		case <-t.C:
 		}
 	}
 }
@@ -174,10 +214,15 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 	if ping <= 0 {
 		ping = gateway.PingInterval
 	}
+	sctx, scancel := context.WithCancel(context.Background())
 	s := &Session{
 		cfg: cfg, conn: conn, version: v, log: c.log(),
 		ids:     proto.NewIDs(proto.RoleNode),
 		pending: map[uint64]chan *proto.Frame{},
+		inbound: map[uint64]*inbound{},
+		handler: c.Handler,
+		ctx:     sctx,
+		cancel:  scancel,
 		done:    make(chan struct{}),
 	}
 	// The handshake used IDs 1 and 3.
@@ -239,8 +284,13 @@ type Session struct {
 	log     *slog.Logger
 	ids     *proto.IDs
 
+	handler Handler
+	ctx     context.Context // ends with the session; parent of inbound calls
+	cancel  context.CancelFunc
+
 	mu      sync.Mutex
 	pending map[uint64]chan *proto.Frame
+	inbound map[uint64]*inbound
 	err     error
 	done    chan struct{}
 	once    sync.Once
@@ -274,6 +324,7 @@ func (s *Session) finish(err error) {
 			delete(s.pending, id)
 		}
 		s.mu.Unlock()
+		s.cancel()
 		s.conn.CloseNow() //nolint:errcheck
 		close(s.done)
 	})
@@ -321,8 +372,20 @@ func (s *Session) readLoop(ping time.Duration) {
 				ch <- f
 			}
 		case proto.KindRequest:
-			// Phase 3 adds the node's tools. Until then, refuse politely.
-			go s.send(proto.Fail(f.ID, proto.Errorf(proto.CodeUnsupported, "method %q not implemented", f.Method)))
+			s.serveCall(s.ctx, f)
+		case proto.KindCancel:
+			s.mu.Lock()
+			if in := s.inbound[f.ID]; in != nil {
+				in.cancel()
+			}
+			s.mu.Unlock()
+		case proto.KindStream:
+			s.mu.Lock()
+			in := s.inbound[f.ID]
+			s.mu.Unlock()
+			if in != nil {
+				in.call.deliver(f)
+			}
 		case proto.KindPing:
 			go s.send(&proto.Frame{Header: proto.Header{Kind: proto.KindPong, ID: f.ID}})
 		}

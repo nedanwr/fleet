@@ -125,3 +125,76 @@ func TestRotateDeleteReopen(t *testing.T) {
 		t.Fatal("profile not deleted with node")
 	}
 }
+
+func TestNotesTagsOutputsAudit(t *testing.T) {
+	ctx := context.Background()
+	s, _ := open(t)
+	now := time.Now()
+	s.AddToken(ctx, []byte("t"), now, now.Add(time.Minute))
+	if err := s.PairNode(ctx, []byte("t"), newNode("n1", "ts1"), now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetNote(ctx, "n1", "never touch /data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetTags(ctx, "n1", []string{"prod", "web"}); err != nil {
+		t.Fatal(err)
+	}
+	n, _ := s.Node(ctx, "n1")
+	if n.Note != "never touch /data" || len(n.Tags) != 2 || n.Tags[1] != "web" {
+		t.Fatalf("node %+v", n)
+	}
+	if err := s.SetNote(ctx, "nope", "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("note on missing node: %v", err)
+	}
+
+	if err := s.PutOutput(ctx, "o-1", "n1", []byte("full"), now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	s.PutOutput(ctx, "o-old", "n1", []byte("old"), now.Add(-2*time.Hour), now.Add(-time.Hour))
+	if o, err := s.Output(ctx, "o-1", now); err != nil || string(o.Data) != "full" {
+		t.Fatalf("output: %v %q", err, o.Data)
+	}
+	if _, err := s.Output(ctx, "o-old", now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired output: %v", err)
+	}
+	if c, err := s.PruneOutputs(ctx, now); err != nil || c != 1 {
+		t.Fatalf("prune: %d %v", c, err)
+	}
+
+	code := 2
+	for i, e := range []AuditEntry{
+		{At: now, Via: "local", Tool: "fleet.exec", NodeID: "n1", Command: "make", ExitCode: &code, Elevated: true},
+		{At: now, Via: "local", Tool: "fleet.machines"},
+	} {
+		if err := s.AddAudit(ctx, e); err != nil {
+			t.Fatalf("entry %d: %v", i, err)
+		}
+	}
+	all, _ := s.Audit(ctx, AuditQuery{})
+	if len(all) != 2 || all[0].Tool != "fleet.machines" || all[1].ExitCode == nil || *all[1].ExitCode != 2 || !all[1].Elevated {
+		t.Fatalf("audit %+v", all)
+	}
+	if mine, _ := s.Audit(ctx, AuditQuery{NodeID: "n1"}); len(mine) != 1 {
+		t.Fatalf("filtered audit %+v", mine)
+	}
+	if older, _ := s.Audit(ctx, AuditQuery{Before: all[0].ID}); len(older) != 1 || older[0].ID != all[1].ID {
+		t.Fatalf("paged audit %+v", older)
+	}
+
+	if err := s.AddMCPToken(ctx, "t-1", "codex", []byte("h"), now); err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := s.MCPTokenByHash(ctx, []byte("h"), now); err != nil || tok.Name != "codex" {
+		t.Fatalf("token: %+v %v", tok, err)
+	}
+	if list, _ := s.MCPTokens(ctx); len(list) != 1 || list[0].LastUsed.IsZero() {
+		t.Fatalf("tokens %+v", list)
+	}
+	if err := s.DeleteMCPToken(ctx, "t-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MCPTokenByHash(ctx, []byte("h"), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted token: %v", err)
+	}
+}

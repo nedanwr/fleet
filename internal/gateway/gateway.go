@@ -120,20 +120,30 @@ type RotateKey struct {
 	Sig       []byte `json:"sig"`
 }
 
-// Profile describes a node. It is sent at pairing and after every handshake;
-// later phases extend it with toolchains, services and so on.
+// Profile describes a node. It is sent at pairing, after every handshake and
+// whenever it changes; the plane caches it so agents can read it without
+// touching the node.
 type Profile struct {
-	Hostname string `json:"hostname"`
-	OS       string `json:"os"`
-	Arch     string `json:"arch"`
+	Hostname  string `json:"hostname"`
+	OS        string `json:"os"`
+	Arch      string `json:"arch"`
+	OSVersion string `json:"os_version,omitempty"` // e.g. "Ubuntu 24.04.1 LTS", "macOS 15.1"
+	Kernel    string `json:"kernel,omitempty"`
+	CPUs      int    `json:"cpus,omitempty"`
+	// Shell is the shell commands run in (bash, zsh, sh, powershell, pwsh).
 	Shell    string `json:"shell,omitempty"`
 	Software string `json:"software,omitempty"`
 	Protocol uint16 `json:"protocol,omitempty"`
 	// RunAs is the user agent work runs as, and Elevation the node's
-	// elevate.exec setting (always, approve or off). Both are empty for a
-	// node running without a supervisor.
+	// elevate.exec setting (always, approve or off). Elevation is empty for
+	// a node running without a supervisor, which cannot elevate.
 	RunAs     string `json:"run_as,omitempty"`
 	Elevation string `json:"elevation,omitempty"`
+	Workspace string `json:"workspace,omitempty"` // default working directory
+	// PackageManagers and Toolchains (name to version) found on PATH.
+	PackageManagers []string          `json:"package_managers,omitempty"`
+	Toolchains      map[string]string `json:"toolchains,omitempty"`
+	Services        []string          `json:"services,omitempty"` // running system services
 }
 
 // Domain-separation prefixes so a signature made for one purpose can never be
