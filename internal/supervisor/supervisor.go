@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/ipc"
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/proto"
@@ -73,6 +74,7 @@ type Supervisor struct {
 	worker    WorkerInfo
 	reload    func()
 	approvals map[string]*approval
+	nonces    gateway.NonceCache // signed setting changes
 }
 
 func (s *Supervisor) log() *slog.Logger {
@@ -434,6 +436,13 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 	case MethodStatus:
 		return s.status(), nil
 
+	case MethodSetElevation:
+		var req gateway.SetElevation
+		if err := call.Decode(&req); err != nil {
+			return nil, err
+		}
+		return s.setElevation(call, req)
+
 	case MethodNodeUpdate:
 		return nil, proto.Errorf(proto.CodeUnsupported, "node.update is not implemented yet")
 	case MethodServiceInstall:
@@ -470,9 +479,45 @@ func (s *Supervisor) spawn(call *ipc.Call, req WorkerSpawn) (any, error) {
 	return WorkerInfo{User: set.RunAs.Name()}, nil
 }
 
+// setElevation changes the elevation setting. A worker caller must carry the
+// plane's signature; see the package documentation.
+func (s *Supervisor) setElevation(call *ipc.Call, req gateway.SetElevation) (any, error) {
+	e, err := ParseElevation(req.Elevation)
+	if err != nil {
+		return nil, badRequest(err)
+	}
+	admin := s.levelOf(call.Peer) >= levelAdmin
+	if !admin {
+		cfg, err := s.State.LoadConfig()
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now()
+		if err := gateway.VerifyElevation(cfg.PlanePublicKey, cfg.PlaneID, cfg.NodeID, req, now); err != nil {
+			s.log().Warn("elevation change refused", "err", err, "peer", call.Peer)
+			return nil, proto.Errorf(proto.CodeUnauthorized, "elevation change not signed by the plane: %v", err)
+		}
+		if !s.nonces.Use(req.Nonce, now) {
+			s.log().Warn("elevation change refused: replayed", "peer", call.Peer)
+			return nil, proto.Errorf(proto.CodeUnauthorized, "elevation change replayed")
+		}
+	}
+	set := s.settings()
+	if set.ElevationLocked && !admin {
+		return nil, proto.Errorf(proto.CodeDenied,
+			"elevation is locked to %s on this node; an admin there can change it with 'fleet-node config'", set.Elevation)
+	}
+	set.Elevation = e
+	if err := SaveSettings(s.State.Dir, set); err != nil {
+		return nil, err
+	}
+	s.log().Info("elevation setting changed", "elevation", e, "peer", call.Peer, "signed", !admin)
+	return s.status(), nil
+}
+
 func (s *Supervisor) status() Status {
 	set := s.settings()
-	st := Status{RunAs: set.RunAs.Name(), Elevation: set.Elevation, Software: version.Version}
+	st := Status{RunAs: set.RunAs.Name(), Elevation: set.Elevation, Locked: set.ElevationLocked, Software: version.Version}
 	if cfg, err := s.State.LoadConfig(); err == nil {
 		st.NodeID = cfg.NodeID
 	}

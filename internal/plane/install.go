@@ -1,0 +1,263 @@
+package plane
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"text/template"
+
+	"github.com/nedanwr/fleet/internal/version"
+)
+
+// Install paths served on the tailnet. The scripts download the node binary
+// from the plane and run 'fleet-node install', which does the real work.
+const (
+	InstallPath    = "/install"
+	InstallPS1Path = "/install.ps1"
+	DownloadPath   = "/dl/fleet-node/" // + {os}/{arch}
+)
+
+// Platforms nodes run on.
+var platforms = map[string]bool{
+	"linux/amd64": true, "linux/arm64": true,
+	"darwin/amd64": true, "darwin/arm64": true,
+	"windows/amd64": true, "windows/arm64": true,
+}
+
+// releaseURL is where tagged releases publish node binaries; the plane
+// redirects there when it has no local copy for a platform.
+const releaseURL = "https://github.com/nedanwr/fleet/releases/download/%s/fleet-node_%s_%s%s"
+
+var releaseTag = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$`)
+
+// Binaries locates node binaries to hand to installers.
+type Binaries struct {
+	// Dirs are searched in order for fleet-node_<os>_<arch>[.exe],
+	// <os>_<arch>/fleet-node[.exe] (the layout of 'make build-all'), and,
+	// for this machine's own platform, fleet-node[.exe].
+	Dirs []string
+}
+
+// DefaultBinaryDirs are searched when no directory is configured: next to
+// the plane executable, its dist/ folder, and the state directory's bin/.
+func DefaultBinaryDirs(stateDir string) []string {
+	var dirs []string
+	if exe, err := os.Executable(); err == nil {
+		if exe, err = filepath.EvalSymlinks(exe); err == nil {
+			d := filepath.Dir(exe)
+			dirs = append(dirs, d, filepath.Join(d, "dist"), filepath.Join(d, "..", "dist"))
+		}
+	}
+	return append(dirs, filepath.Join(stateDir, "bin"))
+}
+
+// Find returns the path of the node binary for goos/goarch.
+func (b Binaries) Find(goos, goarch string) (string, error) {
+	if !platforms[goos+"/"+goarch] {
+		return "", fmt.Errorf("unsupported platform %s/%s", goos, goarch)
+	}
+	ext := ""
+	if goos == "windows" {
+		ext = ".exe"
+	}
+	names := []string{
+		fmt.Sprintf("fleet-node_%s_%s%s", goos, goarch, ext),
+		filepath.Join(goos+"_"+goarch, "fleet-node"+ext),
+	}
+	if goos == runtime.GOOS && goarch == runtime.GOARCH {
+		names = append(names, "fleet-node"+ext)
+	}
+	for _, d := range b.Dirs {
+		for _, n := range names {
+			p := filepath.Join(d, n)
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+				return p, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no fleet-node binary for %s/%s; build it with 'make build-all' and start the plane with --node-binaries <dir>", goos, goarch)
+}
+
+func (p *Plane) handleDownload(w http.ResponseWriter, r *http.Request) {
+	goos, goarch := r.PathValue("os"), r.PathValue("arch")
+	path, err := p.binaries.Find(goos, goarch)
+	if err != nil {
+		if platforms[goos+"/"+goarch] && releaseTag.MatchString(version.Version) {
+			ext := ""
+			if goos == "windows" {
+				ext = ".exe"
+			}
+			http.Redirect(w, r, fmt.Sprintf(releaseURL, version.Version, goos, goarch, ext), http.StatusFound)
+			return
+		}
+		httpError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	name := "fleet-node"
+	if goos == "windows" {
+		name += ".exe"
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	http.ServeContent(w, r, name, fi.ModTime(), f)
+}
+
+// installBase is the plane URL scripts and install commands use: the
+// configured tailnet URL, or the address the request came in on.
+func (p *Plane) installBase(r *http.Request) (string, error) {
+	base := p.url
+	if base == "" && r != nil {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		base = scheme + "://" + r.Host
+	}
+	if !safeURL.MatchString(base) {
+		return "", errors.New("the plane has no usable tailnet address")
+	}
+	return base, nil
+}
+
+// safeURL keeps the URL pasted into scripts free of quotes and shell syntax.
+var safeURL = regexp.MustCompile(`^https?://[A-Za-z0-9.-]+(:\d+)?$`)
+
+func (p *Plane) handleInstallScript(tmpl *template.Template, contentType string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		base, err := p.installBase(r)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "no-store")
+		tmpl.Execute(w, map[string]string{"URL": base}) //nolint:errcheck // client went away
+	}
+}
+
+// InstallCommands are the one-line installs for a join token.
+type InstallCommands struct {
+	Shell      string `json:"sh"`         // Linux and macOS
+	PowerShell string `json:"powershell"` // Windows
+}
+
+// installCommands returns the one-liners that install a node with token.
+func installCommands(base, token string) InstallCommands {
+	return InstallCommands{
+		Shell:      fmt.Sprintf("curl -fsSL %s%s | sh -s -- --token %s", base, InstallPath, token),
+		PowerShell: fmt.Sprintf("& ([scriptblock]::Create((irm %s%s))) -Token %s", base, InstallPS1Path, token),
+	}
+}
+
+var shTemplate = template.Must(template.New("install.sh").Parse(strings.TrimLeft(`
+#!/bin/sh
+# Fleet node installer, served by the plane at {{.URL}}.
+#
+#   curl -fsSL {{.URL}}/install | sh -s -- --token <token> [--run-as fleet|<user>|root]
+#
+# It downloads fleet-node from the plane and runs 'fleet-node install', which
+# checks Tailscale, pairs this machine, asks which user agent commands run
+# as, and registers the service. Any flags are passed on to it.
+set -eu
+
+PLANE='{{.URL}}'
+
+case "$(uname -s)" in
+  Linux) os=linux ;;
+  Darwin) os=darwin ;;
+  *) echo "fleet: unsupported OS $(uname -s)" >&2; exit 1 ;;
+esac
+case "$(uname -m)" in
+  x86_64 | amd64) arch=amd64 ;;
+  aarch64 | arm64) arch=arm64 ;;
+  *) echo "fleet: unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+
+tmp=$(mktemp -d 2>/dev/null || mktemp -d -t fleet)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+echo "==> Downloading fleet-node for $os/$arch from $PLANE"
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL "$PLANE/dl/fleet-node/$os/$arch" -o "$tmp/fleet-node"
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO "$tmp/fleet-node" "$PLANE/dl/fleet-node/$os/$arch"
+else
+  echo "fleet: curl or wget is needed" >&2
+  exit 1
+fi
+chmod +x "$tmp/fleet-node"
+
+if [ "$(id -u)" -eq 0 ]; then
+  "$tmp/fleet-node" install --plane "$PLANE" "$@"
+else
+  echo "==> Installing needs root; running it with sudo"
+  sudo "$tmp/fleet-node" install --plane "$PLANE" "$@"
+fi
+`, "\n")))
+
+var ps1Template = template.Must(template.New("install.ps1").Parse(strings.TrimLeft(`
+# Fleet node installer, served by the plane at {{.URL}}.
+#
+# In an elevated PowerShell (Run as administrator):
+#
+#   & ([scriptblock]::Create((irm {{.URL}}/install.ps1))) -Token <token> [-RunAs fleet]
+#
+# It downloads fleet-node from the plane and runs 'fleet-node install', which
+# checks Tailscale, pairs this machine, asks which user agent commands run
+# as, and registers the service.
+param(
+  [string]$Token = "",
+  [string]$RunAs = "",
+  [switch]$AllowRoot,
+  [string]$Elevation = "",
+  [switch]$Yes
+)
+$ErrorActionPreference = 'Stop'
+$Plane = '{{.URL}}'
+
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  throw "Run this in an elevated PowerShell (right-click, Run as administrator)."
+}
+$arch = $env:PROCESSOR_ARCHITECTURE
+if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
+switch ($arch) {
+  'AMD64' { $arch = 'amd64' }
+  'ARM64' { $arch = 'arm64' }
+  default { throw "fleet: unsupported architecture $arch" }
+}
+
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("fleet-node-" + [guid]::NewGuid().ToString("N") + ".exe")
+Write-Host "==> Downloading fleet-node for windows/$arch from $Plane"
+$ProgressPreference = 'SilentlyContinue'
+Invoke-WebRequest -UseBasicParsing -Uri "$Plane/dl/fleet-node/windows/$arch" -OutFile $tmp
+
+$argv = @('install', '--plane', $Plane)
+if ($Token) { $argv += @('--token', $Token) }
+if ($RunAs) { $argv += @('--run-as', $RunAs) }
+if ($AllowRoot) { $argv += '--allow-root' }
+if ($Elevation) { $argv += @('--elevation', $Elevation) }
+if ($Yes) { $argv += '--yes' }
+try {
+  & $tmp @argv
+  if ($LASTEXITCODE -ne 0) { throw "fleet-node install failed (exit code $LASTEXITCODE)" }
+} finally {
+  Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+}
+`, "\n")))

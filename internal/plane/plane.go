@@ -64,6 +64,14 @@ type Config struct {
 	// VaultKey seals the secrets vault (VaultKeySize bytes). Without one, a
 	// random key is used and stored secrets do not survive a restart.
 	VaultKey []byte
+	// Binaries locates node binaries for the install scripts and push
+	// install. Defaults to DefaultBinaryDirs of no state directory.
+	Binaries Binaries
+	// SSH runs push installs. Defaults to the system ssh and scp.
+	SSH SSH
+	// Devices lists tailnet devices to offer as push install targets.
+	// Optional.
+	Devices func(context.Context) ([]Device, error)
 }
 
 // Plane serves the node gateway.
@@ -82,6 +90,11 @@ type Plane struct {
 	vaultKey  []byte
 	redact    redactor
 	hashes    xfer.HashCache // sync sources
+	binaries  Binaries
+	ssh       SSH
+	devices   func(context.Context) ([]Device, error)
+	installs  installJobs
+	local     localNode
 
 	mu        sync.Mutex
 	sessions  map[string]*session
@@ -102,7 +115,16 @@ func New(cfg Config) *Plane {
 		limit:     cfg.OutputLimit,
 		retention: cfg.OutputRetention,
 		vaultKey:  cfg.VaultKey,
+		binaries:  cfg.Binaries,
+		ssh:       cfg.SSH,
+		devices:   cfg.Devices,
 		sessions:  make(map[string]*session),
+	}
+	if len(p.binaries.Dirs) == 0 {
+		p.binaries.Dirs = DefaultBinaryDirs("")
+	}
+	if p.ssh == nil {
+		p.ssh = SystemSSH{}
 	}
 	if len(p.vaultKey) != VaultKeySize {
 		p.vaultKey = make([]byte, VaultKeySize)
@@ -139,6 +161,10 @@ func (p *Plane) Handler() http.Handler {
 	mux.HandleFunc("POST "+gateway.PairPath, p.handlePair)
 	mux.HandleFunc("GET "+gateway.ConnectPath, p.handleConnect)
 	mux.Handle(MCPPath, p.tokenAuth(p.mcp.HTTPHandler()))
+	mux.HandleFunc("GET "+InstallPath, p.handleInstallScript(shTemplate, "text/x-shellscript; charset=utf-8"))
+	mux.HandleFunc("GET "+InstallPath+".sh", p.handleInstallScript(shTemplate, "text/x-shellscript; charset=utf-8"))
+	mux.HandleFunc("GET "+InstallPS1Path, p.handleInstallScript(ps1Template, "text/plain; charset=utf-8"))
+	mux.HandleFunc("GET "+DownloadPath+"{os}/{arch}", p.handleDownload)
 	return mux
 }
 
@@ -197,6 +223,7 @@ func (p *Plane) Revoke(ctx context.Context, nodeID string) error {
 		s.close(gateway.CloseRevoked, "node revoked")
 		<-s.done
 	}
+	p.stopLocal(nodeID, p.log)
 	p.log.Info("node revoked", "node", nodeID)
 	return nil
 }
@@ -249,7 +276,7 @@ func (p *Plane) Online(nodeID string) bool {
 }
 
 func (p *Plane) handlePair(w http.ResponseWriter, r *http.Request) {
-	peer, err := p.identity.WhoIs(r.Context(), r.RemoteAddr)
+	peer, err := p.whois(r)
 	if err != nil {
 		p.log.Warn("pair: unknown peer", "addr", r.RemoteAddr, "err", err)
 		httpError(w, http.StatusForbidden, "not a tailnet peer")
@@ -300,7 +327,7 @@ func (p *Plane) handlePair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
-	peer, err := p.identity.WhoIs(r.Context(), r.RemoteAddr)
+	peer, err := p.whois(r)
 	if err != nil {
 		p.log.Warn("connect: unknown peer", "addr", r.RemoteAddr, "err", err)
 		httpError(w, http.StatusForbidden, "not a tailnet peer")

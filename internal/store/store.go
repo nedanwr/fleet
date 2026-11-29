@@ -343,3 +343,14 @@ func (s *Store) PruneTokens(ctx context.Context, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM join_tokens WHERE expires_at < ?`, now.Add(-24*time.Hour).Unix())
 	return err
 }
+
+// TokenUsedBy returns the ID of the node that paired with the join token
+// whose hash is given.
+func (s *Store) TokenUsedBy(ctx context.Context, hash []byte) (string, error) {
+	var id sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT used_by FROM join_tokens WHERE hash = ?`, hash).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !id.Valid) {
+		return "", ErrNotFound
+	}
+	return id.String, err
+}

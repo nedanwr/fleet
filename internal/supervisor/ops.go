@@ -23,8 +23,15 @@
 //	key.has_pending   worker   whether an interrupted rotation left a key
 //	key.promote       worker   make that key current once the plane accepts it
 //	supervisor.status worker   identity, worker and setting, for diagnostics
+//	settings.set_elevation worker  change the elevation setting, if signed by the plane
 //	node.update       admin    not yet implemented
 //	service.install   admin    not yet implemented over IPC; use the CLI
+//
+// settings.set_elevation is the one worker method that changes a setting. A
+// worker caller must present a request signed with the plane key pinned at
+// pairing (the dashboard's), so an agent command cannot loosen the setting
+// by calling the supervisor itself, and it is refused while an admin has
+// locked the setting locally. Admins need no signature.
 //
 // "admin" is root, SYSTEM or an elevated administrator. "worker" is any
 // process running as the run identity (agent commands included, which is
@@ -57,6 +64,7 @@ const (
 	MethodHasPendingKey  = "key.has_pending"
 	MethodPromoteKey     = "key.promote"
 	MethodStatus         = "supervisor.status"
+	MethodSetElevation   = "settings.set_elevation"
 	MethodNodeUpdate     = "node.update"
 	MethodServiceInstall = "service.install"
 )
@@ -86,6 +94,7 @@ var required = map[string]level{
 	MethodHasPendingKey:  levelWorker,
 	MethodPromoteKey:     levelWorker,
 	MethodStatus:         levelWorker,
+	MethodSetElevation:   levelWorker,
 }
 
 // UserCreate asks for a local user. Home is optional; the platform default
@@ -201,6 +210,7 @@ type Status struct {
 	NodeID    string     `json:"node_id,omitempty"`
 	RunAs     string     `json:"run_as"`
 	Elevation Elevation  `json:"elevation"`
+	Locked    bool       `json:"elevation_locked,omitempty"`
 	Worker    WorkerInfo `json:"worker"`
 	Software  string     `json:"software"`
 }

@@ -139,7 +139,10 @@ type Profile struct {
 	// a node running without a supervisor, which cannot elevate.
 	RunAs     string `json:"run_as,omitempty"`
 	Elevation string `json:"elevation,omitempty"`
-	Workspace string `json:"workspace,omitempty"` // default working directory
+	// ElevationLocked means an admin on the node pinned the setting, so
+	// the plane cannot change it.
+	ElevationLocked bool   `json:"elevation_locked,omitempty"`
+	Workspace       string `json:"workspace,omitempty"` // default working directory
 	// PackageManagers and Toolchains (name to version) found on PATH.
 	PackageManagers []string          `json:"package_managers,omitempty"`
 	Toolchains      map[string]string `json:"toolchains,omitempty"`
@@ -276,4 +279,57 @@ type SecretsRequest struct {
 // SecretsResponse carries their values.
 type SecretsResponse struct {
 	Values map[string]string `json:"values"`
+}
+
+// MethodSetElevation is how the plane changes a node's elevation setting
+// (from the dashboard). The request is signed with the plane's key, so the
+// supervisor can tell it came from the plane the node pinned at pairing and
+// not from an agent command running as the worker's user, which can reach
+// the supervisor too.
+const MethodSetElevation = "node.set_elevation"
+
+// SetElevation asks a node to change its elevation setting. Sig is the
+// plane's signature over ElevationPayload.
+type SetElevation struct {
+	NodeID    string `json:"node_id"`
+	Elevation string `json:"elevation"`
+	Nonce     []byte `json:"nonce"`
+	Time      int64  `json:"ts"`
+	Sig       []byte `json:"sig"`
+}
+
+// ElevationResult answers SetElevation with the setting now in force.
+type ElevationResult struct {
+	Elevation string `json:"elevation"`
+	Locked    bool   `json:"locked,omitempty"`
+}
+
+const ctxElevation = "fleet/v1/set-elevation\x00"
+
+// ElevationPayload is what the plane signs to change a node's elevation:
+// nonce || plane_id || node_id || ts || elevation.
+func ElevationPayload(nonce []byte, planeID, nodeID, elevation string, ts int64) []byte {
+	return appendString(payload(ctxElevation, nonce, planeID, nodeID, ts), elevation)
+}
+
+// SignElevation builds a SetElevation request signed by the plane's key.
+func SignElevation(key ed25519.PrivateKey, planeID, nodeID, elevation string, now time.Time) SetElevation {
+	req := SetElevation{NodeID: nodeID, Elevation: elevation, Nonce: NewNonce(), Time: now.Unix()}
+	req.Sig = ed25519.Sign(key, ElevationPayload(req.Nonce, planeID, nodeID, elevation, req.Time))
+	return req
+}
+
+// VerifyElevation checks a SetElevation request against the pinned plane
+// key: node, timestamp window and signature. Replay of the nonce is the
+// caller's to check, with a NonceCache.
+func VerifyElevation(planePub ed25519.PublicKey, planeID, nodeID string, req SetElevation, now time.Time) error {
+	if req.NodeID != nodeID {
+		return fmt.Errorf("request is for node %q, not %q", req.NodeID, nodeID)
+	}
+	if len(req.Nonce) != NonceSize {
+		return fmt.Errorf("nonce is %d bytes", len(req.Nonce))
+	}
+	return Verify(planePub, Proof{Time: req.Time, Sig: req.Sig}, now, func(ts int64) []byte {
+		return ElevationPayload(req.Nonce, planeID, nodeID, req.Elevation, ts)
+	})
 }

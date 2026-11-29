@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/ipc"
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/proto"
@@ -81,6 +82,13 @@ func (c *Client) Pending(ctx context.Context) ([]Pending, error) {
 // Decide approves or denies a pending elevation request.
 func (c *Client) Decide(ctx context.Context, id string, approve bool) error {
 	return c.call(ctx, MethodElevateDecide, Decide{ID: id, Approve: approve}, nil)
+}
+
+// SetElevation changes the elevation setting. A worker passes the request the
+// plane signed; an admin may pass an unsigned one.
+func (c *Client) SetElevation(ctx context.Context, req gateway.SetElevation) (*Status, error) {
+	var res Status
+	return &res, c.call(ctx, MethodSetElevation, req, &res)
 }
 
 // SpawnWorker restarts the worker, optionally as a new run identity.

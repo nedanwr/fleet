@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +33,15 @@ type ServeOptions struct {
 	// values use the defaults.
 	OutputLimit     int
 	OutputRetention time.Duration
+	// UIAddr is the loopback address the dashboard listens on; empty
+	// disables it. UI is the compiled web app.
+	UIAddr string
+	UI     fs.FS
+	// LocalNode runs a node for this machine inside the plane.
+	LocalNode bool
+	// NodeBinaries are directories holding node binaries for installers;
+	// DefaultBinaryDirs if empty.
+	NodeBinaries []string
 }
 
 // Files inside the state directory.
@@ -112,8 +123,13 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		url = "https://" + dnsName
 	}
 
+	bins := o.NodeBinaries
+	if len(bins) == 0 {
+		bins = DefaultBinaryDirs(o.StateDir)
+	}
 	p := New(Config{Store: st, Key: key, Identity: TailscaleIdentity{lc}, Logger: log, URL: url,
-		OutputLimit: o.OutputLimit, OutputRetention: o.OutputRetention, VaultKey: vaultKey})
+		OutputLimit: o.OutputLimit, OutputRetention: o.OutputRetention, VaultKey: vaultKey,
+		Binaries: Binaries{Dirs: bins}, Devices: tailnetDevices(lc)})
 	defer p.Close()
 
 	listeners := map[string]net.Listener{}
@@ -150,8 +166,32 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		serve(name, ln, p.Handler())
 	}
 	serve("admin", adminLn, p.AdminHandler())
+	uiURL := ""
+	if o.UIAddr != "" {
+		host, _, err := net.SplitHostPort(o.UIAddr)
+		if err != nil {
+			return fmt.Errorf("--ui: %w", err)
+		}
+		if !loopbackHost(host) {
+			return fmt.Errorf("--ui must be a loopback address such as %s, not %s", DefaultUIAddr, o.UIAddr)
+		}
+		ln, err := net.Listen("tcp", o.UIAddr)
+		if err != nil {
+			return fmt.Errorf("dashboard: %w", err)
+		}
+		uiURL = "http://" + strings.Replace(ln.Addr().String(), "127.0.0.1", "localhost", 1)
+		serve("dashboard", ln, p.UIHandler(o.UI))
+	}
+	if o.LocalNode {
+		if err := p.StartLocalNode(ctx, filepath.Join(o.StateDir, "local-node")); err != nil {
+			log.Warn("local node not started", "err", err)
+		}
+	}
 
 	log.Info("plane ready", "plane_id", p.ID(), "url", url, "mcp", url+MCPPath, "admin_socket", SocketPath(o.StateDir))
+	if uiURL != "" {
+		log.Info("dashboard ready: open " + uiURL)
+	}
 
 	select {
 	case <-ctx.Done():
@@ -165,6 +205,34 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		srv.Shutdown(sctx) //nolint:errcheck
 	}
 	return err
+}
+
+// tailnetDevices lists the other devices on the tailnet as push install
+// targets.
+func tailnetDevices(lc *local.Client) func(context.Context) ([]Device, error) {
+	return func(ctx context.Context) ([]Device, error) {
+		st, err := lc.Status(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := []Device{}
+		for _, ps := range st.Peer {
+			if ps == nil {
+				continue
+			}
+			dns := strings.TrimSuffix(ps.DNSName, ".")
+			name := dns
+			if name == "" {
+				name = ps.HostName
+			}
+			out = append(out, Device{
+				Name: name, DNSName: dns, OS: ps.OS, Online: ps.Online,
+				Source: "tailnet", TailscaleID: string(ps.ID),
+			})
+		}
+		slices.SortFunc(out, func(a, b Device) int { return strings.Compare(a.Name, b.Name) })
+		return out, nil
+	}
 }
 
 // TailscaleIdentity resolves peers through tsnet's local API.

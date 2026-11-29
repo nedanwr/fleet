@@ -92,3 +92,13 @@ func (s State) loadPendingKey() (ed25519.PrivateKey, error) { return keys.Load(s
 func (s State) promotePendingKey() error { return os.Rename(s.pendingKeyPath(), s.KeyPath()) }
 
 func (s State) removePendingKey() { os.Remove(s.pendingKeyPath()) } //nolint:errcheck
+
+// Unpair removes the pairing record so the machine can pair again. The key
+// is kept.
+func (s State) Unpair() error {
+	err := os.Remove(s.configPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}

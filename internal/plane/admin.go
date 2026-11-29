@@ -19,7 +19,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/keys"
+	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/store"
 )
 
@@ -30,9 +32,10 @@ import (
 
 // TokenResponse answers a token request.
 type TokenResponse struct {
-	Token       string    `json:"token"`
-	ExpiresAt   time.Time `json:"expires_at"`
-	PairCommand string    `json:"pair_command,omitempty"`
+	Token       string           `json:"token"`
+	ExpiresAt   time.Time        `json:"expires_at"`
+	PairCommand string           `json:"pair_command,omitempty"`
+	Install     *InstallCommands `json:"install,omitempty"`
 }
 
 // AdminHandler serves the admin API.
@@ -64,9 +67,46 @@ func (p *Plane) AdminHandler() http.Handler {
 		}
 		res := TokenResponse{Token: token, ExpiresAt: exp}
 		if p.url != "" {
-			res.PairCommand = fmt.Sprintf("fleet-node pair --plane %s --token %s", p.url, token)
+			res.PairCommand = fmt.Sprintf("fleet-node install --plane %s --token %s", p.url, token)
+			ic := installCommands(p.url, token)
+			res.Install = &ic
 		}
 		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("GET /admin/plane", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, p.Info())
+	})
+	mux.HandleFunc("GET /admin/devices", func(w http.ResponseWriter, r *http.Request) {
+		list, err := p.Devices(r.Context())
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+	mux.HandleFunc("POST /admin/installs", func(w http.ResponseWriter, r *http.Request) {
+		var req InstallRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			httpError(w, http.StatusBadRequest, "bad request body")
+			return
+		}
+		job, err := p.StartInstall(req)
+		if err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, job)
+	})
+	mux.HandleFunc("GET /admin/installs", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, p.Installs())
+	})
+	mux.HandleFunc("GET /admin/installs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		job, ok := p.Install(r.PathValue("id"))
+		if !ok {
+			httpError(w, http.StatusNotFound, "no such install")
+			return
+		}
+		writeJSON(w, http.StatusOK, job)
 	})
 	mux.HandleFunc("GET /admin/nodes", func(w http.ResponseWriter, r *http.Request) {
 		nodes, err := p.Nodes(r.Context())
@@ -104,6 +144,28 @@ func (p *Plane) AdminHandler() http.Handler {
 			return
 		}
 		p.updateNode(w, r, func(ctx context.Context, id string) error { return p.store.SetTags(ctx, id, tags) })
+	})
+	mux.HandleFunc("PUT /admin/nodes/{id}/elevation", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Elevation string `json:"elevation"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+			httpError(w, http.StatusBadRequest, "bad request body")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), elevationTimeout)
+		defer cancel()
+		res, err := p.SetElevation(ctx, r.PathValue("id"), req.Elevation)
+		if err != nil {
+			msg := err.Error()
+			var pe *proto.Error
+			if errors.As(err, &pe) {
+				msg = pe.Message
+			}
+			httpError(w, protoStatus(err), msg)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("GET /admin/audit", func(w http.ResponseWriter, r *http.Request) {
 		q := store.AuditQuery{}
@@ -207,6 +269,27 @@ func (p *Plane) AdminHandler() http.Handler {
 		}
 	})
 	return mux
+}
+
+// protoStatus maps a proto error code to an HTTP status.
+func protoStatus(err error) int {
+	var pe *proto.Error
+	if !errors.As(err, &pe) {
+		return http.StatusInternalServerError
+	}
+	switch pe.Code {
+	case proto.CodeBadRequest:
+		return http.StatusBadRequest
+	case proto.CodeNotFound:
+		return http.StatusNotFound
+	case proto.CodeUnauthorized, proto.CodeDenied:
+		return http.StatusForbidden
+	case proto.CodeUnsupported:
+		return http.StatusNotImplemented
+	case proto.CodeUnavailable:
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusInternalServerError
 }
 
 // maxNote bounds a node's FLEET.md.
@@ -368,6 +451,28 @@ func (c *AdminClient) SetNote(ctx context.Context, node, note string) error {
 // SetTags replaces a node's tags.
 func (c *AdminClient) SetTags(ctx context.Context, node string, tags []string) error {
 	return c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/tags", map[string][]string{"tags": tags}, nil)
+}
+
+// SetElevation changes a node's elevation setting.
+func (c *AdminClient) SetElevation(ctx context.Context, node, elevation string) (gateway.ElevationResult, error) {
+	var res gateway.ElevationResult
+	err := c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/elevation",
+		map[string]string{"elevation": elevation}, &res)
+	return res, err
+}
+
+// StartInstall starts a push install over SSH.
+func (c *AdminClient) StartInstall(ctx context.Context, req InstallRequest) (InstallJob, error) {
+	var res InstallJob
+	err := c.do(ctx, http.MethodPost, "/admin/installs", req, &res)
+	return res, err
+}
+
+// Install reads a push install's progress.
+func (c *AdminClient) Install(ctx context.Context, id string) (InstallJob, error) {
+	var res InstallJob
+	err := c.do(ctx, http.MethodGet, "/admin/installs/"+url.PathEscape(id), nil, &res)
+	return res, err
 }
 
 // Audit reads the audit log, newest first.

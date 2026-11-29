@@ -10,6 +10,7 @@ import (
 
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/node"
+	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/runner"
 )
 
@@ -46,9 +47,14 @@ func RunWorker(ctx context.Context, socket string, log *slog.Logger) error {
 
 	r := runner.New(runner.Options{Elevator: cl.Elevator(), Logger: log})
 	c := &node.Client{
-		Keys:    cl.Keys(&init.Config),
-		Logger:  log,
-		Handler: r.Handle,
+		Keys:   cl.Keys(&init.Config),
+		Logger: log,
+		Handler: func(ctx context.Context, call *node.Call) (any, error) {
+			if call.Method == gateway.MethodSetElevation {
+				return setElevation(ctx, cl, call)
+			}
+			return r.Handle(ctx, call)
+		},
 		Profile: func() gateway.Profile {
 			p := node.CollectProfile()
 			r.Decorate(&p)
@@ -56,7 +62,7 @@ func RunWorker(ctx context.Context, socket string, log *slog.Logger) error {
 			sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			if st, err := cl.Status(sctx); err == nil {
-				p.Elevation = string(st.Elevation)
+				p.Elevation, p.ElevationLocked = string(st.Elevation), st.Locked
 			}
 			return p
 		},
@@ -66,6 +72,24 @@ func RunWorker(ctx context.Context, socket string, log *slog.Logger) error {
 		return errors.New("lost the connection to the supervisor")
 	}
 	return err
+}
+
+// setElevation passes the plane's signed request on to the supervisor, which
+// checks the signature itself: the worker is not trusted to.
+func setElevation(ctx context.Context, cl *Client, call *node.Call) (any, error) {
+	var req gateway.SetElevation
+	if err := call.Decode(&req); err != nil {
+		return nil, err
+	}
+	st, err := cl.SetElevation(ctx, req)
+	if err != nil {
+		var pe *proto.Error
+		if errors.As(err, &pe) {
+			return nil, pe
+		}
+		return nil, err
+	}
+	return gateway.ElevationResult{Elevation: string(st.Elevation), Locked: st.Locked}, nil
 }
 
 func isDone(ch <-chan struct{}) bool {

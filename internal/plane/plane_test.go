@@ -60,6 +60,10 @@ type harness struct {
 	p      *plane.Plane
 	srv    *http.Server
 	served chan struct{}
+	// extra configures the plane; URL is filled in with the harness's own
+	// address when withURL is set.
+	extra   plane.Config
+	withURL bool
 }
 
 func newHarness(t *testing.T) *harness {
@@ -96,7 +100,12 @@ func (h *harness) start() {
 	}
 	h.addr = ln.Addr().String()
 	h.st = st
-	h.p = plane.New(plane.Config{Store: st, Key: h.key, Identity: h.dev, Logger: quietLogger()})
+	cfg := h.extra
+	cfg.Store, cfg.Key, cfg.Identity, cfg.Logger = st, h.key, h.dev, quietLogger()
+	if h.withURL {
+		cfg.URL = h.url()
+	}
+	h.p = plane.New(cfg)
 	h.srv = &http.Server{Handler: h.p.Handler()}
 	h.served = make(chan struct{})
 	go func() { h.srv.Serve(ln); close(h.served) }()

@@ -76,3 +76,28 @@ func TestIDs(t *testing.T) {
 		t.Fatal("plane id not stable")
 	}
 }
+
+func TestSignedElevation(t *testing.T) {
+	k, _ := keys.Generate()
+	pub := keys.Public(k)
+	now := time.Now()
+	req := SignElevation(k, "p-a", "n-b", "always", now)
+	if err := VerifyElevation(pub, "p-a", "n-b", req, now); err != nil {
+		t.Fatalf("valid request rejected: %v", err)
+	}
+	if err := VerifyElevation(pub, "p-a", "n-c", req, now); err == nil {
+		t.Fatal("request for another node accepted")
+	}
+	forged := req
+	forged.Elevation = "off"
+	if err := VerifyElevation(pub, "p-a", "n-b", forged, now); err == nil {
+		t.Fatal("changed setting accepted")
+	}
+	if err := VerifyElevation(pub, "p-a", "n-b", req, now.Add(2*ClockSkew)); err == nil {
+		t.Fatal("stale request accepted")
+	}
+	other, _ := keys.Generate()
+	if err := VerifyElevation(keys.Public(other), "p-a", "n-b", req, now); err == nil {
+		t.Fatal("request accepted under the wrong key")
+	}
+}

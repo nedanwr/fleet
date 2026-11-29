@@ -99,6 +99,9 @@ func (r RunAs) validate() error {
 type Settings struct {
 	RunAs     RunAs     `json:"run_as"`
 	Elevation Elevation `json:"elevation"`
+	// ElevationLocked refuses changes to Elevation from the plane; only an
+	// admin on the node can change it then.
+	ElevationLocked bool `json:"elevation_locked,omitempty"`
 }
 
 // DefaultSettings: a dedicated fleet user, and elevation allowed, since Fleet

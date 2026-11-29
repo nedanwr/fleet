@@ -307,7 +307,7 @@ func (p *Plane) toolMachines(ctx context.Context, a *audit, args json.RawMessage
 	}
 	if shown == 0 {
 		if len(nodes) == 0 {
-			return mcp.Text("No nodes are paired yet. The user adds one with 'fleet-plane token' and 'fleet-node pair' on the machine."), nil
+			return mcp.Text("No nodes are paired yet. The user adds one from the dashboard's Add machine page, or with 'fleet-plane install <ssh-host>'."), nil
 		}
 		return mcp.Text("No nodes match."), nil
 	}

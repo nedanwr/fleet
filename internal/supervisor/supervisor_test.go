@@ -476,3 +476,64 @@ func TestSupervisedWorker(t *testing.T) {
 	})
 	waitFor(t, "worker to reconnect", func() bool { return p.Online(cfg.NodeID) })
 }
+
+func TestSetElevation(t *testing.T) {
+	planeKey, _ := keys.Generate()
+	planeID := gateway.PlaneID(keys.Public(planeKey))
+	dir := t.TempDir()
+	cfg := node.Config{NodeID: "n-test", PlaneID: planeID, PlaneURL: "http://fleet", PlanePublicKey: keys.Public(planeKey)}
+	b, _ := json.Marshal(cfg)
+	if err := os.WriteFile(filepath.Join(dir, "node.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var lvl atomic.Int32
+	s := &Supervisor{State: node.State{Dir: dir}}
+	c := serveIPC(t, s, &lvl)
+	ctx := context.Background()
+	elevation := func() Elevation {
+		set, err := LoadSettings(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return set.Elevation
+	}
+
+	lvl.Store(int32(levelWorker))
+	// An agent command runs as the worker's user and can call the
+	// supervisor, but cannot sign as the plane.
+	unsigned := gateway.SetElevation{NodeID: "n-test", Elevation: "off", Nonce: gateway.NewNonce(), Time: time.Now().Unix()}
+	if _, err := c.SetElevation(ctx, unsigned); code(err) != proto.CodeUnauthorized {
+		t.Fatalf("unsigned change as worker: %v", err)
+	}
+	other, _ := keys.Generate()
+	if _, err := c.SetElevation(ctx, gateway.SignElevation(other, planeID, "n-test", "off", time.Now())); code(err) != proto.CodeUnauthorized {
+		t.Fatalf("change signed by another key: %v", err)
+	}
+	if _, err := c.SetElevation(ctx, gateway.SignElevation(planeKey, planeID, "n-other", "off", time.Now())); code(err) != proto.CodeUnauthorized {
+		t.Fatalf("change for another node: %v", err)
+	}
+
+	req := gateway.SignElevation(planeKey, planeID, "n-test", "approve", time.Now())
+	st, err := c.SetElevation(ctx, req)
+	if err != nil || st.Elevation != ElevationApprove || elevation() != ElevationApprove {
+		t.Fatalf("signed change: %+v, %v", st, err)
+	}
+	if _, err := c.SetElevation(ctx, req); code(err) != proto.CodeUnauthorized {
+		t.Fatalf("replayed change: %v", err)
+	}
+	if _, err := c.SetElevation(ctx, gateway.SignElevation(planeKey, planeID, "n-test", "sometimes", time.Now())); code(err) != proto.CodeBadRequest {
+		t.Fatalf("bad setting: %v", err)
+	}
+
+	// Locked: the plane cannot change it, an admin still can.
+	set, _ := LoadSettings(dir)
+	set.ElevationLocked = true
+	SaveSettings(dir, set)
+	if _, err := c.SetElevation(ctx, gateway.SignElevation(planeKey, planeID, "n-test", "always", time.Now())); code(err) != proto.CodeDenied {
+		t.Fatalf("change while locked: %v", err)
+	}
+	lvl.Store(int32(levelAdmin))
+	if st, err := c.SetElevation(ctx, gateway.SetElevation{Elevation: "off"}); err != nil || !st.Locked || elevation() != ElevationOff {
+		t.Fatalf("admin change while locked: %+v, %v", st, err)
+	}
+}
