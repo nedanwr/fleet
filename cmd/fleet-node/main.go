@@ -34,6 +34,7 @@ Usage:
   fleet-node <command> [flags]
 
 Commands:
+  install     Install this machine as a node in one step (Tailscale, pairing, service)
   pair        Pair this machine with a plane using a join token
   service     Install or uninstall the supervisor as a system service
   supervise   Run the supervisor and its worker (what the service runs)
@@ -46,9 +47,9 @@ Commands:
   version     Print build information
   help        Show this help
 
-Typical setup, as root or an elevated administrator:
-  fleet-node pair --token <token>
-  fleet-node service install
+Typical setup, as root or an elevated administrator (the dashboard's Add
+machine page gives the full command, or installs over SSH for you):
+  fleet-node install --plane http://fleet.<tailnet>.ts.net --token <token>
 
 Run 'fleet-node <command> -h' for a command's flags.
 `
@@ -65,6 +66,8 @@ func run(args []string) int {
 	cmd, rest := args[0], args[1:]
 	var err error
 	switch cmd {
+	case "install":
+		err = installNode(rest)
 	case "pair":
 		err = pair(rest)
 	case "run":
@@ -329,6 +332,8 @@ func config(args []string) error {
 	runAs := fs.String("run-as", "", "run agent work as `who`: fleet (a dedicated user, default), an existing user, or root")
 	allowRoot := fs.Bool("allow-root", false, "confirm --run-as root (no privilege separation)")
 	elevation := fs.String("elevation", "", "elevated commands: always, approve (each one) or off")
+	lock := fs.Bool("lock", false, "pin the elevation setting so the plane's dashboard cannot change it")
+	unlock := fs.Bool("unlock", false, "let the plane's dashboard change the elevation setting again")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -336,23 +341,42 @@ func config(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *runAs == "" && *elevation == "" {
-		fmt.Printf("run as:    %s\nelevation: %s\n", set.RunAs.Name(), set.Elevation)
+	if *runAs == "" && *elevation == "" && !*lock && !*unlock {
+		locked := ""
+		if set.ElevationLocked {
+			locked = " (locked)"
+		}
+		fmt.Printf("run as:    %s\nelevation: %s%s\n", set.RunAs.Name(), set.Elevation, locked)
 		return nil
+	}
+	if *lock && *unlock {
+		return errors.New("pass --lock or --unlock, not both")
 	}
 	if !node.Privileged() {
 		return errors.New("changing settings needs root (an elevated administrator on Windows)")
 	}
-	if *elevation != "" {
-		e, err := supervisor.ParseElevation(*elevation)
-		if err != nil {
-			return err
+	if *elevation != "" || *lock || *unlock {
+		if *elevation != "" {
+			e, err := supervisor.ParseElevation(*elevation)
+			if err != nil {
+				return err
+			}
+			set.Elevation = e
 		}
-		set.Elevation = e
+		if *lock || *unlock {
+			set.ElevationLocked = *lock
+		}
 		if err := supervisor.SaveSettings(*state, set); err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "Elevation set to %s.\n", e)
+		switch {
+		case *lock:
+			fmt.Fprintf(os.Stderr, "Elevation set to %s and locked.\n", set.Elevation)
+		case *unlock:
+			fmt.Fprintf(os.Stderr, "Elevation set to %s; the dashboard may change it.\n", set.Elevation)
+		default:
+			fmt.Fprintf(os.Stderr, "Elevation set to %s.\n", set.Elevation)
+		}
 	}
 	if *runAs != "" {
 		r, err := supervisor.ParseRunAs(*runAs, *allowRoot)

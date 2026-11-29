@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/nedanwr/fleet/internal/mcp"
 	"github.com/nedanwr/fleet/internal/plane"
+	"github.com/nedanwr/fleet/internal/runner"
 	"github.com/nedanwr/fleet/internal/version"
 	"github.com/nedanwr/fleet/web"
 )
@@ -32,16 +34,20 @@ Usage:
 Commands:
   serve      Join the tailnet and accept node connections
   mcp        Serve MCP on stdin/stdout for a local agent (bridges to 'serve')
-  token      Issue a one-time join token for a new node
+  token      Issue a one-time join token and print the install commands
+  install    Install a node on a machine over SSH (push install)
   nodes      List paired nodes and whether they are online
   note       Set a node's FLEET.md, the note agents read before acting
   tag        Set a node's tags
+  elevation  Set a node's elevation setting (always, approve or off)
   audit      Show the audit log of agent tool calls
   mcp-token  Create, list or revoke tokens for the tailnet MCP endpoint
   secret     Set, list or remove secrets in the vault
   revoke     Revoke a node's key and drop its connection
   version    Print build information
   help       Show this help
+
+The dashboard runs at http://localhost:7700 while 'serve' is running.
 
 Connect a local agent:
   claude mcp add fleet -- fleet-plane mcp
@@ -62,6 +68,12 @@ func run(args []string) int {
 	cmd, rest := args[0], args[1:]
 	var err error
 	switch cmd {
+	case runner.EnvDumpCommand: // run by the local node's shell sessions
+		return runner.EnvDump(rest)
+	case "install":
+		err = pushInstall(rest)
+	case "elevation":
+		err = elevation(rest)
 	case "serve":
 		err = serve(rest)
 	case "token":
@@ -123,6 +135,10 @@ func serve(args []string) error {
 	verbose := fs.Bool("verbose", false, "debug logging, including tsnet")
 	outputLimit := fs.Int("output-limit", plane.DefaultOutputLimit, "trim tool output streams larger than this many `bytes` to head and tail")
 	retention := fs.Duration("output-retention", plane.DefaultOutputRetention, "keep full output of trimmed results this long")
+	ui := fs.String("ui", plane.DefaultUIAddr, "loopback `address` for the dashboard; empty to disable")
+	localNode := fs.Bool("local-node", true, "run a node for this machine inside the plane")
+	var bins stringList
+	fs.Var(&bins, "node-binaries", "`directory` of fleet-node binaries for installers (fleet-node_<os>_<arch>); repeatable")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -136,10 +152,15 @@ func serve(args []string) error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return plane.Serve(ctx, plane.ServeOptions{
+	o := plane.ServeOptions{
 		StateDir: *state, Hostname: *hostname, HTTPS: *https, Verbose: *verbose, Logger: log,
 		OutputLimit: *outputLimit, OutputRetention: *retention,
-	})
+		UIAddr: *ui, LocalNode: *localNode, NodeBinaries: bins,
+	}
+	if web.Built() {
+		o.UI = web.Dist()
+	}
+	return plane.Serve(ctx, o)
 }
 
 func admin(state string) (*plane.AdminClient, context.Context, context.CancelFunc) {
@@ -160,8 +181,11 @@ func token(args []string) error {
 		return err
 	}
 	fmt.Println(res.Token)
-	fmt.Fprintf(os.Stderr, "\nSingle use, expires %s. On the new machine run:\n\n  %s\n\n",
-		res.ExpiresAt.Local().Format("15:04 MST"), res.PairCommand)
+	if res.Install != nil {
+		fmt.Fprintf(os.Stderr, "\nSingle use, expires %s. On the new machine run, on Linux or macOS:\n\n  %s\n\n"+
+			"or on Windows, in an elevated PowerShell:\n\n  %s\n\n",
+			res.ExpiresAt.Local().Format("15:04 MST"), res.Install.Shell, res.Install.PowerShell)
+	}
 	return nil
 }
 
@@ -305,6 +329,75 @@ func note(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "FLEET.md for %s updated.\n", fs.Arg(0))
 	return nil
+}
+
+func elevation(args []string) error {
+	fs, state := flags("elevation", "<node> always|approve|off")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		fs.Usage()
+		return fmt.Errorf("expected a node and a setting")
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	res, err := ac.SetElevation(ctx, fs.Arg(0), fs.Arg(1))
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "Elevation on %s is now %s.\n", fs.Arg(0), res.Elevation)
+	return nil
+}
+
+func pushInstall(args []string) error {
+	fs, state := flags("install", "<ssh-destination>")
+	runAs := fs.String("run-as", "", "run agent work as `who`: fleet (default), an existing user, or root")
+	allowRoot := fs.Bool("allow-root", false, "confirm --run-as root")
+	elev := fs.String("elevation", "", "elevated commands: always, approve or off")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: fleet-plane install [flags] <ssh-destination>\n\n"+
+			"Installs a node on a machine over SSH, using your ssh config and agent: detects\n"+
+			"its OS and architecture, copies fleet-node there and runs 'fleet-node install'.\n"+
+			"The SSH user must be root, have passwordless sudo, or be a Windows administrator.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return fmt.Errorf("expected one SSH destination")
+	}
+	ac := plane.NewAdminClient(plane.SocketPath(*state))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	job, err := ac.StartInstall(ctx, plane.InstallRequest{Target: fs.Arg(0), RunAs: *runAs, AllowRoot: *allowRoot, Elevation: *elev})
+	if err != nil {
+		return err
+	}
+	shown := 0
+	for {
+		if len(job.Log) > shown {
+			fmt.Fprint(os.Stderr, job.Log[shown:])
+			shown = len(job.Log)
+		}
+		switch job.State {
+		case plane.InstallDone:
+			fmt.Fprintf(os.Stderr, "\n%s is online as node %s.\n", fs.Arg(0), job.NodeID)
+			return nil
+		case plane.InstallFailed:
+			return errors.New(job.Error)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+		if job, err = ac.Install(ctx, job.ID); err != nil {
+			return err
+		}
+	}
 }
 
 func tag(args []string) error {
