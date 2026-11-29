@@ -16,6 +16,8 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/nedanwr/fleet/internal/mcp"
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/version"
@@ -36,6 +38,7 @@ Commands:
   tag        Set a node's tags
   audit      Show the audit log of agent tool calls
   mcp-token  Create, list or revoke tokens for the tailnet MCP endpoint
+  secret     Set, list or remove secrets in the vault
   revoke     Revoke a node's key and drop its connection
   version    Print build information
   help       Show this help
@@ -77,6 +80,8 @@ func run(args []string) int {
 		err = audit(rest)
 	case "mcp-token":
 		err = mcpToken(rest)
+	case "secret", "secrets":
+		err = secret(rest)
 	case "version", "--version", "-v":
 		ui := "none"
 		if web.Built() {
@@ -434,4 +439,122 @@ func mcpToken(args []string) error {
 		return nil
 	}
 	return fmt.Errorf("unknown action %q; use create, list or revoke", action)
+}
+
+// stringList is a repeatable string flag.
+type stringList []string
+
+func (l *stringList) String() string     { return strings.Join(*l, ",") }
+func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
+
+func secret(args []string) error {
+	fs, state := flags("secret", "set <name> | list | rm <name>")
+	var nodes, tags stringList
+	fs.Var(&nodes, "node", "set: a `node` (hostname or ID) that may use the secret; repeatable")
+	fs.Var(&tags, "tag", "set: nodes with this `tag` may use the secret; repeatable")
+	all := fs.Bool("all", false, "set: every node may use the secret")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage:\n"+
+			"  fleet-plane secret set <name> (--node <node> | --tag <tag> | --all)...  # value read from stdin\n"+
+			"  fleet-plane secret list\n"+
+			"  fleet-plane secret rm <name>\n\n"+
+			"Agents see only names, and pass them in a command's environment as\n"+
+			"secret://<name>; the value is filled in on the node and redacted from output.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if len(args) == 0 {
+		fs.Usage()
+		return fmt.Errorf("expected set, list or rm")
+	}
+	if strings.HasPrefix(args[0], "-") {
+		return fs.Parse(args) // -h, --help
+	}
+	action, rest := args[0], args[1:]
+	var name string
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		name, rest = rest[0], rest[1:]
+	}
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	if name == "" && fs.NArg() > 0 {
+		name = fs.Arg(0)
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	switch action {
+	case "set":
+		if name == "" {
+			return fmt.Errorf("usage: fleet-plane secret set <name> --node <node>")
+		}
+		scope := append([]string{}, nodes...)
+		for _, t := range tags {
+			scope = append(scope, "tag:"+t)
+		}
+		if *all {
+			scope = append(scope, "*")
+		}
+		if len(scope) == 0 {
+			return fmt.Errorf("say which nodes may use %s: --node, --tag or --all", name)
+		}
+		value, err := readSecret(name)
+		if err != nil {
+			return err
+		}
+		if err := ac.SetSecret(ctx, name, value, scope); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Secret %s stored. Agents pass it as env {\"VAR\": \"secret://%s\"}.\n", name, name)
+		return nil
+	case "list", "ls":
+		list, err := ac.Secrets(ctx)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			fmt.Fprintln(os.Stderr, "No secrets. Add one with 'fleet-plane secret set <name> --node <node>'.")
+			return nil
+		}
+		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "NAME\tNODES\tUPDATED")
+		for _, s := range list {
+			updated := s.Updated
+			if t, err := time.Parse(time.RFC3339, s.Updated); err == nil {
+				updated = t.Local().Format("2006-01-02 15:04")
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", s.Name, strings.Join(s.Scope, ", "), updated)
+		}
+		return tw.Flush()
+	case "rm", "delete":
+		if name == "" {
+			return fmt.Errorf("usage: fleet-plane secret rm <name>")
+		}
+		if err := ac.DeleteSecret(ctx, name); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Secret %s removed.\n", name)
+		return nil
+	}
+	return fmt.Errorf("unknown action %q; use set, list or rm", action)
+}
+
+// readSecret reads a secret value from stdin: typed without echo on a
+// terminal, or piped (one trailing newline is dropped). It is never taken
+// from the command line, where it would land in shell history.
+func readSecret(name string) (string, error) {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprintf(os.Stderr, "Value for %s: ", name)
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	b, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimSuffix(string(b), "\n")
+	return strings.TrimSuffix(s, "\r"), nil
 }
