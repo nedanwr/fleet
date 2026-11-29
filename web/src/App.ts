@@ -1,18 +1,101 @@
-import { Html } from "@effect/ui/html"
-import { Schema } from "effect"
+import { Command, Component, Head, Router, UiSchema } from "@effect/ui"
+import { Html, HtmlHead } from "@effect/ui/html"
+import { Layer, Schema } from "effect"
+import { AsyncResult } from "effect/reactivity"
+import { AddMachinePage } from "./pages/add/AddMachinePage.ts"
+import { AuditPage } from "./pages/audit/AuditPage.ts"
+import { ConnectPage } from "./pages/connect/ConnectPage.ts"
+import { MachinePage } from "./pages/machines/MachinePage.ts"
+import { MachinesPage } from "./pages/MachinesPage.ts"
+import { GetPlane } from "./queries/GetPlane.ts"
+import { AppRoute } from "./routes.ts"
+import { FleetApi } from "./services/FleetApi.ts"
 
-// Placeholder root. The dashboard (machines, profiles, FLEET.md editor,
-// audit log, agent connect page) arrives in Phase 5.
-export const App = Html.component({
-  name: "App",
-  model: Schema.Struct({}),
-  message: Schema.Never
-}).make({
-  init: () => ({}),
-  update: (model) => model,
-  view: (h) =>
-    h.main.children(
-      h.h1("Fleet"),
-      h.p("Control plane dashboard: not built yet.")
-    )
+export const AppMessage = UiSchema.TaggedEnum({
+  ChangedRoute: { route: AppRoute },
+  ClickedBackToMachines: {}
 })
+
+type Section = "machines" | "add" | "audit" | "connect" | null
+
+const sectionOf = (route: AppRoute): Section =>
+  AppRoute.match(route, {
+    Machines: () => "machines" as const,
+    Machine: () => "machines" as const,
+    Add: () => "add" as const,
+    Audit: () => "audit" as const,
+    Connect: () => "connect" as const,
+    NotFound: () => null
+  })
+
+const nav: ReadonlyArray<{ section: Section; label: string; href: string }> = [
+  { section: "machines", label: "Machines", href: AppRoute.print(AppRoute.Machines()) },
+  { section: "add", label: "Add machine", href: AppRoute.print(AppRoute.Add()) },
+  { section: "audit", label: "Audit log", href: AppRoute.print(AppRoute.Audit()) },
+  { section: "connect", label: "Connect agent", href: AppRoute.print(AppRoute.Connect()) }
+]
+
+export const AppNoDeps = Html.component({
+  name: "App",
+  props: Schema.Struct({ route: AppRoute }),
+  model: Schema.Struct({ route: AppRoute }),
+  message: AppMessage,
+  queries: { plane: { query: GetPlane, args: () => ({}) } }
+}).make({
+  init: ($) => ({ route: $.props.route }),
+  update: {
+    ChangedRoute: ($, { route }) => $.evolve({ route }),
+    ClickedBackToMachines: ($) => $.run(Router.push(AppRoute, AppRoute.Machines()).pipe(Command.asNoop))
+  },
+  subscriptions: ({ model }) => [
+    Router.subscription(AppRoute, model.route, (route) => AppMessage.ChangedRoute({ route }))
+  ],
+  head: () => [Head.titleTemplate((title) => `${title} · Fleet`), HtmlHead.lang("en")],
+  view: (h, { route }) => {
+    const current = sectionOf(route)
+    const plane = AsyncResult.isSuccess(h.queries.plane) ? h.queries.plane.value : undefined
+    return h.div.class("shell").children(
+      h.nav.class("sidebar").attr("aria-label", "Main").children(
+        h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("brand").children(
+          h.span.class("brand-mark").attr("aria-hidden", "true"),
+          "Fleet"
+        ),
+        h.ul(nav.map((item) =>
+          h.li.key(item.label).children(
+            h.a.attr("href", item.href).class("nav-link", item.section === current && "active")
+              .attr("aria-current", item.section === current ? "page" : "false").children(item.label)
+          )
+        )),
+        h.div.class("plane-info").children(
+          AsyncResult.isFailure(h.queries.plane)
+            ? h.span.class("error").children("Plane unreachable")
+            : plane === undefined
+            ? null
+            : h.div(
+              h.div.class("small").children(plane.url?.replace(/^https?:\/\//, "") ?? plane.id),
+              h.div.class("muted", "small").children(`fleet ${plane.version}`)
+            )
+        )
+      ),
+      h.main.class("content").children(
+        AppRoute.match(route, {
+          Machines: (r) => MachinesPage(h, { key: AppRoute.printPath(r) }),
+          Machine: (r) => MachinePage(h, { key: AppRoute.printPath(r), props: { id: r.params.id } }),
+          Add: (r) => AddMachinePage(h, { key: AppRoute.printPath(r) }),
+          Audit: (r) => AuditPage(h, { key: AppRoute.printPath(r) }),
+          Connect: (r) => ConnectPage(h, { key: AppRoute.printPath(r) }),
+          NotFound: () =>
+            h.div.class("page").children(
+              h.h1("Page not found"),
+              h.button.attr("type", "button").class("button").on("click", AppMessage.ClickedBackToMachines())
+                .children("Back to machines")
+            )
+        })
+      )
+    )
+  }
+})
+
+export const App = AppNoDeps.pipe(
+  Component.provide(GetPlane.layer.pipe(Layer.provide(FleetApi.layerHttp)))
+)

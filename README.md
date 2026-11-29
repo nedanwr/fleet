@@ -2,7 +2,7 @@
 
 Fleet gives the coding agent you already use (Claude Code, Codex, Cursor) hands on your other machines. The agent stays on your main machine with its one login; each remote machine runs only a small Fleet node, reachable over your Tailscale tailnet.
 
-> **Status:** pre-alpha, tracking toward beta.1. Agents can operate paired machines over MCP, sync projects to them and use vault secrets; node install is still manual.
+> **Status:** pre-alpha, tracking toward beta.1. Agents can operate paired machines over MCP, sync projects to them and use vault secrets; machines join in one step from the dashboard.
 
 ## Why
 
@@ -18,23 +18,29 @@ Fleet gives the coding agent you already use (Claude Code, Codex, Cursor) hands 
 
 ## Try it
 
-On the main machine, start the plane (it joins your tailnet as `fleet`) and connect your agent:
+On the main machine, start the plane. It joins your tailnet as `fleet`, opens the dashboard at http://localhost:7700, and adds the main machine itself as a node:
 
 ```sh
 fleet-plane serve
+```
+
+Add other machines on the tailnet from the dashboard's **Add machine** page, either with a one-line install command it generates:
+
+```sh
+curl -fsSL http://fleet.<tailnet>.ts.net/install | sh -s -- --token <token>                        # Linux, macOS
+& ([scriptblock]::Create((irm http://fleet.<tailnet>.ts.net/install.ps1))) -Token <token>            # Windows, elevated PowerShell
+```
+
+or by letting the plane install over SSH with your own ssh config and agent (also `fleet-plane install <ssh-host>`). The installer checks Tailscale (setting it up if needed), asks which user agent commands run as (a new `fleet` user by default), pairs the machine and registers the service. The plane serves node binaries from `--node-binaries <dir>` (the output of `make build-all`).
+
+Connect your agent (the dashboard's **Connect agent** page has snippets for Claude Code, Codex and Cursor, and creates tokens for remote agents):
+
+```sh
 claude mcp add fleet -- fleet-plane mcp     # Claude Code
 codex mcp add fleet -- fleet-plane mcp      # Codex
 ```
 
-On each other machine on the tailnet, as root (an elevated administrator on Windows):
-
-```sh
-fleet-plane token                           # on the main machine: prints the pair command
-fleet-node pair --token <token>
-fleet-node service install
-```
-
-Agents then get `fleet_machines`, `fleet_context`, `fleet_snapshot`, `fleet_exec`, `fleet_exec_many`, `fleet_job`, `fleet_output`, `fleet_shell`, `fleet_read`, `fleet_write`, `fleet_ls`, `fleet_sync`, `fleet_download` and `fleet_secrets_list`. Give a machine a note agents read before acting with `fleet-plane note <node> --file FLEET.md`, and review what agents did with `fleet-plane audit`. A remote agent on the tailnet can use `https://fleet.<tailnet>.ts.net/mcp` with a token from `fleet-plane mcp-token create <name>` (start the plane with `--https`).
+Agents then get `fleet_machines`, `fleet_context`, `fleet_snapshot`, `fleet_exec`, `fleet_exec_many`, `fleet_job`, `fleet_output`, `fleet_shell`, `fleet_read`, `fleet_write`, `fleet_ls`, `fleet_sync`, `fleet_download` and `fleet_secrets_list`. The dashboard shows each machine's status and profile, edits its `FLEET.md` (the note agents read before acting), sets its elevation setting, and shows the audit log of everything agents did. A remote agent on the tailnet can use `https://fleet.<tailnet>.ts.net/mcp` with a token (start the plane with `--https`).
 
 Store a secret a node's commands may use without the agent ever seeing it; agents pass it as `env: {"PGPASSWORD": "secret://prod-db"}` and the value is redacted from output:
 

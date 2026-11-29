@@ -1,0 +1,107 @@
+import { Context, Effect, Layer, Schema } from "effect"
+import { HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/http"
+import {
+  ApiError,
+  AuditEntry,
+  Device,
+  ElevationResult,
+  InstallJob,
+  type InstallRequest,
+  JoinToken,
+  McpToken,
+  McpTokenCreated,
+  NodeStatus,
+  PlaneInfo
+} from "../domain/Fleet.ts"
+
+// All the dashboard's I/O goes through the plane's admin API, which the
+// plane serves to the dashboard on localhost. Requests that change anything
+// carry X-Fleet-UI, which the plane requires so other sites can't forge them.
+export class FleetApi extends Context.Service<FleetApi, {
+  readonly plane: Effect.Effect<PlaneInfo, ApiError>
+  readonly nodes: Effect.Effect<ReadonlyArray<NodeStatus>, ApiError>
+  audit(node: string, limit: number): Effect.Effect<ReadonlyArray<AuditEntry>, ApiError>
+  readonly devices: Effect.Effect<ReadonlyArray<Device>, ApiError>
+  install(id: string): Effect.Effect<InstallJob, ApiError>
+  readonly mcpTokens: Effect.Effect<ReadonlyArray<McpToken>, ApiError>
+  setNote(id: string, note: string): Effect.Effect<void, ApiError>
+  setTags(id: string, tags: ReadonlyArray<string>): Effect.Effect<void, ApiError>
+  setElevation(id: string, elevation: string): Effect.Effect<ElevationResult, ApiError>
+  revoke(id: string): Effect.Effect<void, ApiError>
+  readonly issueToken: Effect.Effect<JoinToken, ApiError>
+  startInstall(req: InstallRequest): Effect.Effect<InstallJob, ApiError>
+  createMcpToken(name: string): Effect.Effect<McpTokenCreated, ApiError>
+  revokeMcpToken(id: string): Effect.Effect<void, ApiError>
+}>()("fleet/FleetApi") {
+  static readonly layerHttp = Layer.effect(
+    FleetApi,
+    Effect.gen(function*() {
+      const client = yield* HttpClient.HttpClient
+
+      // Runs a request and turns any failure, including the plane's own
+      // {"error": "..."} answers, into an ApiError with a readable message.
+      const send = (request: HttpClientRequest.HttpClientRequest) =>
+        client.execute(request.pipe(HttpClientRequest.setHeader("X-Fleet-UI", "1"))).pipe(
+          Effect.mapError((cause) => new ApiError({ message: `The plane is not reachable (${cause.message}).` })),
+          Effect.flatMap((res) =>
+            res.status < 300
+              ? Effect.succeed(res)
+              : res.json.pipe(
+                Effect.orElseSucceed(() => ({})),
+                Effect.flatMap((body) => Effect.fail(new ApiError({ message: errorOf(body, res.status) })))
+              )
+          )
+        )
+
+      const decode = <S extends Schema.Constraint>(schema: S) => (res: HttpClientResponse.HttpClientResponse) =>
+        res.json.pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(schema)),
+          Effect.mapError(() => new ApiError({ message: "The plane sent an answer the dashboard can't read." }))
+        )
+
+      const getJson = <S extends Schema.Constraint>(url: string, schema: S) =>
+        send(HttpClientRequest.get(url)).pipe(Effect.flatMap(decode(schema)))
+
+      const withBody = (
+        method: "put" | "post",
+        url: string,
+        body: unknown
+      ) => HttpClientRequest[method](url).pipe(HttpClientRequest.bodyJsonUnsafe(body))
+
+      const node = (id: string) => `/admin/nodes/${encodeURIComponent(id)}`
+
+      return FleetApi.of({
+        plane: getJson("/admin/plane", PlaneInfo),
+        nodes: getJson("/admin/nodes", Schema.NullOr(Schema.Array(NodeStatus))).pipe(
+          Effect.map((nodes) => nodes ?? [])
+        ),
+        audit: (nodeId, limit) =>
+          getJson(
+            `/admin/audit?limit=${limit}${nodeId === "" ? "" : `&node=${encodeURIComponent(nodeId)}`}`,
+            Schema.Array(AuditEntry)
+          ),
+        devices: getJson("/admin/devices", Schema.Array(Device)),
+        install: (id) => getJson(`/admin/installs/${encodeURIComponent(id)}`, InstallJob),
+        mcpTokens: getJson("/admin/mcp-tokens", Schema.Array(McpToken)),
+        setNote: (id, note) => send(withBody("put", `${node(id)}/note`, { note })).pipe(Effect.asVoid),
+        setTags: (id, tags) => send(withBody("put", `${node(id)}/tags`, { tags })).pipe(Effect.asVoid),
+        setElevation: (id, elevation) =>
+          send(withBody("put", `${node(id)}/elevation`, { elevation })).pipe(Effect.flatMap(decode(ElevationResult))),
+        revoke: (id) => send(HttpClientRequest.delete(node(id))).pipe(Effect.asVoid),
+        issueToken: send(withBody("post", "/admin/tokens", {})).pipe(Effect.flatMap(decode(JoinToken))),
+        startInstall: (req) => send(withBody("post", "/admin/installs", req)).pipe(Effect.flatMap(decode(InstallJob))),
+        createMcpToken: (name) =>
+          send(withBody("post", "/admin/mcp-tokens", { name })).pipe(Effect.flatMap(decode(McpTokenCreated))),
+        revokeMcpToken: (id) =>
+          send(HttpClientRequest.delete(`/admin/mcp-tokens/${encodeURIComponent(id)}`)).pipe(Effect.asVoid)
+      })
+    })
+  )
+}
+
+const errorOf = (body: unknown, status: number): string => {
+  if (typeof body === "object" && body !== null && "error" in body && typeof body.error === "string") {
+    return body.error
+  }
+  return `The plane answered ${status}.`
+}
