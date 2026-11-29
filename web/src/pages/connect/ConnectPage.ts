@@ -64,13 +64,13 @@ const agents: ReadonlyArray<{ value: Agent; label: string }> = [
 const localSnippet = (agent: Agent): { text: string; where: string } => {
   switch (agent) {
     case "claude":
-      return { where: "In a terminal:", text: "claude mcp add fleet -- fleet-plane mcp" }
+      return { where: "In a terminal:", text: "claude mcp add fleet -- fleet plane mcp" }
     case "codex":
-      return { where: "In a terminal:", text: "codex mcp add fleet -- fleet-plane mcp" }
+      return { where: "In a terminal:", text: "codex mcp add fleet -- fleet plane mcp" }
     case "cursor":
       return {
         where: "In ~/.cursor/mcp.json:",
-        text: JSON.stringify({ mcpServers: { fleet: { command: "fleet-plane", args: ["mcp"] } } }, null, 2)
+        text: JSON.stringify({ mcpServers: { fleet: { command: "fleet", args: ["plane", "mcp"] } } }, null, 2)
       }
   }
 }
@@ -189,12 +189,12 @@ export const ConnectPageNoDeps = ConnectPageDef.make({
         h.h2("An agent on this machine"),
         h.p.class("muted").children(
           "Agents start ",
-          h.code("fleet-plane mcp"),
+          h.code("fleet plane mcp"),
           " themselves and talk to this plane over its local socket. No token is needed."
         ),
         agentTabs(h, model, null),
         h.p.class("muted", "small").children(
-          "If fleet-plane isn't on the agent's PATH, use its full path. Then ask the agent to call fleet_machines."
+          "If fleet isn't on the agent's PATH, use its full path. Then ask the agent to call fleet_machines."
         )
       ),
       h.section.class("card").children(

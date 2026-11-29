@@ -221,7 +221,7 @@ const ElevationCard = MachinePageDef.fragment((h, node: NodeStatus) => {
       }),
     locked && h.p.class("notice").children(
       "Locked by an admin on this machine. Change it there with ",
-      h.code("fleet-node config --elevation <setting>"),
+      h.code("fleet node config --elevation <setting>"),
       "."
     ),
     supervised && !locked && !node.online && h.p.class("muted").children("The machine must be online to change this.")
@@ -307,11 +307,15 @@ const activityView = MachinePageDef.fragment((h) =>
             h.li.key(String(e.id)).children(
               h.span.class("muted", "small").children(`${ago(e.at)} ago`),
               h.span.class("tool").children(e.tool.replace(/^fleet\./, "")),
-              e.elevated === true && Badge(h, "warn").children("elevated"),
-              h.code.class("cmd").attr("title", e.command ?? "").children(e.command ?? ""),
+              h.span.class("cmd-wrap").children(
+                h.code.class("cmd").attr("title", e.command ?? "").children(e.command ?? ""),
+                e.elevated === true && Badge(h, "warn").children("elevated")
+              ),
               e.error !== undefined
                 ? Badge(h, "danger").children("error")
-                : e.exit_code !== undefined && e.exit_code !== 0 && Badge(h, "danger").children(`exit ${e.exit_code}`)
+                : e.exit_code !== undefined && e.exit_code !== 0
+                ? Badge(h, "danger").children(`exit ${e.exit_code}`)
+                : h.span()
             )
           ))
     }),
@@ -391,11 +395,15 @@ export const MachinePageNoDeps = MachinePageDef.make({
         const p = node.profile ?? {}
         return h.div.class("page").children(
           h.header.class("page-head").children(
-            h.div(
-              h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("back").children("← Machines"),
-              h.h1.class("machine").children(StatusDot(h, node.online), node.hostname,
-                isLocal && Badge(h, "neutral").children("this machine")),
-              h.p.class("muted").children(`${statusText(node)} · ${node.id}`)
+            h.div.class("machine-head").children(
+              h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("back").children("← All machines"),
+              h.h1.class("machine").children(StatusDot(h, node.online), node.hostname),
+              h.p.class("machine-meta").children(
+                h.span(statusText(node)),
+                p.os_version !== undefined && h.span(p.os_version),
+                isLocal && Badge(h, "neutral").children("this machine"),
+                h.span.class("mono").attr("title", "Node ID").children(node.id)
+              )
             ),
             h.button.attr("type", "button").class("button", "danger").on("click", MachinePageMessage.ClickedRevoke())
               .children("Revoke")

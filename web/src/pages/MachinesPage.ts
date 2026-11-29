@@ -27,21 +27,30 @@ export const MachinesPageNoDeps = Html.component({
       const p = node.profile
       return h.tr.key(node.id).children(
         h.td(
-          h.a.attr("href", machineUrl(node.id)).class("machine").children(
-            StatusDot(h, node.online),
-            h.strong(node.hostname),
-            node.id === localId && Badge(h, "neutral").children("this machine"),
-            node.update_available === true && Badge(h, "warn").children("update available")
+          h.div.class("host-line").children(
+            h.a.attr("href", machineUrl(node.id)).class("machine").children(
+              StatusDot(h, node.online),
+              h.span.class("host").children(node.hostname)
+            ),
+            h.span.class("status").children(
+              statusText(node),
+              node.id === localId && Badge(h, "neutral").children("this machine"),
+              node.update_available === true && Badge(h, "warn").children("update available")
+            )
           )
         ),
-        h.td.class("muted").children(statusText(node)),
-        h.td(platformOf(node)),
         h.td(
+          h.div.class("platform").children(
+            h.span(platformOf(node)),
+            p?.arch !== undefined && p.os_version !== undefined && h.span.class("arch").children(p.arch)
+          )
+        ),
+        h.td.attr("data-label", "Runs as").children(
           runsAsRoot(p)
             ? Badge(h, "danger").children(p?.run_as ?? "root")
             : (p?.run_as ?? "")
         ),
-        h.td(
+        h.td.attr("data-label", "Elevation").children(
           p?.elevation === undefined || p.elevation === ""
             ? h.span.class("muted").children("unavailable")
             : Badge(h, p.elevation === "always" ? "warn" : "neutral").children(p.elevation)
@@ -49,9 +58,17 @@ export const MachinesPageNoDeps = Html.component({
         h.td((node.tags ?? []).map((t) => h.span.key(t).class("tag").children(t)))
       )
     }
+    const nodes = AsyncResult.isSuccess(h.queries.nodes) ? h.queries.nodes.value : []
+    const online = nodes.filter((n) => n.online).length
     return h.div.class("page").children(
       h.header.class("page-head").children(
-        h.h1("Machines"),
+        h.div(
+          h.h1("Machines"),
+          nodes.length > 0 && h.p.class("lede").children(
+            h.strong(`${online} of ${nodes.length}`),
+            nodes.length === 1 ? " machine online" : " machines online"
+          )
+        ),
         h.a.attr("href", AppRoute.print(AppRoute.Add())).class("button", "primary").children("Add machine")
       ),
       AsyncResult.match(h.queries.nodes, {
@@ -65,10 +82,9 @@ export const MachinesPageNoDeps = Html.component({
               h.a.attr("href", AppRoute.print(AppRoute.Add())).class("button", "primary").children("Add machine")
             )
             : h.div.class("card", "flush").children(
-              h.table.class("table").children(
+              h.table.class("table", "roster").children(
                 h.thead(h.tr(
                   h.th("Machine"),
-                  h.th("Status"),
                   h.th("Platform"),
                   h.th("Runs as"),
                   h.th("Elevation"),

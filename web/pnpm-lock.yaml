@@ -172,6 +172,12 @@ importers:
       '@effect/ui-kit':
         specifier: https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@f4cddd0
         version: https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@f4cddd0(@effect/ui@https://pkg.pr.new/Effect-TS/ui/@effect/ui@f4cddd0(effect@4.1.6))(effect@4.1.6)
+      '@fontsource-variable/geist':
+        specifier: ^5.3.0
+        version: 5.3.0
+      '@fontsource-variable/geist-mono':
+        specifier: ^5.3.0
+        version: 5.3.0
       effect:
         specifier: ^4.1.6
         version: 4.1.6
@@ -197,6 +203,12 @@ packages:
     version: 0.0.0
     peerDependencies:
       effect: ^4.1.4
+
+  '@fontsource-variable/geist-mono@5.3.0':
+    resolution: {integrity: sha512-vBbuwDEo9AkrqADMXOrlAR3DFcJi4/JxeuU43FoiQERnNwsfXNnvxvReZG02cQKmyk4DZkZdBZX3oTDvy2zBAw==}
+
+  '@fontsource-variable/geist@5.3.0':
+    resolution: {integrity: sha512-j0m+vLQuG5XAYoHtGCVu0spvlGreR3EzpECUVzkFmI1mTVnAO38l/NEPDCFgZ177JxzYJCLSmTQibIiYPilGrA==}
 
   '@oxc-project/types@0.160.0':
     resolution: {integrity: sha512-gw4k9syEmnckbOgw2A2FU1TBDdX9hfwV9jEn/uio65pguPzwWiXQS3OIJDMEhv9m06tj9XiEe6RoD0YA+LgreA==}
@@ -613,6 +625,10 @@ snapshots:
   '@effect/ui@https://pkg.pr.new/Effect-TS/ui/@effect/ui@f4cddd0(effect@4.1.6)':
     dependencies:
       effect: 4.1.6
+
+  '@fontsource-variable/geist-mono@5.3.0': {}
+
+  '@fontsource-variable/geist@5.3.0': {}
 
   '@oxc-project/types@0.160.0': {}
 

@@ -57,8 +57,8 @@ export const AppNoDeps = Html.component({
     return h.div.class("shell").children(
       h.nav.class("sidebar").attr("aria-label", "Main").children(
         h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("brand").children(
-          h.span.class("brand-mark").attr("aria-hidden", "true"),
-          "Fleet"
+          "Fleet",
+          h.span.class("brand-mark").attr("aria-hidden", "true")
         ),
         h.ul(nav.map((item) =>
           h.li.key(item.label).children(
@@ -71,10 +71,10 @@ export const AppNoDeps = Html.component({
             ? h.span.class("error").children("Plane unreachable")
             : plane === undefined
             ? null
-            : h.div(
-              h.div.class("small").children(plane.url?.replace(/^https?:\/\//, "") ?? plane.id),
-              h.div.class("muted", "small").children(`fleet ${plane.version}`)
-            )
+            : [
+              h.span.class("plane-host").children(plane.url?.replace(/^https?:\/\//, "") ?? plane.id),
+              h.span(`Plane ${plane.version}`)
+            ]
         )
       ),
       h.main.class("content").children(

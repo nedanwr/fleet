@@ -40,14 +40,14 @@ export const AuditPageNoDeps = Html.component({
         : Badge(h, e.exit_code === 0 ? "good" : "danger").children(String(e.exit_code))
       return h.tr.key(String(e.id)).children(
         h.td.class("nowrap", "small").children(formatTime(e.at)),
-        h.td.class("small").children(via(e.via)),
-        h.td.class("mono").children(e.tool.replace(/^fleet\./, "")),
-        h.td(
+        h.td.class("small", "nowrap").children(via(e.via)),
+        h.td.class("mono", "tool").children(e.tool.replace(/^fleet\./, "")),
+        h.td.class("nowrap").children(
           e.node_id !== undefined && e.node_id !== ""
             ? h.a.attr("href", machineUrl(e.node_id)).children(e.hostname ?? e.node_id)
             : h.span.class("muted").children("—")
         ),
-        h.td.class("small").children(e.identity ?? "", e.elevated === true && Badge(h, "warn").children("elevated")),
+        h.td.class("small", "identity").children(e.identity ?? "", e.elevated === true && Badge(h, "warn").children("elevated")),
         h.td(result),
         h.td.class("nowrap", "small").children(duration(e.duration_ms)),
         h.td.class("cmd-cell").children(
@@ -71,7 +71,7 @@ export const AuditPageNoDeps = Html.component({
           )
         )
       ),
-      h.p.class("muted").children(
+      h.p.class("page-intro").children(
         "Every tool call agents make, with the node, the user it ran as, and whether it was elevated. Secret values never appear here."
       ),
       AsyncResult.match(h.queries.audit, {
