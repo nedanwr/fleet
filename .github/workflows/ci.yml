@@ -1,20 +1,22 @@
 name: CI
 
+# Only PRs from develop into master. GitHub can't filter on the head branch
+# in the trigger, so test and web check it themselves; build follows web.
 on:
-  push:
-    branches: [master, develop]
   pull_request:
+    branches: [master]
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   test:
     name: test (${{ matrix.os }})
+    if: github.head_ref == 'develop'
     strategy:
       fail-fast: false
       matrix:
@@ -37,6 +39,7 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then go test ./...; else go test -race ./...; fi
 
   web:
+    if: github.head_ref == 'develop'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -60,7 +63,7 @@ jobs:
           include-hidden-files: true
           retention-days: 1
 
-  # Plane and node must build for all 6 targets on every commit.
+  # Plane and node must build for all 6 targets.
   build:
     name: build (${{ matrix.goos }}/${{ matrix.goarch }})
     needs: web
