@@ -1,0 +1,402 @@
+package plane
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/nedanwr/fleet/internal/mcp"
+	"github.com/nedanwr/fleet/internal/proto"
+	"github.com/nedanwr/fleet/internal/tools"
+	"github.com/nedanwr/fleet/internal/xfer"
+)
+
+// fleet_sync and fleet_download move files between the machine the plane
+// runs on (the user's main machine, where a local agent works) and nodes.
+
+// localPath resolves a path on the plane's machine. Only local agents may
+// name one: a remote agent's paths would mean nothing here, and its token
+// must not open the plane machine's files.
+func localPath(ctx context.Context, p, what string) (string, error) {
+	if strings.HasPrefix(viaOf(ctx), "token:") {
+		return "", fmt.Errorf("%s reads and writes files on the plane's machine, so it is only available to local agents ('fleet-plane mcp')", what)
+	}
+	switch {
+	case p == "":
+		return "", fmt.Errorf("a local path is required")
+	case p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`):
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		p = filepath.Join(home, p[min(len(p), 2):])
+	case !filepath.IsAbs(p):
+		return "", fmt.Errorf("%q: use an absolute local path (the plane does not know your working directory)", p)
+	}
+	return filepath.Clean(p), nil
+}
+
+// --- fleet_sync ---
+
+const descSync = `Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default the destination mirrors the source: files the source no longer has are deleted, but only in a destination fleet_sync created, and never ones the ignore rules cover (build output on the node is kept). The default destination is the node's workspace/<source directory name>. source is a path on this machine; local agents only.`
+
+const schemaSync = `{"type":"object","properties":{
+"source":{"type":"string","description":"Absolute local directory to push"},
+"node":{"type":"string","description":"Node hostname or ID"},
+"nodes":{"type":"array","items":{"type":"string"},"description":"Several nodes at once: hostnames or IDs, \"all\", \"tag:<tag>\" or \"os:<os>\""},
+"dest":{"type":"string","description":"Destination directory on the node; relative paths are under its workspace (default: workspace/<source name>)"},
+"delete":{"type":"boolean","description":"Delete files the source no longer has (default true)"},
+"exclude":{"type":"array","items":{"type":"string"},"description":"Extra gitignore-style patterns to leave out"},
+"dry_run":{"type":"boolean","description":"Report what would change without changing anything"}
+},"required":["source"],"additionalProperties":false}`
+
+type syncArgs struct {
+	Source  string   `json:"source"`
+	Node    string   `json:"node"`
+	Nodes   []string `json:"nodes"`
+	Dest    string   `json:"dest"`
+	Delete  *bool    `json:"delete"`
+	Exclude []string `json:"exclude"`
+	DryRun  bool     `json:"dry_run"`
+}
+
+func (p *Plane) toolSync(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
+	var req syncArgs
+	if err := decode(args, &req); err != nil {
+		return nil, err
+	}
+	src, err := localPath(ctx, req.Source, "fleet_sync")
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := os.Stat(src); err != nil {
+		return nil, err
+	} else if !fi.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory; use fleet_write for a single file", src)
+	}
+	var targets []*target
+	switch {
+	case req.Node != "" && len(req.Nodes) > 0:
+		return nil, errors.New("pass node or nodes, not both")
+	case req.Node == "" && len(req.Nodes) == 0:
+		return nil, errors.New("node (or nodes) is required; call fleet_machines to list nodes")
+	case req.Node != "":
+		t, err := p.online(ctx, a, req.Node)
+		if err != nil {
+			return nil, err
+		}
+		targets = []*target{t}
+	default:
+		if targets, err = p.selectNodes(ctx, req.Nodes); err != nil {
+			return nil, err
+		}
+	}
+	a.Command = "sync " + src
+	if req.Dest != "" {
+		a.Command += " -> " + req.Dest
+	}
+	if req.DryRun {
+		a.Command += " (dry run)"
+	}
+
+	start := p.now()
+	man, err := xfer.Scan(src, req.Exclude, &p.hashes)
+	if err != nil {
+		return nil, fmt.Errorf("scanning %s: %v", src, err)
+	}
+	var mbuf bytes.Buffer
+	pk, err := xfer.NewPacker(&mbuf, man)
+	if err == nil {
+		err = pk.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+	scanned := p.now().Sub(start)
+	p.log.Debug("sync source scanned", "source", src, "entries", len(man.Entries), "ms", scanned.Milliseconds())
+
+	type outcome struct {
+		text   string
+		failed bool
+		dur    int64
+	}
+	results := make([]outcome, len(targets))
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		wg.Go(func() {
+			s := p.now()
+			text, err := p.syncNode(ctx, t, src, man, mbuf.Bytes(), req)
+			if err != nil {
+				text = fmt.Sprintf("%s: error: %v\n", t.Hostname, err)
+			}
+			results[i] = outcome{text, err != nil, p.now().Sub(s).Milliseconds()}
+		})
+	}
+	wg.Wait()
+
+	var w strings.Builder
+	failed := 0
+	for i, t := range targets {
+		o := results[i]
+		if o.failed {
+			failed++
+		}
+		w.WriteString(o.text)
+		if len(targets) > 1 {
+			e := a.AuditEntry
+			e.NodeID, e.Hostname, e.Identity, e.Duration = t.ID, t.Hostname, t.Profile.RunAs, o.dur
+			if o.failed {
+				e.Error = firstLine(strings.TrimPrefix(o.text, t.Hostname+": error: "))
+			}
+			a.extra = append(a.extra, e)
+		}
+	}
+	if len(targets) == 1 && failed == 1 {
+		return &mcp.Result{Text: w.String(), IsError: true}, nil
+	}
+	return &mcp.Result{Text: w.String(), IsError: failed == len(targets)}, nil
+}
+
+// syncNode plans and applies a sync to one node.
+func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.SyncManifest, manifest []byte, args syncArgs) (string, error) {
+	if !t.Online {
+		return "", errors.New("offline")
+	}
+	start := p.now()
+	del := args.Delete == nil || *args.Delete
+	req := tools.SyncRequest{Action: tools.SyncPlan, Dest: args.Dest, Name: filepath.Base(src), Delete: del}
+	var plan tools.SyncPlanResult
+	if err := p.Call(ctx, t.ID, tools.Sync, req, bytes.NewReader(manifest), nil, &plan); err != nil {
+		return "", callErr(t, err)
+	}
+	sizes := make(map[string]int64, len(man.Entries))
+	for _, e := range man.Entries {
+		sizes[e.Path] = e.Size
+	}
+	var need int64
+	for _, rel := range plan.Need {
+		need += sizes[rel]
+	}
+
+	var w strings.Builder
+	head := func(verb string) {
+		fmt.Fprintf(&w, "%s: %s %s -> %s in %s\n", t.Hostname, verb, src, plan.Dest, ms(p.now().Sub(start).Milliseconds()))
+	}
+	counts := func(sent, removed string) {
+		fmt.Fprintf(&w, "  %s file(s) %s (%s), %s %s, %s unchanged\n",
+			num(len(plan.Need)), sent, humanSize(need)+"B", num(len(plan.Remove)), removed, num(plan.Unchanged))
+	}
+	tail := func() {
+		listPaths(&w, "sent", plan.Need)
+		listPaths(&w, "deleted", plan.Remove)
+		if plan.Kept > 0 {
+			why := "delete is off"
+			if del && !plan.Managed {
+				why = "the destination was not created by fleet_sync, so nothing is deleted there"
+			}
+			fmt.Fprintf(&w, "  %s file(s) on the node are not in the source and were left in place (%s)\n", num(plan.Kept), why)
+		}
+	}
+	if args.DryRun {
+		head("would sync")
+		counts("to send", "to delete")
+		tail()
+		return w.String(), nil
+	}
+	if len(plan.Need) == 0 && len(plan.Remove) == 0 {
+		head("up to date")
+		fmt.Fprintf(&w, "  %s file(s) unchanged\n", num(plan.Unchanged))
+		tail()
+		return w.String(), nil
+	}
+
+	pr, pw := io.Pipe()
+	go func() {
+		pw.CloseWithError(packFiles(pw, src, man, plan))
+	}()
+	var res tools.SyncResult
+	req = tools.SyncRequest{Action: tools.SyncApply, Dest: plan.Dest, Delete: del}
+	err := p.Call(ctx, t.ID, tools.Sync, req, pr, nil, &res)
+	pr.CloseWithError(errors.New("sync finished")) // stop the packer if the node gave up early
+	if err != nil {
+		return "", callErr(t, err)
+	}
+	head("synced")
+	counts("sent", "deleted")
+	tail()
+	for _, s := range res.Skipped {
+		fmt.Fprintf(&w, "  skipped: %s\n", s)
+	}
+	return w.String(), nil
+}
+
+// packFiles writes the apply stream: deletions, then the files the node
+// needs.
+func packFiles(w io.Writer, src string, man *tools.SyncManifest, plan tools.SyncPlanResult) error {
+	pk, err := xfer.NewPacker(w, tools.SyncApplyHeader{Remove: plan.Remove, Ignore: man.Ignore, Exclude: man.Exclude})
+	if err != nil {
+		return err
+	}
+	for _, rel := range plan.Need {
+		if _, err := pk.Add(rel, filepath.Join(src, filepath.FromSlash(rel))); err != nil {
+			return fmt.Errorf("sending %s: %v", rel, err)
+		}
+	}
+	return pk.Close()
+}
+
+// listPaths lists a few paths under a label.
+func listPaths(w *strings.Builder, label string, paths []string) {
+	const show = 20
+	if len(paths) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "  %s: %s", label, strings.Join(paths[:min(len(paths), show)], ", "))
+	if len(paths) > show {
+		fmt.Fprintf(w, " … and %d more", len(paths)-show)
+	}
+	w.WriteByte('\n')
+}
+
+// --- fleet_download ---
+
+const descDownload = `Pull a file or directory from a node to this machine, such as build artifacts, test reports or logs. A directory is copied recursively into dest (existing files there are overwritten, others kept); a file is written to dest, or into dest if it is an existing directory. dest is an absolute path on this machine; local agents only. Relative node paths are under the node's workspace.`
+
+const schemaDownload = `{"type":"object","properties":{
+"node":{"type":"string","description":"Node hostname or ID"},
+"path":{"type":"string","description":"File or directory on the node"},
+"dest":{"type":"string","description":"Absolute local path to write to"},
+"exclude":{"type":"array","items":{"type":"string"},"description":"Gitignore-style patterns to leave out of a directory"},
+"max_mb":{"type":"number","description":"Fail if the content exceeds this many MB (default 1024, max 16384)"}
+},"required":["node","path","dest"],"additionalProperties":false}`
+
+func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
+	var req struct {
+		Node    string   `json:"node"`
+		Path    string   `json:"path"`
+		Dest    string   `json:"dest"`
+		Exclude []string `json:"exclude"`
+		MaxMB   float64  `json:"max_mb"`
+	}
+	if err := decode(args, &req); err != nil {
+		return nil, err
+	}
+	dest, err := localPath(ctx, req.Dest, "fleet_download")
+	if err != nil {
+		return nil, err
+	}
+	t, err := p.online(ctx, a, req.Node)
+	if err != nil {
+		return nil, err
+	}
+	a.Command = fmt.Sprintf("download %s -> %s", req.Path, dest)
+	limit := int64(req.MaxMB * (1 << 20))
+	if limit <= 0 {
+		limit = tools.DefaultDownloadSize
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pr, pw := io.Pipe()
+	type extracted struct {
+		files []string
+		root  string
+		err   error
+	}
+	done := make(chan extracted, 1)
+	go func() {
+		files, root, err := extractDownload(pr, dest, limit)
+		if err != nil {
+			pr.CloseWithError(err)
+			cancel() // stop the node sending
+		} else {
+			io.Copy(io.Discard, pr) //nolint:errcheck // drain anything after the archive
+		}
+		done <- extracted{files, root, err}
+	}()
+	var res tools.DownloadResult
+	wire := tools.DownloadRequest{Path: req.Path, Exclude: req.Exclude, MaxBytes: limit}
+	err = p.Call(cctx, t.ID, tools.Download, wire, nil, func(ch proto.Channel, data []byte) {
+		if ch == proto.ChannelData {
+			pw.Write(data) //nolint:errcheck // a failed extraction reports itself
+		}
+	}, &res)
+	pw.CloseWithError(err)
+	x := <-done
+	ourCancel := x.err != nil && ctx.Err() == nil && errors.Is(err, context.Canceled)
+	if err != nil && !ourCancel {
+		return nil, callErr(t, err)
+	}
+	if x.err != nil {
+		return nil, fmt.Errorf("writing %s: %v", dest, x.err)
+	}
+	var w strings.Builder
+	what := "file"
+	if res.Dir {
+		what = fmt.Sprintf("%d file(s)", res.Files)
+	}
+	fmt.Fprintf(&w, "Downloaded %s:%s -> %s (%s, %sB)\n", t.Hostname, res.Path, x.root, what, humanSize(res.Bytes))
+	if res.Dir {
+		listPaths(&w, "files", x.files)
+	}
+	for _, s := range res.Skipped {
+		fmt.Fprintf(&w, "  skipped: %s\n", s)
+	}
+	return mcp.Text(w.String()), nil
+}
+
+// extractDownload unpacks a download stream into dest and returns the
+// paths written (relative to the returned root).
+func extractDownload(r io.Reader, dest string, limit int64) ([]string, string, error) {
+	var hdr tools.DownloadHeader
+	// The node enforces the content limit; this bounds the tar framing too.
+	tr, err := xfer.Unpack(r, &hdr, 2*limit+64<<20)
+	if err != nil {
+		return nil, "", err
+	}
+	x := &xfer.Extractor{Root: dest}
+	name := func(rel string) string { return rel }
+	if !hdr.Dir {
+		// A file goes to dest, or into dest if that is a directory.
+		base := path.Base(filepath.ToSlash(hdr.Path))
+		if fi, err := os.Stat(dest); err == nil && fi.IsDir() {
+			x.Root = dest
+			name = func(string) string { return base }
+		} else {
+			x.Root = filepath.Dir(dest)
+			name = func(string) string { return filepath.Base(dest) }
+		}
+		if _, err := os.Stat(x.Root); err != nil {
+			return nil, "", fmt.Errorf("%s does not exist", x.Root)
+		}
+	}
+	var files []string
+	root := dest
+	for {
+		th, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return files, root, err
+		}
+		wr, err := x.Extract(name(th.Name), th, tr)
+		if errors.Is(err, xfer.ErrSymlinkUnsupported) {
+			continue
+		} else if err != nil {
+			return files, root, err
+		}
+		files = append(files, wr.Rel)
+		if !hdr.Dir {
+			root = wr.Path
+		}
+	}
+	return files, root, nil
+}

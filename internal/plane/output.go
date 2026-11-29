@@ -108,7 +108,7 @@ func (p *Plane) renderStream(ctx context.Context, w *strings.Builder, nodeID, la
 }
 
 func (p *Plane) renderStreamLimit(ctx context.Context, w *strings.Builder, nodeID, label string, data []byte, keep bool, limit int) {
-	data = clean(data)
+	data = p.scrub(ctx, clean(data)) // before trimming, so no value is cut in half, and before storing
 	if len(data) == 0 {
 		return
 	}

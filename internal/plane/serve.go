@@ -22,7 +22,7 @@ import (
 
 // ServeOptions configures Serve.
 type ServeOptions struct {
-	StateDir string // holds plane.key, plane.db, plane.sock and tailscale/
+	StateDir string // holds plane.key, vault.key, plane.db, plane.sock and tailscale/
 	Hostname string // tailnet machine name, default "fleet"
 	HTTPS    bool   // also serve HTTPS on :443 with a tailnet certificate
 	Verbose  bool   // include tsnet's own logs
@@ -34,9 +34,10 @@ type ServeOptions struct {
 }
 
 // Files inside the state directory.
-func KeyPath(dir string) string    { return filepath.Join(dir, "plane.key") }
-func DBPath(dir string) string     { return filepath.Join(dir, "plane.db") }
-func SocketPath(dir string) string { return filepath.Join(dir, "plane.sock") }
+func KeyPath(dir string) string      { return filepath.Join(dir, "plane.key") }
+func DBPath(dir string) string       { return filepath.Join(dir, "plane.db") }
+func SocketPath(dir string) string   { return filepath.Join(dir, "plane.sock") }
+func VaultKeyPath(dir string) string { return filepath.Join(dir, "vault.key") }
 
 // DefaultStateDir is /var/lib/fleet-plane for root on Linux, and the user's
 // config directory otherwise.
@@ -70,6 +71,10 @@ func Serve(ctx context.Context, o ServeOptions) error {
 	}
 	if created {
 		log.Info("generated plane key", "path", KeyPath(o.StateDir))
+	}
+	vaultKey, err := LoadOrCreateVaultKey(VaultKeyPath(o.StateDir))
+	if err != nil {
+		return err
 	}
 	st, err := store.Open(DBPath(o.StateDir))
 	if err != nil {
@@ -108,7 +113,7 @@ func Serve(ctx context.Context, o ServeOptions) error {
 	}
 
 	p := New(Config{Store: st, Key: key, Identity: TailscaleIdentity{lc}, Logger: log, URL: url,
-		OutputLimit: o.OutputLimit, OutputRetention: o.OutputRetention})
+		OutputLimit: o.OutputLimit, OutputRetention: o.OutputRetention, VaultKey: vaultKey})
 	defer p.Close()
 
 	listeners := map[string]net.Listener{}

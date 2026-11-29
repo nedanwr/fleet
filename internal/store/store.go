@@ -1,6 +1,6 @@
 // Package store is the plane's SQLite database: join tokens, nodes, their
-// keys, profiles and notes, stored command output, the audit log and MCP
-// tokens. It uses a pure-Go SQLite driver so the plane stays a
+// keys, profiles and notes, stored command output, the audit log, MCP
+// tokens and the encrypted secrets vault. It uses a pure-Go SQLite driver so the plane stays a
 // static binary.
 package store
 
@@ -101,6 +101,14 @@ var migrations = []string{
 		hash       BLOB NOT NULL UNIQUE,
 		created_at INTEGER NOT NULL,
 		last_used  INTEGER
+	);`,
+	`CREATE TABLE secrets (
+		name       TEXT PRIMARY KEY,
+		nonce      BLOB NOT NULL,
+		value      BLOB NOT NULL,
+		scope      TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
 	);`,
 }
 

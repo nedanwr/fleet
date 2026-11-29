@@ -157,6 +157,39 @@ func (p *Plane) AdminHandler() http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 		}
 	})
+	mux.HandleFunc("GET /admin/secrets", func(w http.ResponseWriter, r *http.Request) {
+		list, err := p.Secrets(r.Context())
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+	mux.HandleFunc("PUT /admin/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Value string   `json:"value"`
+			Scope []string `json:"scope"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*maxSecretValue)).Decode(&req); err != nil {
+			httpError(w, http.StatusBadRequest, "bad request body")
+			return
+		}
+		if err := p.SetSecret(r.Context(), r.PathValue("name"), []byte(req.Value), req.Scope); err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("DELETE /admin/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
+		switch err := p.DeleteSecret(r.Context(), r.PathValue("name")); {
+		case errors.Is(err, store.ErrNotFound):
+			httpError(w, http.StatusNotFound, "no such secret")
+		case err != nil:
+			httpError(w, http.StatusInternalServerError, err.Error())
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
 	// The stdio bridge ('fleet-plane mcp') forwards here. Only the plane's
 	// own user can open the socket, so no token is needed.
 	local := p.mcp.HTTPHandler()
@@ -368,6 +401,24 @@ func (c *AdminClient) MCPTokens(ctx context.Context) ([]store.MCPToken, error) {
 // RevokeMCPToken deletes an MCP token.
 func (c *AdminClient) RevokeMCPToken(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/admin/mcp-tokens/"+url.PathEscape(id), nil, nil)
+}
+
+// Secrets lists the vault's secrets, without values.
+func (c *AdminClient) Secrets(ctx context.Context) ([]SecretInfo, error) {
+	var res []SecretInfo
+	err := c.do(ctx, http.MethodGet, "/admin/secrets", nil, &res)
+	return res, err
+}
+
+// SetSecret creates or replaces a secret available to the nodes in scope.
+func (c *AdminClient) SetSecret(ctx context.Context, name, value string, scope []string) error {
+	return c.do(ctx, http.MethodPut, "/admin/secrets/"+url.PathEscape(name),
+		map[string]any{"value": value, "scope": scope}, nil)
+}
+
+// DeleteSecret removes a secret.
+func (c *AdminClient) DeleteSecret(ctx context.Context, name string) error {
+	return c.do(ctx, http.MethodDelete, "/admin/secrets/"+url.PathEscape(name), nil, nil)
 }
 
 // MCPBridge returns a function that forwards one JSON-RPC message to the

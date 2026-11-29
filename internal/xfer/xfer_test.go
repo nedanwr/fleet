@@ -1,0 +1,220 @@
+package xfer
+
+import (
+	"archive/tar"
+	"bytes"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/nedanwr/fleet/internal/tools"
+)
+
+func TestMatcher(t *testing.T) {
+	m, err := NewMatcher([]string{"*.secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = m.With("", []byte(`
+# comment
+*.log
+!keep.log
+/build
+node_modules/
+docs/**/draft.md
+a/**
+\#hash
+trailing
+[Tt]emp?
+`)).With("sub", []byte("local.txt\n/anchored\n"))
+	cases := []struct {
+		rel   string
+		dir   bool
+		want  bool
+		label string
+	}{
+		{"x.log", false, true, "glob at root"},
+		{"deep/x.log", false, true, "glob at depth"},
+		{"keep.log", false, false, "negation"},
+		{"build", true, true, "anchored dir"},
+		{"src/build", true, false, "anchored only at root"},
+		{"node_modules", true, true, "dir-only pattern"},
+		{"node_modules", false, false, "dir-only pattern skips files"},
+		{"x/node_modules", true, true, "dir-only at depth"},
+		{"docs/draft.md", false, true, "** matches zero dirs"},
+		{"docs/a/b/draft.md", false, true, "** matches several dirs"},
+		{"a/x/y", false, true, "trailing **"},
+		{"a", true, false, "trailing ** excludes the dir itself"},
+		{"#hash", false, true, "escaped #"},
+		{"trailing", false, true, "trailing spaces trimmed"},
+		{"Temp1", false, true, "character class"},
+		{"temp12", false, false, "? is one character"},
+		{"sub/local.txt", false, true, "nested rules"},
+		{"local.txt", false, false, "nested rules stay in their dir"},
+		{"sub/anchored", false, true, "anchored to the nested dir"},
+		{"sub/deeper/anchored", false, false, "anchored not at depth"},
+		{"k.secret", false, true, "extra patterns"},
+	}
+	for _, c := range cases {
+		if got := m.Match(c.rel, c.dir); got != c.want {
+			t.Errorf("%s: Match(%q, dir=%v) = %v, want %v", c.label, c.rel, c.dir, got, c.want)
+		}
+	}
+	if !m.Ignored("build/out/x.o") || m.Ignored("src/main.go") {
+		t.Error("Ignored should follow ignored parents")
+	}
+}
+
+func write(t *testing.T, root, rel, content string) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScan(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, ".gitignore", "*.o\nout/\n")
+	write(t, root, ".git/info/exclude", "local-only\n")
+	write(t, root, ".git/HEAD", "ref")
+	write(t, root, "main.go", "package main")
+	write(t, root, "main.o", "obj")
+	write(t, root, "out/bin", "bin")
+	write(t, root, "local-only", "x")
+	write(t, root, "pkg/.gitignore", "gen.go\n")
+	write(t, root, "pkg/gen.go", "generated")
+	write(t, root, "pkg/lib.go", "package pkg")
+	write(t, root, "skip.tmp", "x")
+	var cache HashCache
+	man, err := Scan(root, []string{"*.tmp"}, &cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range man.Entries {
+		got = append(got, e.Path)
+		if e.Hash == "" {
+			t.Errorf("%s has no hash", e.Path)
+		}
+	}
+	want := []string{".gitignore", "main.go", "pkg/.gitignore", "pkg/lib.go"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("entries %v, want %v", got, want)
+	}
+	if !strings.Contains(man.Ignore[""], "local-only") || man.Ignore["pkg"] != "gen.go\n" {
+		t.Fatalf("ignore rules %q", man.Ignore)
+	}
+	// The receiver applies the same rules from the manifest.
+	m, _ := NewMatcher(man.Exclude)
+	var seen []string
+	Walk(root, m, MapRules(man.Ignore), func(rel string, d os.DirEntry) error {
+		if !d.IsDir() {
+			seen = append(seen, rel)
+		}
+		return nil
+	})
+	if !slices.Equal(seen, []string{".gitignore", "main.go", "pkg/.gitignore", "pkg/lib.go"}) {
+		t.Fatalf("walk with manifest rules: %v", seen)
+	}
+}
+
+func TestSafeRel(t *testing.T) {
+	for _, bad := range []string{"", "/etc/passwd", "../x", "a/../../x", "..", ".", "a\x00b"} {
+		if _, err := SafeRel(bad); err == nil {
+			t.Errorf("SafeRel(%q) accepted", bad)
+		}
+	}
+	if got, err := SafeRel("a/./b//c"); err != nil || got != "a/b/c" {
+		t.Errorf("SafeRel cleaned to %q, %v", got, err)
+	}
+}
+
+func TestPackExtract(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	write(t, src, "a/b.txt", "hello")
+	write(t, src, "run.sh", "#!/bin/sh\n")
+	os.Chmod(filepath.Join(src, "run.sh"), 0o755)
+
+	var buf bytes.Buffer
+	pk, err := NewPacker(&buf, tools.SyncApplyHeader{Remove: []string{"gone"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"a/b.txt", "run.sh"} {
+		if _, err := pk.Add(rel, filepath.Join(src, rel)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pk.Add("missing", filepath.Join(src, "missing")); err == nil {
+		t.Fatal("missing file accepted")
+	}
+	pk.Close()
+
+	var hdr tools.SyncApplyHeader
+	tr, err := Unpack(&buf, &hdr, 1<<20)
+	if err != nil || len(hdr.Remove) != 1 {
+		t.Fatalf("header %+v, %v", hdr, err)
+	}
+	var cache HashCache
+	x := &Extractor{Root: dst, Cache: &cache}
+	for {
+		th, err := tr.Next()
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := x.Extract(th.Name, th, tr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst, "a", "b.txt")); string(b) != "hello" {
+		t.Fatalf("content %q", b)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, _ := os.Stat(filepath.Join(dst, "run.sh")); fi.Mode().Perm() != 0o755 {
+			t.Fatalf("mode %v", fi.Mode())
+		}
+	}
+	if err := x.Remove("a/b.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "a")); !os.IsNotExist(err) {
+		t.Fatal("empty parent directory not pruned")
+	}
+}
+
+func TestExtractRefusesSymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	dst, outside := t.TempDir(), t.TempDir()
+	os.Symlink(outside, filepath.Join(dst, "link"))
+	x := &Extractor{Root: dst}
+	hdr := &tar.Header{Typeflag: tar.TypeReg, Name: "link/evil", Size: 4, Mode: 0o644}
+	if _, err := x.Extract("link/evil", hdr, strings.NewReader("evil")); err == nil {
+		t.Fatal("wrote through a symlink")
+	}
+	if err := x.Remove("link/x"); err == nil {
+		t.Fatal("removed through a symlink")
+	}
+	if des, _ := os.ReadDir(outside); len(des) != 0 {
+		t.Fatal("file escaped the destination")
+	}
+}
+
+func TestUnpackLimit(t *testing.T) {
+	var buf bytes.Buffer
+	pk, _ := NewPacker(&buf, map[string]string{"pad": strings.Repeat("x", 10000)})
+	pk.Close()
+	var v map[string]string
+	if _, err := Unpack(bytes.NewReader(buf.Bytes()), &v, 100); err == nil {
+		t.Fatal("limit not enforced")
+	}
+}

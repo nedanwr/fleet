@@ -262,3 +262,18 @@ func (c *NonceCache) Use(nonce []byte, now time.Time) bool {
 // Unauthorized is the error sent to a peer that fails the handshake. Details
 // are logged locally and never sent, so a prober learns nothing.
 var Unauthorized = &proto.Error{Code: proto.CodeUnauthorized, Message: "authentication failed"}
+
+// MethodSecrets is how a worker resolves the secret:// references in a
+// command's environment when it starts. The plane answers only for secrets
+// scoped to the calling node.
+const MethodSecrets = "node.secrets"
+
+// SecretsRequest names the secrets a command needs.
+type SecretsRequest struct {
+	Names []string `json:"names"`
+}
+
+// SecretsResponse carries their values.
+type SecretsResponse struct {
+	Values map[string]string `json:"values"`
+}

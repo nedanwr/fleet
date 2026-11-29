@@ -162,3 +162,9 @@ func (s *Session) reply(ctx context.Context, call *Call, res any, err error) {
 	}
 	s.send(&proto.Frame{Header: proto.Header{Kind: proto.KindResponse, ID: call.ID, Body: body}})
 }
+
+// CallPlane sends a request to the plane on the call's session, for what a
+// handler needs from it mid-call (resolving secrets).
+func (c *Call) CallPlane(ctx context.Context, method string, params, result any) error {
+	return c.s.Call(ctx, method, params, result)
+}

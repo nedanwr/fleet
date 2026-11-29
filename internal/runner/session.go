@@ -49,6 +49,10 @@ func (r *Runner) shell(ctx context.Context, call *node.Call, req tools.ShellRequ
 	if err != nil {
 		return nil, err
 	}
+	env, err := r.resolveSecrets(ctx, call, req.Env)
+	if err != nil {
+		return nil, err
+	}
 	sess, err := r.session(req)
 	if err != nil {
 		return nil, err
@@ -59,7 +63,7 @@ func (r *Runner) shell(ctx context.Context, call *node.Call, req tools.ShellRequ
 	}
 	defer sess.mu.Unlock()
 	defer func() { sess.lastUsed = time.Now() }()
-	for k, v := range req.Env {
+	for k, v := range env {
 		sess.st.env = setEnv(sess.st.env, k, v)
 	}
 	res := &tools.ShellResult{Session: sess.id, Shell: sess.sh.Name}
@@ -69,7 +73,7 @@ func (r *Runner) shell(ctx context.Context, call *node.Call, req tools.ShellRequ
 		defer cancel()
 		j := &job{sh: sess.sh, started: time.Now(), cancel: cancel, done: make(chan struct{}),
 			steps: []*step{s}, state: tools.JobRunning}
-		r.runJob(rctx, j, &sess.st, true, req.Env, req.Reason)
+		r.runJob(rctx, j, &sess.st, true, env, req.Reason)
 		if res.Result, err = r.result(ctx, call, j, 0); err != nil {
 			return nil, err
 		}

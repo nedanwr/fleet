@@ -34,6 +34,8 @@ const Instructions = `Fleet gives you hands on the user's other machines (nodes)
 - Several nodes at once: fleet_exec_many runs the same command everywhere in parallel.
 - Large output is trimmed to head and tail with a handle; fetch more with fleet_output (line ranges or grep) rather than rerunning the command.
 - fleet_snapshot gives a one-call health overview (load, memory, disk, failed services, ports, OOM kills, recent errors): use it first when diagnosing a machine.
+- Cross-platform work: fleet_sync pushes a local project to nodes (honouring .gitignore, sending only changed files), so edit locally, sync, then build and test with fleet_exec or fleet_exec_many. fleet_download pulls results back.
+- Secrets: never ask for or paste credentials. fleet_secrets_list shows the secret names a node may use; pass them as env values like {"PGPASSWORD": "secret://prod-db"}. Values are filled in on the node and redacted from output.
 - Commands run as an unprivileged user. For admin work pass elevate=true (or start the command with sudo); never type a password. The node's elevation setting may refuse or require approval.
 - Windows nodes run PowerShell, so use PowerShell syntax there.`
 
@@ -88,6 +90,9 @@ func (p *Plane) MCP() *mcp.Server {
 		{tools.Read, schemaRead, descRead, ro, p.toolRead},
 		{tools.Write, schemaWrite, descWrite, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolWrite},
 		{tools.Ls, schemaLs, descLs, ro, p.toolLs},
+		{tools.Sync, schemaSync, descSync, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolSync},
+		{tools.Download, schemaDownload, descDownload, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolDownload},
+		{tools.SecretsList, schemaSecretsList, descSecretsList, ro, p.toolSecretsList},
 	}
 	var list []mcp.Tool
 	for _, d := range defs {
@@ -111,6 +116,17 @@ func (p *Plane) audited(name string, h handler) func(context.Context, json.RawMe
 		a := &audit{AuditEntry: store.AuditEntry{At: start, Via: viaOf(ctx), Tool: name}}
 		res, err := h(ctx, a, args)
 		a.Duration = p.now().Sub(start).Milliseconds()
+		// Last line of defence for the secrets vault: nothing an agent
+		// receives, and nothing logged, carries a secret value.
+		if res != nil {
+			res.Text = p.scrubString(ctx, res.Text)
+		}
+		if err != nil {
+			if s := err.Error(); p.scrubString(ctx, s) != s {
+				err = errors.New(p.scrubString(ctx, s))
+			}
+		}
+		a.Command = p.scrubString(ctx, a.Command)
 		switch {
 		case err != nil:
 			a.Error = firstLine(err.Error())
@@ -123,6 +139,7 @@ func (p *Plane) audited(name string, h handler) func(context.Context, json.RawMe
 		}
 		for _, e := range entries {
 			e.At, e.Via, e.Tool = start, a.Via, name
+			e.Command, e.Error = p.scrubString(ctx, e.Command), p.scrubString(ctx, e.Error)
 			if e.Duration == 0 {
 				e.Duration = a.Duration
 			}
@@ -893,7 +910,7 @@ func (p *Plane) toolRead(ctx context.Context, a *audit, args json.RawMessage) (*
 		tools.ReadRequest{Path: req.Path, Offset: req.Offset, Length: req.Length}, nil, out.add, &res); err != nil {
 		return nil, callErr(t, err)
 	}
-	data := out.get(proto.ChannelData)
+	data := p.scrub(ctx, out.get(proto.ChannelData))
 	var w strings.Builder
 	end := res.Offset + res.Length
 	switch {

@@ -124,6 +124,8 @@ func (s *session) handle(f *proto.Frame) {
 		perr = s.setProfile(f.Body)
 	case gateway.MethodRotateKey:
 		perr = s.rotateKey(f.Body)
+	case gateway.MethodSecrets:
+		result, perr = s.resolveSecrets(f.Body)
 	default:
 		perr = proto.Errorf(proto.CodeUnsupported, "unknown method %q", f.Method)
 	}

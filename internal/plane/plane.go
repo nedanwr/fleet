@@ -28,6 +28,7 @@ import (
 	"github.com/nedanwr/fleet/internal/store"
 	"github.com/nedanwr/fleet/internal/transport"
 	"github.com/nedanwr/fleet/internal/version"
+	"github.com/nedanwr/fleet/internal/xfer"
 )
 
 // DefaultTokenTTL is how long a join token stays valid.
@@ -60,6 +61,9 @@ type Config struct {
 	// OutputRetention is how long full output is kept for fleet_output.
 	// Defaults to DefaultOutputRetention.
 	OutputRetention time.Duration
+	// VaultKey seals the secrets vault (VaultKeySize bytes). Without one, a
+	// random key is used and stored secrets do not survive a restart.
+	VaultKey []byte
 }
 
 // Plane serves the node gateway.
@@ -75,6 +79,9 @@ type Plane struct {
 	limit     int
 	retention time.Duration
 	mcp       *mcp.Server
+	vaultKey  []byte
+	redact    redactor
+	hashes    xfer.HashCache // sync sources
 
 	mu        sync.Mutex
 	sessions  map[string]*session
@@ -94,7 +101,12 @@ func New(cfg Config) *Plane {
 		url:       cfg.URL,
 		limit:     cfg.OutputLimit,
 		retention: cfg.OutputRetention,
+		vaultKey:  cfg.VaultKey,
 		sessions:  make(map[string]*session),
+	}
+	if len(p.vaultKey) != VaultKeySize {
+		p.vaultKey = make([]byte, VaultKeySize)
+		rand.Read(p.vaultKey) //nolint:errcheck // never fails
 	}
 	if p.limit <= 0 {
 		p.limit = DefaultOutputLimit

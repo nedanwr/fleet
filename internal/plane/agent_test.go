@@ -31,9 +31,9 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// startNode pairs a node that serves the runner's tools and waits until the
-// plane has its profile.
-func (h *harness) startNode(hostname string) {
+// startNode pairs a node that serves the runner's tools, waits until the
+// plane has its profile, and returns the node's workspace.
+func (h *harness) startNode(hostname string) string {
 	h.t.Helper()
 	st, cfg := h.pair()
 	r := runner.New(runner.Options{Workspace: h.t.TempDir(), Logger: quietLogger()})
@@ -58,6 +58,7 @@ func (h *harness) startNode(hostname string) {
 		}
 		return false
 	})
+	return r.Workspace()
 }
 
 type toolResult struct {

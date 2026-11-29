@@ -171,13 +171,17 @@ func (r *Runner) exec(ctx context.Context, call *node.Call, req tools.ExecReques
 	if err != nil {
 		return nil, err
 	}
+	env, err := r.resolveSecrets(ctx, call, req.Env)
+	if err != nil {
+		return nil, err
+	}
 	st := &state{cwd: cwd, env: slices.Clone(r.env(sh))}
-	for k, v := range req.Env {
+	for k, v := range env {
 		st.env = setEnv(st.env, k, v)
 	}
 	stopOnError := req.StopOnError == nil || *req.StopOnError
 
-	j := r.startJob(sh, steps, st, timeout, stopOnError, req.Env, req.Reason)
+	j := r.startJob(sh, steps, st, timeout, stopOnError, env, req.Reason)
 	if req.Background {
 		return r.result(ctx, call, j, 0)
 	}

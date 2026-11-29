@@ -7,10 +7,12 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/tools"
+	"github.com/nedanwr/fleet/internal/xfer"
 )
 
 // Elevator runs a command as root/SYSTEM. The worker's is its supervisor; an
@@ -60,6 +63,7 @@ type Runner struct {
 	log       *slog.Logger
 	headCap   int
 	tailCap   int
+	hashes    xfer.HashCache // file hashes of sync destinations
 
 	envMu   sync.Mutex
 	envAt   time.Time
@@ -163,6 +167,18 @@ func (r *Runner) Handle(ctx context.Context, call *node.Call) (any, error) {
 			return nil, err
 		}
 		return r.ls(req)
+	case tools.Sync:
+		var req tools.SyncRequest
+		if err := call.Decode(&req); err != nil {
+			return nil, err
+		}
+		return r.sync(ctx, call, req)
+	case tools.Download:
+		var req tools.DownloadRequest
+		if err := call.Decode(&req); err != nil {
+			return nil, err
+		}
+		return r.download(ctx, call, req)
 	}
 	return nil, proto.Errorf(proto.CodeUnsupported, "method %q not implemented by this node", call.Method)
 }
@@ -220,6 +236,46 @@ func slicesDeleteTransient(env []string) []string {
 		}
 	}
 	return out
+}
+
+// resolveSecrets returns env with every secret:// reference replaced by the
+// secret's value, fetched from the plane. The plane only answers for
+// secrets scoped to this node. Values live only in the command's
+// environment: they are never logged, and output is scrubbed of them on the
+// plane before an agent sees it.
+func (r *Runner) resolveSecrets(ctx context.Context, call *node.Call, env map[string]string) (map[string]string, error) {
+	var names []string
+	for _, v := range env {
+		if name, ok := tools.SecretRef(v); ok && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return env, nil
+	}
+	if call == nil {
+		return nil, badRequest("secret references need a plane connection")
+	}
+	var res gateway.SecretsResponse
+	if err := call.CallPlane(ctx, gateway.MethodSecrets, gateway.SecretsRequest{Names: names}, &res); err != nil {
+		var pe *proto.Error
+		if errors.As(err, &pe) {
+			return nil, pe
+		}
+		return nil, proto.Errorf(proto.CodeUnavailable, "resolving secrets: %v", err)
+	}
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		if name, ok := tools.SecretRef(v); ok {
+			val, found := res.Values[name]
+			if !found {
+				return nil, proto.Errorf(proto.CodeNotFound, "secret %q is not available on this node", name)
+			}
+			v = val
+		}
+		out[k] = v
+	}
+	return out, nil
 }
 
 func badRequest(format string, args ...any) *proto.Error {

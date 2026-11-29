@@ -247,3 +247,117 @@ type Entry struct {
 	ModTime time.Time `json:"mod_time"`
 	Target  string    `json:"target,omitempty"` // symlink target
 }
+
+// SecretScheme prefixes an environment value that names a vault secret,
+// e.g. env {"PGPASSWORD": "secret://prod-db"}. The worker resolves it from
+// the plane when the command starts; the value never reaches the agent.
+const SecretScheme = "secret://"
+
+// SecretRef returns the secret name in an environment value, if it is a
+// reference.
+func SecretRef(v string) (string, bool) {
+	name, ok := strings.CutPrefix(v, SecretScheme)
+	return name, ok && name != ""
+}
+
+// Sync actions. A sync is two calls: plan sends the source manifest and
+// learns what the node lacks; apply sends just those files and the
+// deletions.
+const (
+	SyncPlan  = "plan"
+	SyncApply = "apply"
+)
+
+// SyncRequest is a fleet.sync call. Its input is a transfer stream (see
+// package xfer): for plan, a header holding the SyncManifest; for apply, a
+// SyncApplyHeader followed by a tar of the files to write.
+type SyncRequest struct {
+	Action string `json:"action"`
+	// Dest is the destination directory; relative paths are under the
+	// workspace. Default: the workspace's subdirectory Name.
+	Dest string `json:"dest,omitempty"`
+	Name string `json:"name,omitempty"`
+	// Delete removes files the source no longer has. The node only deletes
+	// in a destination fleet_sync created (or an empty one), and never
+	// touches files the source's ignore rules cover.
+	Delete bool `json:"delete,omitempty"`
+}
+
+// SyncEntry is one file or symlink of a source tree.
+type SyncEntry struct {
+	Path string `json:"p"` // slash-separated, relative to the source root
+	Size int64  `json:"s,omitempty"`
+	Exec bool   `json:"x,omitempty"`
+	Hash string `json:"h,omitempty"` // files: truncated SHA-256, hex
+	Link string `json:"l,omitempty"` // symlinks: the target
+}
+
+// SyncManifest describes a source tree.
+type SyncManifest struct {
+	Entries []SyncEntry `json:"entries"`
+	// Ignore holds the ignore rules found in the source, by directory
+	// ("" is the root), so the node leaves the same paths alone.
+	Ignore  map[string]string `json:"ignore,omitempty"`
+	Exclude []string          `json:"exclude,omitempty"`
+}
+
+// SyncPlanResult answers a plan call.
+type SyncPlanResult struct {
+	Dest      string   `json:"dest"` // absolute
+	Need      []string `json:"need,omitempty"`
+	Remove    []string `json:"remove,omitempty"`
+	Unchanged int      `json:"unchanged"`
+	// Kept counts files only the node has that are left in place: delete
+	// was off, or the destination was not created by fleet_sync.
+	Kept    int  `json:"kept,omitempty"`
+	Managed bool `json:"managed,omitempty"` // deletions are allowed in Dest
+}
+
+// SyncApplyHeader leads an apply call's input.
+type SyncApplyHeader struct {
+	Remove  []string          `json:"remove,omitempty"`
+	Ignore  map[string]string `json:"ignore,omitempty"`
+	Exclude []string          `json:"exclude,omitempty"`
+}
+
+// SyncResult answers an apply call.
+type SyncResult struct {
+	Dest    string   `json:"dest"`
+	Written int      `json:"written"`
+	Bytes   int64    `json:"bytes"`
+	Removed int      `json:"removed"`
+	Skipped []string `json:"skipped,omitempty"` // entries the node could not create, with why
+}
+
+// Transfer limits.
+const (
+	MaxManifest         = 256 << 20 // uncompressed sync manifest
+	DefaultDownloadSize = 1 << 30
+	MaxDownloadSize     = 16 << 30
+)
+
+// DownloadRequest pulls a file or directory from the node. The node streams
+// a transfer stream on proto.ChannelData (a DownloadHeader, then a tar of
+// the contents, named relative to Path) and answers with a DownloadResult.
+type DownloadRequest struct {
+	Path    string   `json:"path"`
+	Exclude []string `json:"exclude,omitempty"` // gitignore-style patterns, for directories
+	// MaxBytes stops the transfer when the content exceeds it. Default
+	// DefaultDownloadSize.
+	MaxBytes int64 `json:"max_bytes,omitempty"`
+}
+
+// DownloadHeader leads a download stream.
+type DownloadHeader struct {
+	Path string `json:"path"` // absolute
+	Dir  bool   `json:"dir,omitempty"`
+}
+
+// DownloadResult answers a DownloadRequest.
+type DownloadResult struct {
+	Path    string   `json:"path"`
+	Dir     bool     `json:"dir,omitempty"`
+	Files   int      `json:"files"`
+	Bytes   int64    `json:"bytes"`
+	Skipped []string `json:"skipped,omitempty"` // unreadable entries, with why
+}
