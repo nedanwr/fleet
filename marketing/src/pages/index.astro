@@ -1,0 +1,311 @@
+---
+import "../styles/global.css";
+
+const site = "https://fleet.nedanwr.dev";
+const repo = "https://github.com/nedanwr/fleet";
+
+const install = {
+  unix: `curl -fsSL ${site}/install | sh`,
+  windows: `irm ${site}/install.ps1 | iex`,
+};
+
+const uses = [
+  {
+    title: "Cross-platform testing",
+    body: "Build on your Mac, then have the agent sync the project to Linux and Windows machines, build and test there, and keep going until every one is green.",
+  },
+  {
+    title: "Remote diagnosis",
+    body: "Point the agent at a broken VPS. No agent install, API keys or permission config on the box: just a small node.",
+  },
+  {
+    title: "Routine ops",
+    body: "Check services, read logs, restart things and move files between machines, from the conversation you already have open.",
+  },
+];
+
+const parts = [
+  {
+    label: "fleet plane",
+    title: "Control plane",
+    body: "One binary on your tailnet. It serves the dashboard, the MCP endpoint, the machine registry, a secrets vault and an audit log.",
+  },
+  {
+    label: "fleet node",
+    title: "Node",
+    body: "A single static binary on each machine: a minimal supervisor plus an unprivileged worker that does the actual work.",
+  },
+  {
+    label: "mcp",
+    title: "Your agent",
+    body: "Claude Code, Codex or Cursor talks to the plane over MCP. It never connects to nodes directly.",
+  },
+];
+
+const trust = [
+  {
+    title: "Credentials stay put",
+    body: "The agent never sees remote credentials. Secrets are passed by reference (secret://prod-db) and redacted from output.",
+  },
+  {
+    title: "Private by default",
+    body: "Everything runs over your Tailscale tailnet. Nothing listens on the public internet.",
+  },
+  {
+    title: "Signed releases",
+    body: "Every release is signed with Ed25519. A node only installs an update that the release key signed.",
+  },
+  {
+    title: "Everything is logged",
+    body: "The dashboard keeps an audit log of every command an agent ran, on every machine.",
+  },
+];
+
+const tools = [
+  "fleet_machines", "fleet_context", "fleet_snapshot", "fleet_exec", "fleet_exec_many",
+  "fleet_job", "fleet_output", "fleet_shell", "fleet_read", "fleet_write", "fleet_ls",
+  "fleet_sync", "fleet_download", "fleet_secrets_list",
+];
+
+const description =
+  "Fleet gives the coding agent you already use (Claude Code, Codex, Cursor) hands on your other machines, over your Tailscale tailnet.";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Fleet: your coding agent, on every machine</title>
+    <meta name="description" content={description} />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="canonical" href={site} />
+    <meta property="og:title" content="Fleet" />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={site} />
+    <meta property="og:type" content="website" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
+  </head>
+  <body>
+    <header class="nav">
+      <div class="wrap nav-inner">
+        <a href="/" class="brand" aria-label="Fleet home">
+          <img src="/favicon.svg" alt="" width="20" height="20" />
+          Fleet
+        </a>
+        <nav>
+          <a href="#how">How it works</a>
+          <a href="#security">Security</a>
+          <a href="#start">Get started</a>
+          <a href={repo} class="gh">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="hero wrap">
+        <p class="badge"><span class="dot"></span>Beta</p>
+        <h1>Your coding agent,<br />on every machine.</h1>
+        <p class="lead">{description} The agent stays on your main machine with its one login. Each other machine runs only a small Fleet node.</p>
+
+        <div class="install" data-install>
+          <div class="tabs" role="tablist">
+            <button role="tab" aria-selected="true" data-tab="unix">macOS / Linux</button>
+            <button role="tab" aria-selected="false" data-tab="windows">Windows</button>
+          </div>
+          <div class="cmd">
+            <code data-cmd="unix"><span class="prompt">$</span> {install.unix}</code>
+            <code data-cmd="windows" hidden><span class="prompt">&gt;</span> {install.windows}</code>
+            <button class="copy" data-copy aria-label="Copy install command">Copy</button>
+          </div>
+        </div>
+        <p class="install-note muted">Installs the control plane on your main machine. Other machines join from its dashboard.</p>
+
+        <div class="actions">
+          <a class="btn btn-primary" href="#start">Get started</a>
+          <a class="btn" href={repo}>View on GitHub</a>
+        </div>
+
+        <pre class="demo" aria-label="Example: an agent running tests on three machines"><span class="muted">&gt; run the test suite on every machine</span>
+
+<span class="muted">fleet_exec_many</span>  go test ./...
+  mac-studio    darwin/arm64   <span class="ok">ok</span>   41.2s
+  build-linux   linux/amd64    <span class="ok">ok</span>   38.7s
+  win-box       windows/amd64  <span class="ok">ok</span>   52.9s</pre>
+      </div>
+
+      <section id="why">
+        <div class="wrap">
+          <p class="eyebrow">Why</p>
+          <h2 class="section-title">One agent, all of your machines.</h2>
+          <div class="grid grid-3">
+            {uses.map((u) => (
+              <div class="cell">
+                <h3>{u.title}</h3>
+                <p>{u.body}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section id="how">
+        <div class="wrap">
+          <p class="eyebrow">How it works</p>
+          <h2 class="section-title">A plane, some nodes and the agent you already use.</h2>
+          <p class="section-lead">Both parts are one command, <code>fleet</code>. They ship as separate binaries, so a node never carries the plane.</p>
+          <div class="grid grid-3">
+            {parts.map((p) => (
+              <div class="cell">
+                <p class="label">{p.label}</p>
+                <h3>{p.title}</h3>
+                <p>{p.body}</p>
+              </div>
+            ))}
+          </div>
+          <div class="tools">
+            <p class="muted">Tools your agent gets</p>
+            <ul>
+              {tools.map((t) => <li><code>{t}</code></li>)}
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="security">
+        <div class="wrap">
+          <p class="eyebrow">Security</p>
+          <h2 class="section-title">Hands on your machines, without the keys.</h2>
+          <div class="grid grid-2">
+            {trust.map((t) => (
+              <div class="cell">
+                <h3>{t.title}</h3>
+                <p>{t.body}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section id="start">
+        <div class="wrap">
+          <p class="eyebrow">Get started</p>
+          <h2 class="section-title">Set up in a few minutes.</h2>
+          <p class="section-lead">You need a Tailscale account. Or point your agent at <a href={`${repo}/blob/master/FLEET_SETUP.md`}>FLEET_SETUP.md</a> and it will do the whole install and check each step.</p>
+          <ol class="steps">
+            <li>
+              <h3>Install the plane</h3>
+              <pre><code>{install.unix}</code></pre>
+            </li>
+            <li>
+              <h3>Start it</h3>
+              <p class="muted">It joins your tailnet as <code>fleet</code> and opens the dashboard at <code>localhost:7700</code>.</p>
+              <pre><code>fleet plane serve</code></pre>
+            </li>
+            <li>
+              <h3>Connect your agent</h3>
+              <pre><code>claude mcp add fleet -- fleet plane mcp   # Claude Code
+codex mcp add fleet -- fleet plane mcp    # Codex</code></pre>
+            </li>
+            <li>
+              <h3>Add machines</h3>
+              <p class="muted">The dashboard's <strong>Add machine</strong> page gives you a one-line install for each machine, or installs over SSH for you.</p>
+            </li>
+          </ol>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap footer-inner">
+        <span class="muted">Fleet is open source under the Apache 2.0 license.</span>
+        <nav>
+          <a href={repo}>GitHub</a>
+          <a href={`${repo}/releases`}>Releases</a>
+          <a href={`${repo}/blob/master/README.md`}>Docs</a>
+        </nav>
+      </div>
+    </footer>
+
+    <script>
+      const root = document.querySelector<HTMLElement>("[data-install]")!;
+      let active = "unix";
+
+      root.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((tab) => {
+        tab.addEventListener("click", () => {
+          active = tab.dataset.tab!;
+          root.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((t) =>
+            t.setAttribute("aria-selected", String(t === tab)),
+          );
+          root.querySelectorAll<HTMLElement>("[data-cmd]").forEach((c) => {
+            c.hidden = c.dataset.cmd !== active;
+          });
+        });
+      });
+
+      const copy = root.querySelector<HTMLButtonElement>("[data-copy]")!;
+      copy.addEventListener("click", async () => {
+        const code = root.querySelector<HTMLElement>(`[data-cmd="${active}"]`)!;
+        const text = code.textContent!.replace(/^[$>]\s*/, "");
+        try {
+          await navigator.clipboard.writeText(text);
+          copy.textContent = "Copied";
+        } catch {
+          copy.textContent = "Press ⌘C";
+          getSelection()?.selectAllChildren(code);
+        }
+        setTimeout(() => (copy.textContent = "Copy"), 1500);
+      });
+    </script>
+  </body>
+</html>
+
+<style>
+  .nav { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 85%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+  .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 56px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; text-decoration: none; }
+  .nav nav { display: flex; gap: 24px; font-size: 14px; }
+  .nav nav a { text-decoration: none; color: var(--muted); }
+  .nav nav a:hover { color: var(--ink); }
+  @media (max-width: 640px) { .nav nav a:not(.gh) { display: none; } }
+
+  .hero { padding-top: 96px; padding-bottom: 80px; }
+  @media (max-width: 600px) { .hero { padding-top: 56px; padding-bottom: 56px; } }
+  .badge { display: inline-flex; align-items: center; gap: 8px; font: 500 12px/1 var(--mono); color: var(--muted); border: 1px solid var(--line-strong); border-radius: 999px; padding: 6px 10px; margin-bottom: 28px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--good); }
+  h1 { font-size: clamp(40px, 7vw, 68px); letter-spacing: -0.035em; }
+  .lead { color: var(--muted); font-size: clamp(17px, 2vw, 19px); max-width: 620px; margin-top: 24px; }
+
+  .install { margin-top: 40px; max-width: 620px; border: 1px solid var(--line-strong); border-radius: var(--radius); overflow: hidden; }
+  .tabs { display: flex; border-bottom: 1px solid var(--line); background: var(--well); }
+  .tabs button { font: 500 13px/1 var(--sans); padding: 10px 14px; background: none; border: 0; border-bottom: 1px solid transparent; margin-bottom: -1px; color: var(--muted); cursor: pointer; }
+  .tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); }
+  .cmd { display: flex; align-items: center; gap: 12px; padding: 14px 14px 14px 16px; }
+  .cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-size: 14px; }
+  .prompt { color: var(--muted); user-select: none; }
+  .copy { flex: none; font: 500 13px/1 var(--sans); height: 30px; padding: 0 12px; border-radius: 4px; border: 1px solid var(--line-strong); background: var(--bg); color: var(--ink); cursor: pointer; }
+  .copy:hover { border-color: var(--ink); }
+  .install-note { font-size: 14px; margin-top: 12px; }
+
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 32px; }
+
+  .demo { margin: 64px 0 0; padding: 24px; background: var(--well); border: 1px solid var(--line); border-radius: var(--radius); overflow-x: auto; line-height: 1.7; font-size: 13px; }
+  .ok { color: var(--good); }
+
+  .tools { margin-top: 40px; }
+  .tools p { font-size: 14px; margin-bottom: 12px; }
+  .tools ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+  .tools li code { display: inline-block; padding: 4px 10px; border: 1px solid var(--line); border-radius: 4px; font-size: 13px; }
+
+  .steps { list-style: none; counter-reset: step; margin: 40px 0 0; padding: 0; display: grid; gap: 32px; max-width: 720px; }
+  .steps li { counter-increment: step; position: relative; padding-left: 48px; }
+  .steps li::before { content: counter(step); position: absolute; left: 0; top: -2px; width: 28px; height: 28px; display: grid; place-items: center; border: 1px solid var(--line-strong); border-radius: 50%; font: 500 13px/1 var(--mono); }
+  .steps h3 { font-size: 17px; margin-bottom: 8px; }
+  .steps p { font-size: 15px; margin-bottom: 10px; }
+  .steps pre { margin: 0; padding: 14px 16px; background: var(--well); border: 1px solid var(--line); border-radius: var(--radius); overflow-x: auto; }
+
+  footer { border-top: 1px solid var(--line); padding: 32px 0; font-size: 14px; }
+  .footer-inner { display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; }
+  footer nav { display: flex; gap: 20px; }
+</style>

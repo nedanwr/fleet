@@ -1,0 +1,76 @@
+#!/bin/sh
+set -eu
+
+REPO=nedanwr/fleet
+
+say() { printf '%s\n' "$*"; }
+fail() { printf 'fleet install: %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || fail "needs $1"; }
+
+main() {
+	need curl
+	need uname
+
+	case $(uname -s) in
+	Darwin) os=darwin ;;
+	Linux) os=linux ;;
+	*) fail "unsupported system $(uname -s); on Windows use: irm https://fleet.nedanwr.dev/install.ps1 | iex" ;;
+	esac
+	case $(uname -m) in
+	x86_64 | amd64) arch=amd64 ;;
+	arm64 | aarch64) arch=arm64 ;;
+	*) fail "unsupported architecture $(uname -m)" ;;
+	esac
+
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256() { sha256sum "$1" | cut -d' ' -f1; }
+	elif command -v shasum >/dev/null 2>&1; then
+		sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+	else
+		fail "needs sha256sum or shasum"
+	fi
+
+	version=${FLEET_VERSION:-}
+	if [ -z "$version" ]; then
+		version=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1" |
+			sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1) ||
+			fail "could not look up the newest release"
+		[ -n "$version" ] || fail "no release found at https://github.com/$REPO/releases"
+	fi
+
+	dir=${FLEET_INSTALL_DIR:-$HOME/.local/bin}
+	asset=fleet-plane_${os}_${arch}
+	base=https://github.com/$REPO/releases/download/$version
+
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT INT TERM
+
+	say "Downloading fleet-plane $version ($os/$arch)"
+	curl -fsSL -o "$tmp/$asset" "$base/$asset" || fail "could not download $base/$asset"
+	curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || fail "could not download $base/SHA256SUMS"
+
+	want=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "$tmp/SHA256SUMS")
+	[ -n "$want" ] || fail "$asset is not listed in SHA256SUMS"
+	got=$(sha256 "$tmp/$asset")
+	[ "$want" = "$got" ] || fail "checksum mismatch for $asset (want $want, got $got)"
+
+	mkdir -p "$dir"
+	chmod 755 "$tmp/$asset"
+	mv -f "$tmp/$asset" "$dir/fleet-plane"
+	[ -e "$dir/fleet" ] || [ -L "$dir/fleet" ] || ln -s fleet-plane "$dir/fleet"
+
+	say "Installed $dir/fleet-plane"
+	"$dir/fleet-plane" version || true
+
+	case ":$PATH:" in
+	*":$dir:"*) ;;
+	*) say "" && say "Add $dir to your PATH, for example:" && say "  export PATH=\"$dir:\$PATH\"" ;;
+	esac
+
+	say ""
+	say "Next, start the plane (it joins your tailnet as 'fleet'):"
+	say "  fleet plane serve"
+	say "then open http://localhost:7700 to add machines and connect your agent."
+}
+
+main "$@"
