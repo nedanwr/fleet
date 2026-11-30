@@ -1,0 +1,626 @@
+package plane
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base32"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/nedanwr/fleet/internal/gateway"
+	"github.com/nedanwr/fleet/internal/keys"
+	"github.com/nedanwr/fleet/internal/proto"
+	"github.com/nedanwr/fleet/internal/store"
+)
+
+// The admin API is served on a Unix socket in the plane's state directory,
+// readable only by the plane's user. The fleet plane CLI uses it to issue
+// tokens, manage nodes, read the audit log and bridge stdio MCP; the
+// dashboard will use the same calls.
+
+// TokenResponse answers a token request.
+type TokenResponse struct {
+	Token       string           `json:"token"`
+	ExpiresAt   time.Time        `json:"expires_at"`
+	PairCommand string           `json:"pair_command,omitempty"`
+	Install     *InstallCommands `json:"install,omitempty"`
+}
+
+// AdminHandler serves the admin API.
+func (p *Plane) AdminHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /admin/tokens", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			TTL string `json:"ttl"`
+		}
+		if r.ContentLength != 0 {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				httpError(w, http.StatusBadRequest, "bad request body")
+				return
+			}
+		}
+		var ttl time.Duration
+		if req.TTL != "" {
+			d, err := time.ParseDuration(req.TTL)
+			if err != nil || d <= 0 || d > 24*time.Hour {
+				httpError(w, http.StatusBadRequest, "ttl must be a duration between 0 and 24h")
+				return
+			}
+			ttl = d
+		}
+		token, exp, err := p.IssueToken(r.Context(), ttl)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		res := TokenResponse{Token: token, ExpiresAt: exp}
+		if p.url != "" {
+			res.PairCommand = fmt.Sprintf("fleet-node install --plane %s --token %s", p.url, token)
+			ic := installCommands(p.url, token)
+			res.Install = &ic
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("GET /admin/plane", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, p.Info())
+	})
+	mux.HandleFunc("GET /admin/devices", func(w http.ResponseWriter, r *http.Request) {
+		list, err := p.Devices(r.Context())
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+	mux.HandleFunc("POST /admin/installs", func(w http.ResponseWriter, r *http.Request) {
+		var req InstallRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			httpError(w, http.StatusBadRequest, "bad request body")
+			return
+		}
+		job, err := p.StartInstall(req)
+		if err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, job)
+	})
+	mux.HandleFunc("GET /admin/installs", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, p.Installs())
+	})
+	mux.HandleFunc("GET /admin/installs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		job, ok := p.Install(r.PathValue("id"))
+		if !ok {
+			httpError(w, http.StatusNotFound, "no such install")
+			return
+		}
+		writeJSON(w, http.StatusOK, job)
+	})
+	mux.HandleFunc("GET /admin/nodes", func(w http.ResponseWriter, r *http.Request) {
+		nodes, err := p.Nodes(r.Context())
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, nodes)
+	})
+	mux.HandleFunc("PUT /admin/nodes/{id}/note", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Note string `json:"note"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxNote+1024)).Decode(&req); err != nil {
+			httpError(w, http.StatusBadRequest, "bad request body")
+			return
+		}
+		if len(req.Note) > maxNote {
+			httpError(w, http.StatusBadRequest, fmt.Sprintf("FLEET.md must be at most %d bytes", maxNote))
+			return
+		}
+		p.updateNode(w, r, func(ctx context.Context, id string) error { return p.store.SetNote(ctx, id, req.Note) })
+	})
+	mux.HandleFunc("PUT /admin/nodes/{id}/tags", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tags []string `json:"tags"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			httpError(w, http.StatusBadRequest, "bad request body")
+			return
+		}
+		tags, err := normalizeTags(req.Tags)
+		if err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		p.updateNode(w, r, func(ctx context.Context, id string) error { return p.store.SetTags(ctx, id, tags) })
+	})
+	mux.HandleFunc("PUT /admin/nodes/{id}/elevation", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Elevation string `json:"elevation"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+			httpError(w, http.StatusBadRequest, "bad request body")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), elevationTimeout)
+		defer cancel()
+		res, err := p.SetElevation(ctx, r.PathValue("id"), req.Elevation)
+		if err != nil {
+			msg := err.Error()
+			var pe *proto.Error
+			if errors.As(err, &pe) {
+				msg = pe.Message
+			}
+			httpError(w, protoStatus(err), msg)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("POST /admin/nodes/{id}/update", func(w http.ResponseWriter, r *http.Request) {
+		res, err := p.UpdateNode(r.Context(), r.PathValue("id"))
+		if err != nil {
+			msg := err.Error()
+			var pe *proto.Error
+			if errors.As(err, &pe) {
+				msg = pe.Message
+			}
+			httpError(w, protoStatus(err), msg)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("GET /admin/audit", func(w http.ResponseWriter, r *http.Request) {
+		q := store.AuditQuery{}
+		if ref := r.URL.Query().Get("node"); ref != "" {
+			t, err := p.resolve(r.Context(), ref)
+			if err != nil {
+				httpError(w, http.StatusNotFound, err.Error())
+				return
+			}
+			q.NodeID = t.ID
+		}
+		q.Limit, _ = strconv.Atoi(r.URL.Query().Get("limit"))
+		q.Before, _ = strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+		entries, err := p.store.Audit(r.Context(), q)
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, entries)
+	})
+	mux.HandleFunc("POST /admin/mcp-tokens", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+			httpError(w, http.StatusBadRequest, "a token needs a name")
+			return
+		}
+		res, err := p.IssueMCPToken(r.Context(), strings.TrimSpace(req.Name))
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("GET /admin/mcp-tokens", func(w http.ResponseWriter, r *http.Request) {
+		list, err := p.store.MCPTokens(r.Context())
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+	mux.HandleFunc("DELETE /admin/mcp-tokens/{id}", func(w http.ResponseWriter, r *http.Request) {
+		switch err := p.store.DeleteMCPToken(r.Context(), r.PathValue("id")); {
+		case errors.Is(err, store.ErrNotFound):
+			httpError(w, http.StatusNotFound, "no such token")
+		case err != nil:
+			httpError(w, http.StatusInternalServerError, err.Error())
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+	mux.HandleFunc("GET /admin/secrets", func(w http.ResponseWriter, r *http.Request) {
+		list, err := p.Secrets(r.Context())
+		if err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+	mux.HandleFunc("PUT /admin/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Value string   `json:"value"`
+			Scope []string `json:"scope"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*maxSecretValue)).Decode(&req); err != nil {
+			httpError(w, http.StatusBadRequest, "bad request body")
+			return
+		}
+		if err := p.SetSecret(r.Context(), r.PathValue("name"), []byte(req.Value), req.Scope); err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("DELETE /admin/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
+		switch err := p.DeleteSecret(r.Context(), r.PathValue("name")); {
+		case errors.Is(err, store.ErrNotFound):
+			httpError(w, http.StatusNotFound, "no such secret")
+		case err != nil:
+			httpError(w, http.StatusInternalServerError, err.Error())
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+	// The stdio bridge ('fleet plane mcp') forwards here. Only the plane's
+	// own user can open the socket, so no token is needed.
+	local := p.mcp.HTTPHandler()
+	mux.Handle(MCPPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		local.ServeHTTP(w, r.WithContext(WithVia(r.Context(), "local")))
+	}))
+	mux.HandleFunc("DELETE /admin/nodes/{id}", func(w http.ResponseWriter, r *http.Request) {
+		switch err := p.Revoke(r.Context(), r.PathValue("id")); {
+		case errors.Is(err, store.ErrNotFound):
+			httpError(w, http.StatusNotFound, "no such node")
+		case err != nil:
+			httpError(w, http.StatusInternalServerError, err.Error())
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+	return mux
+}
+
+// protoStatus maps a proto error code to an HTTP status.
+func protoStatus(err error) int {
+	var pe *proto.Error
+	if !errors.As(err, &pe) {
+		return http.StatusInternalServerError
+	}
+	switch pe.Code {
+	case proto.CodeBadRequest:
+		return http.StatusBadRequest
+	case proto.CodeNotFound:
+		return http.StatusNotFound
+	case proto.CodeUnauthorized, proto.CodeDenied:
+		return http.StatusForbidden
+	case proto.CodeUnsupported:
+		return http.StatusNotImplemented
+	case proto.CodeUnavailable:
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusInternalServerError
+}
+
+// maxNote bounds a node's FLEET.md.
+const maxNote = 64 << 10
+
+var tagRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
+
+func normalizeTags(in []string) ([]string, error) {
+	out := []string{}
+	for _, t := range in {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t == "" || slices.Contains(out, t) {
+			continue
+		}
+		if !tagRE.MatchString(t) {
+			return nil, fmt.Errorf("invalid tag %q: use lowercase letters, digits, '.', '_' and '-'", t)
+		}
+		out = append(out, t)
+	}
+	if len(out) > 32 {
+		return nil, errors.New("at most 32 tags")
+	}
+	return out, nil
+}
+
+// updateNode resolves the {id} path value (an ID or hostname) and applies f.
+func (p *Plane) updateNode(w http.ResponseWriter, r *http.Request, f func(context.Context, string) error) {
+	t, err := p.resolve(r.Context(), r.PathValue("id"))
+	if err != nil {
+		httpError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err := f(r.Context(), t.ID); errors.Is(err, store.ErrNotFound) {
+		httpError(w, http.StatusNotFound, "no such node")
+		return
+	} else if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"id": t.ID, "hostname": t.Hostname})
+}
+
+// MCPTokenResponse answers a token request. Token is shown only once.
+type MCPTokenResponse struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Token string `json:"token"`
+	URL   string `json:"url,omitempty"`
+}
+
+// IssueMCPToken creates a bearer token for the tailnet MCP endpoint.
+func (p *Plane) IssueMCPToken(ctx context.Context, name string) (MCPTokenResponse, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return MCPTokenResponse{}, err
+	}
+	token := "fleet_mt_" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b))
+	id := "t-" + keys.ShortHash(b, 8)
+	if err := p.store.AddMCPToken(ctx, id, name, tokenHash(token), p.now()); err != nil {
+		return MCPTokenResponse{}, err
+	}
+	p.log.Info("mcp token issued", "id", id, "name", name)
+	res := MCPTokenResponse{ID: id, Name: name, Token: token}
+	if p.url != "" {
+		res.URL = p.url + MCPPath
+	}
+	return res, nil
+}
+
+// tokenAuth admits requests bearing a valid MCP token and records which one
+// in the request context.
+func (p *Plane) tokenAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || tok == "" {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="fleet"`)
+			httpError(w, http.StatusUnauthorized, "an MCP token is required; create one with 'fleet plane mcp-token create'")
+			return
+		}
+		t, err := p.store.MCPTokenByHash(r.Context(), tokenHash(strings.TrimSpace(tok)), p.now())
+		if err != nil {
+			if !errors.Is(err, store.ErrNotFound) {
+				p.log.Error("checking mcp token", "err", err)
+			}
+			w.Header().Set("WWW-Authenticate", `Bearer realm="fleet", error="invalid_token"`)
+			httpError(w, http.StatusUnauthorized, "invalid or revoked MCP token")
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(WithVia(r.Context(), "token:"+t.Name)))
+	})
+}
+
+// ListenAdmin listens on the Unix socket at path, replacing a stale socket
+// left by a previous run, and restricts it to the current user.
+func ListenAdmin(path string) (net.Listener, error) {
+	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
+		c.Close()
+		return nil, fmt.Errorf("another fleet-plane is already serving %s", path)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	// The state directory is 0700 already; this is belt and braces. Windows
+	// ignores Unix modes and relies on the directory's ACL.
+	_ = os.Chmod(path, 0o600)
+	return ln, nil
+}
+
+// AdminClient talks to a running plane's admin socket.
+type AdminClient struct {
+	http *http.Client
+}
+
+// NewAdminClient returns a client for the socket at path.
+func NewAdminClient(path string) *AdminClient {
+	return &AdminClient{http: &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", path)
+			},
+		},
+	}}
+}
+
+// Token issues a join token. A zero ttl uses the plane's default.
+func (c *AdminClient) Token(ctx context.Context, ttl time.Duration) (TokenResponse, error) {
+	var body any
+	if ttl > 0 {
+		body = map[string]string{"ttl": ttl.String()}
+	}
+	var res TokenResponse
+	err := c.do(ctx, http.MethodPost, "/admin/tokens", body, &res)
+	return res, err
+}
+
+// Nodes lists paired nodes.
+func (c *AdminClient) Nodes(ctx context.Context) ([]NodeStatus, error) {
+	var res []NodeStatus
+	err := c.do(ctx, http.MethodGet, "/admin/nodes", nil, &res)
+	return res, err
+}
+
+// Revoke revokes a node.
+func (c *AdminClient) Revoke(ctx context.Context, nodeID string) error {
+	return c.do(ctx, http.MethodDelete, "/admin/nodes/"+url.PathEscape(nodeID), nil, nil)
+}
+
+// SetNote replaces a node's FLEET.md. node is an ID or hostname.
+func (c *AdminClient) SetNote(ctx context.Context, node, note string) error {
+	return c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/note", map[string]string{"note": note}, nil)
+}
+
+// SetTags replaces a node's tags.
+func (c *AdminClient) SetTags(ctx context.Context, node string, tags []string) error {
+	return c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/tags", map[string][]string{"tags": tags}, nil)
+}
+
+// SetElevation changes a node's elevation setting.
+func (c *AdminClient) SetElevation(ctx context.Context, node, elevation string) (gateway.ElevationResult, error) {
+	var res gateway.ElevationResult
+	err := c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/elevation",
+		map[string]string{"elevation": elevation}, &res)
+	return res, err
+}
+
+// UpdateNode installs the plane's node binary on a node, which restarts on
+// it. The transfer can outlast the client's usual timeout, so only ctx
+// bounds it.
+func (c *AdminClient) UpdateNode(ctx context.Context, node string) (gateway.UpdateResult, error) {
+	var res gateway.UpdateResult
+	hc := *c.http
+	hc.Timeout = 0
+	long := AdminClient{http: &hc}
+	err := long.do(ctx, http.MethodPost, "/admin/nodes/"+url.PathEscape(node)+"/update", nil, &res)
+	return res, err
+}
+
+// StartInstall starts a push install over SSH.
+func (c *AdminClient) StartInstall(ctx context.Context, req InstallRequest) (InstallJob, error) {
+	var res InstallJob
+	err := c.do(ctx, http.MethodPost, "/admin/installs", req, &res)
+	return res, err
+}
+
+// Install reads a push install's progress.
+func (c *AdminClient) Install(ctx context.Context, id string) (InstallJob, error) {
+	var res InstallJob
+	err := c.do(ctx, http.MethodGet, "/admin/installs/"+url.PathEscape(id), nil, &res)
+	return res, err
+}
+
+// Audit reads the audit log, newest first.
+func (c *AdminClient) Audit(ctx context.Context, node string, limit int) ([]store.AuditEntry, error) {
+	q := url.Values{}
+	if node != "" {
+		q.Set("node", node)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var res []store.AuditEntry
+	err := c.do(ctx, http.MethodGet, "/admin/audit?"+q.Encode(), nil, &res)
+	return res, err
+}
+
+// CreateMCPToken issues a token for the tailnet MCP endpoint.
+func (c *AdminClient) CreateMCPToken(ctx context.Context, name string) (MCPTokenResponse, error) {
+	var res MCPTokenResponse
+	err := c.do(ctx, http.MethodPost, "/admin/mcp-tokens", map[string]string{"name": name}, &res)
+	return res, err
+}
+
+// MCPTokens lists MCP tokens.
+func (c *AdminClient) MCPTokens(ctx context.Context) ([]store.MCPToken, error) {
+	var res []store.MCPToken
+	err := c.do(ctx, http.MethodGet, "/admin/mcp-tokens", nil, &res)
+	return res, err
+}
+
+// RevokeMCPToken deletes an MCP token.
+func (c *AdminClient) RevokeMCPToken(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/admin/mcp-tokens/"+url.PathEscape(id), nil, nil)
+}
+
+// Secrets lists the vault's secrets, without values.
+func (c *AdminClient) Secrets(ctx context.Context) ([]SecretInfo, error) {
+	var res []SecretInfo
+	err := c.do(ctx, http.MethodGet, "/admin/secrets", nil, &res)
+	return res, err
+}
+
+// SetSecret creates or replaces a secret available to the nodes in scope.
+func (c *AdminClient) SetSecret(ctx context.Context, name, value string, scope []string) error {
+	return c.do(ctx, http.MethodPut, "/admin/secrets/"+url.PathEscape(name),
+		map[string]any{"value": value, "scope": scope}, nil)
+}
+
+// DeleteSecret removes a secret.
+func (c *AdminClient) DeleteSecret(ctx context.Context, name string) error {
+	return c.do(ctx, http.MethodDelete, "/admin/secrets/"+url.PathEscape(name), nil, nil)
+}
+
+// MCPBridge returns a function that forwards one JSON-RPC message to the
+// plane's MCP endpoint and returns the answer, for the stdio bridge. It has
+// no timeout: tool calls may run for minutes, and cancelling ctx cancels
+// the call.
+func MCPBridge(socket string) func(ctx context.Context, msg []byte) ([]byte, error) {
+	hc := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", socket)
+		},
+	}}
+	return func(ctx context.Context, msg []byte) ([]byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://plane"+MCPPath, bytes.NewReader(msg))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		res, err := hc.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("fleet-plane is not reachable at %s; start it with 'fleet plane serve' (%v)", socket, err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case res.StatusCode == http.StatusAccepted:
+			return nil, nil
+		case res.StatusCode != http.StatusOK:
+			return nil, fmt.Errorf("plane answered %s", res.Status)
+		}
+		return body, nil
+	}
+}
+
+func (c *AdminClient) do(ctx context.Context, method, path string, body, result any) error {
+	var rd io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://plane"+path, rd)
+	if err != nil {
+		return err
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		if strings.Contains(err.Error(), "connect:") {
+			return fmt.Errorf("cannot reach the plane's admin socket; is `fleet plane serve` running? (%w)", err)
+		}
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		var e struct {
+			Error string `json:"error"`
+		}
+		json.NewDecoder(res.Body).Decode(&e) //nolint:errcheck
+		if e.Error == "" {
+			e.Error = res.Status
+		}
+		return errors.New(e.Error)
+	}
+	if result == nil {
+		return nil
+	}
+	return json.NewDecoder(res.Body).Decode(result)
+}

@@ -1,0 +1,203 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nedanwr/fleet/internal/tools"
+)
+
+// TestMain lets the test binary stand in for the node binary's hidden
+// env-dump command, which wrapped commands run on exit.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == EnvDumpCommand {
+		os.Exit(EnvDump(os.Args[2:]))
+	}
+	os.Exit(m.Run())
+}
+
+func newRunner(t *testing.T) *Runner {
+	t.Helper()
+	return New(Options{Workspace: t.TempDir(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		HeadCap: 64, TailCap: 64})
+}
+
+func TestCapBuf(t *testing.T) {
+	b := newCapBuf(10, 10)
+	b.Write([]byte("0123456789")) // fills the head
+	b.Write([]byte(strings.Repeat("x", 100)))
+	b.Write([]byte("abcdefghij"))
+	if b.Len() != 120 {
+		t.Fatalf("len %d", b.Len())
+	}
+	got := string(b.Bytes())
+	if !strings.HasPrefix(got, "0123456789\n[fleet: 100 bytes omitted") || !strings.HasSuffix(got, "abcdefghij") {
+		t.Fatalf("got %q", got)
+	}
+	small := newCapBuf(10, 10)
+	small.Write([]byte("hello"))
+	if string(small.Bytes()) != "hello" {
+		t.Fatalf("small: %q", small.Bytes())
+	}
+}
+
+func TestLastLines(t *testing.T) {
+	cases := []struct {
+		in   string
+		n    int
+		want string
+	}{
+		{"a\nb\nc\n", 2, "b\nc\n"},
+		{"a\nb\nc", 2, "b\nc"},
+		{"a\nb\nc\n", 5, "a\nb\nc\n"},
+		{"single", 1, "single"},
+		{"", 3, ""},
+	}
+	for _, c := range cases {
+		if got := string(lastLines([]byte(c.in), c.n)); got != c.want {
+			t.Errorf("lastLines(%q, %d) = %q, want %q", c.in, c.n, got, c.want)
+		}
+	}
+}
+
+func TestStripSudo(t *testing.T) {
+	cases := []struct {
+		in, out string
+		elev    bool
+	}{
+		{"sudo systemctl restart nginx", "systemctl restart nginx", true},
+		{"  sudo  apt update", "apt update", true},
+		{"sudo -u postgres psql", "sudo -u postgres psql", true},
+		{"sudoku", "sudoku", false},
+		{"echo sudo", "echo sudo", false},
+	}
+	for _, c := range cases {
+		out, elev := stripSudo(c.in)
+		if out != c.out || elev != c.elev {
+			t.Errorf("stripSudo(%q) = %q, %v", c.in, out, elev)
+		}
+	}
+}
+
+func TestParseDump(t *testing.T) {
+	cwd, env, err := parseDump([]byte("/tmp/x\x00A=1\x00FLEET_STATE=/s\x00PWD=/tmp/x\x00MULTI=a\nb\x00"))
+	if err != nil || cwd != "/tmp/x" {
+		t.Fatal(cwd, err)
+	}
+	if !slices.Equal(env, []string{"A=1", "MULTI=a\nb"}) {
+		t.Fatalf("env %q", env)
+	}
+}
+
+func posixOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+}
+
+// A session carries cwd and exported variables from one command to the next.
+func TestSessionState(t *testing.T) {
+	posixOnly(t)
+	r := newRunner(t)
+	sh, err := findShell("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(r.workspace, "sub dir")
+	os.Mkdir(sub, 0o755)
+	st := &state{cwd: r.workspace, env: os.Environ()}
+	var out bytes.Buffer
+	ctx := context.Background()
+	if code, err := r.runLocal(ctx, sh, st, `cd "sub dir" && export GREETING='hello
+world'`, &out, &out); err != nil || code != 0 {
+		t.Fatalf("exit %d, %v: %s", code, err, out.String())
+	}
+	if real, _ := filepath.EvalSymlinks(sub); st.cwd != sub && st.cwd != real {
+		t.Fatalf("cwd %q, want %q", st.cwd, sub)
+	}
+	out.Reset()
+	if code, _ := r.runLocal(ctx, sh, st, `echo "$GREETING"; pwd; exit 3`, &out, &out); code != 3 {
+		t.Fatalf("exit %d", code)
+	}
+	if lines := strings.Split(strings.TrimSpace(out.String()), "\n"); len(lines) != 3 || lines[0] != "hello" ||
+		lines[1] != "world" || !strings.HasSuffix(lines[2], "sub dir") {
+		t.Fatalf("output %q", out.String())
+	}
+	if getEnv(st.env, envState) != "" || getEnv(st.env, envScript) != "" {
+		t.Fatal("wrapper variables leaked into the session")
+	}
+}
+
+func TestJobSteps(t *testing.T) {
+	posixOnly(t)
+	r := newRunner(t)
+	steps, err := r.buildSteps(tools.ExecRequest{Commands: []string{"mkdir -p a && cd a", "pwd", "false", "echo never"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, _ := findShell("")
+	j := r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "")
+	<-j.done
+	if j.state != tools.JobDone {
+		t.Fatalf("state %s", j.state)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(string(steps[1].stdout.Bytes())), "/a") {
+		t.Fatalf("cd did not carry over: %q", steps[1].stdout.Bytes())
+	}
+	if steps[2].exit != 1 || !steps[3].skipped {
+		t.Fatalf("stop on error: exit %d skipped %v", steps[2].exit, steps[3].skipped)
+	}
+}
+
+func TestJobTimeout(t *testing.T) {
+	posixOnly(t)
+	r := newRunner(t)
+	steps, _ := r.buildSteps(tools.ExecRequest{Command: "sleep 30 & sleep 30; echo done"})
+	sh, _ := findShell("")
+	start := time.Now()
+	j := r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, 300*time.Millisecond, true, nil, "")
+	<-j.done
+	if j.state != tools.JobTimedOut || !steps[0].timedOut {
+		t.Fatalf("state %s timed out %v", j.state, steps[0].timedOut)
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Fatal("killing the process group took too long")
+	}
+}
+
+func TestElevationUnavailable(t *testing.T) {
+	posixOnly(t)
+	r := newRunner(t)
+	steps, _ := r.buildSteps(tools.ExecRequest{Command: "sudo id"})
+	if !steps[0].elevated || steps[0].command != "id" {
+		t.Fatalf("sudo not detected: %+v", steps[0])
+	}
+	sh, _ := findShell("")
+	j := r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "")
+	<-j.done
+	if !strings.Contains(steps[0].err, "supervisor") {
+		t.Fatalf("err %q", steps[0].err)
+	}
+}
+
+func TestPath(t *testing.T) {
+	r := newRunner(t)
+	if p, _ := r.path("x/y"); p != filepath.Join(r.workspace, "x", "y") {
+		t.Fatalf("relative: %s", p)
+	}
+	if p, _ := r.path("~/z"); r.home != "" && p != filepath.Join(r.home, "z") {
+		t.Fatalf("home: %s", p)
+	}
+	if p, _ := r.path(""); p != r.workspace {
+		t.Fatalf("empty: %s", p)
+	}
+}

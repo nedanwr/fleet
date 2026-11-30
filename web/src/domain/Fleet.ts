@@ -1,0 +1,160 @@
+import { Query } from "@effect/ui"
+import { Schema } from "effect"
+
+// The admin API's JSON. Go leaves out empty fields, so most are optional.
+
+export const Profile = Schema.Struct({
+  hostname: Schema.optionalKey(Schema.String),
+  os: Schema.optionalKey(Schema.String),
+  arch: Schema.optionalKey(Schema.String),
+  os_version: Schema.optionalKey(Schema.String),
+  kernel: Schema.optionalKey(Schema.String),
+  cpus: Schema.optionalKey(Schema.Number),
+  shell: Schema.optionalKey(Schema.String),
+  software: Schema.optionalKey(Schema.String),
+  run_as: Schema.optionalKey(Schema.String),
+  elevation: Schema.optionalKey(Schema.String),
+  elevation_locked: Schema.optionalKey(Schema.Boolean),
+  workspace: Schema.optionalKey(Schema.String),
+  package_managers: Schema.optionalKey(Schema.Array(Schema.String)),
+  toolchains: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+  services: Schema.optionalKey(Schema.Array(Schema.String))
+})
+export type Profile = typeof Profile.Type
+
+export const NodeStatus = Schema.Struct({
+  id: Schema.String,
+  hostname: Schema.String,
+  tailscale_id: Schema.String,
+  key_fingerprint: Schema.String,
+  online: Schema.Boolean,
+  since: Schema.optionalKey(Schema.String),
+  last_seen: Schema.optionalKey(Schema.String),
+  paired_at: Schema.String,
+  key_rotated_at: Schema.optionalKey(Schema.String),
+  profile: Schema.optionalKey(Profile),
+  tags: Schema.optionalKey(Schema.Array(Schema.String)),
+  note: Schema.optionalKey(Schema.String),
+  update_available: Schema.optionalKey(Schema.Boolean)
+})
+export type NodeStatus = typeof NodeStatus.Type
+
+export const AuditEntry = Schema.Struct({
+  id: Schema.Number,
+  at: Schema.String,
+  via: Schema.String,
+  tool: Schema.String,
+  node_id: Schema.optionalKey(Schema.String),
+  hostname: Schema.optionalKey(Schema.String),
+  identity: Schema.optionalKey(Schema.String),
+  elevated: Schema.optionalKey(Schema.Boolean),
+  command: Schema.optionalKey(Schema.String),
+  exit_code: Schema.optionalKey(Schema.Number),
+  duration_ms: Schema.Number,
+  error: Schema.optionalKey(Schema.String)
+})
+export type AuditEntry = typeof AuditEntry.Type
+
+export const PlaneInfo = Schema.Struct({
+  id: Schema.String,
+  url: Schema.optionalKey(Schema.String),
+  mcp_url: Schema.optionalKey(Schema.String),
+  version: Schema.String,
+  local_node_id: Schema.optionalKey(Schema.String)
+})
+export type PlaneInfo = typeof PlaneInfo.Type
+
+export const Device = Schema.Struct({
+  name: Schema.String,
+  dns_name: Schema.optionalKey(Schema.String),
+  os: Schema.optionalKey(Schema.String),
+  online: Schema.Boolean,
+  source: Schema.String,
+  tailscale_id: Schema.optionalKey(Schema.String),
+  node_id: Schema.optionalKey(Schema.String)
+})
+export type Device = typeof Device.Type
+
+export const InstallJob = Schema.Struct({
+  id: Schema.String,
+  target: Schema.String,
+  state: Schema.String,
+  step: Schema.String,
+  os: Schema.optionalKey(Schema.String),
+  arch: Schema.optionalKey(Schema.String),
+  node_id: Schema.optionalKey(Schema.String),
+  error: Schema.optionalKey(Schema.String),
+  log: Schema.String,
+  started: Schema.String,
+  finished: Schema.optionalKey(Schema.String)
+})
+export type InstallJob = typeof InstallJob.Type
+
+export const InstallRequest = Schema.Struct({
+  target: Schema.String,
+  run_as: Schema.String,
+  allow_root: Schema.Boolean
+})
+export type InstallRequest = typeof InstallRequest.Type
+
+export const McpToken = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  created: Schema.String,
+  last_used: Schema.optionalKey(Schema.String)
+})
+export type McpToken = typeof McpToken.Type
+
+export const McpTokenCreated = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  token: Schema.String,
+  url: Schema.optionalKey(Schema.String)
+})
+export type McpTokenCreated = typeof McpTokenCreated.Type
+
+export const InstallCommands = Schema.Struct({
+  sh: Schema.String,
+  powershell: Schema.String
+})
+export type InstallCommands = typeof InstallCommands.Type
+
+export const JoinToken = Schema.Struct({
+  token: Schema.String,
+  expires_at: Schema.String,
+  pair_command: Schema.optionalKey(Schema.String),
+  install: Schema.optionalKey(InstallCommands)
+})
+export type JoinToken = typeof JoinToken.Type
+
+export const ElevationResult = Schema.Struct({
+  elevation: Schema.String,
+  locked: Schema.optionalKey(Schema.Boolean)
+})
+export type ElevationResult = typeof ElevationResult.Type
+
+export const UpdateResult = Schema.Struct({
+  from: Schema.String,
+  to: Schema.optionalKey(Schema.String),
+  restarting: Schema.Boolean,
+  trust: Schema.optionalKey(Schema.String)
+})
+export type UpdateResult = typeof UpdateResult.Type
+
+export const Elevation = Schema.Literals(["always", "approve", "off"])
+export type Elevation = typeof Elevation.Type
+
+export class ApiError extends Schema.TaggedError<ApiError>()("ApiError", {
+  message: Schema.String
+}) {}
+
+// Invalidation tags: a Command that changes one refetches its queries.
+export const NodesTag = Query.Tag("nodes")
+export const AuditTag = Query.Tag("audit")
+export const McpTokensTag = Query.Tag("mcp-tokens")
+
+// A node's run identity is fully privileged.
+export const runsAsRoot = (profile: Profile | undefined): boolean => {
+  const user = (profile?.run_as ?? "").toLowerCase()
+  return user === "root" || user === "system" || user.endsWith("\\system")
+}

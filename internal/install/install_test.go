@@ -1,0 +1,209 @@
+package install
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// TestMain lets the test binary stand in for the tailscale CLI.
+func TestMain(m *testing.M) {
+	if os.Getenv("FAKE_TAILSCALE") == "1" {
+		fakeTailscale(os.Args[1:])
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// fakeTailscale keeps its state in $FAKE_STATE: "" (daemon down),
+// "NeedsLogin" or "Running".
+func fakeTailscale(args []string) {
+	state, _ := os.ReadFile(os.Getenv("FAKE_STATE"))
+	switch strings.Join(args, " ") {
+	case "status --json":
+		if len(state) == 0 {
+			fmt.Fprintln(os.Stderr, "failed to connect to local tailscaled; it doesn't appear to be running")
+			os.Exit(1)
+		}
+		fmt.Printf(`{"BackendState":%q,"Self":{"HostName":"vps1","DNSName":"vps1.example.ts.net."},"CurrentTailnet":{"Name":"example.com"}}`, state)
+	case "up":
+		fmt.Println("To authenticate, visit:\n\n\thttps://login.tailscale.com/a/abc123")
+		os.WriteFile(os.Getenv("FAKE_STATE"), []byte("Running"), 0o600)
+	default:
+		fmt.Fprintln(os.Stderr, "unexpected:", args)
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func fake(t *testing.T, state string) (*Tailscale, *bytes.Buffer, *[]string) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "state")
+	os.WriteFile(file, []byte(state), 0o600)
+	var (
+		out  bytes.Buffer
+		mu   sync.Mutex
+		runs []string
+	)
+	ts := &Tailscale{
+		Out:      &out,
+		LookPath: func() string { return "tailscale" },
+		Command: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			mu.Lock()
+			runs = append(runs, strings.Join(append([]string{name}, args...), " "))
+			mu.Unlock()
+			cmd := exec.CommandContext(ctx, os.Args[0], args...)
+			cmd.Env = append(os.Environ(), "FAKE_TAILSCALE=1", "FAKE_STATE="+file)
+			return cmd
+		},
+	}
+	return ts, &out, &runs
+}
+
+func TestParseStatus(t *testing.T) {
+	st, err := ParseStatus([]byte(`{"BackendState":"Running","Self":{"HostName":"box","DNSName":"box.tail1.ts.net."},"CurrentTailnet":{"Name":"me@example.com"}}`))
+	if err != nil || !st.Running() || st.Hostname != "box" || st.DNSName != "box.tail1.ts.net" || st.Tailnet != "me@example.com" {
+		t.Fatalf("ParseStatus = %+v, %v", st, err)
+	}
+	st, err = ParseStatus([]byte(`{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/x","Self":null}`))
+	if err != nil || st.Running() || st.AuthURL == "" {
+		t.Fatalf("ParseStatus(needs login) = %+v, %v", st, err)
+	}
+	if _, err := ParseStatus([]byte("nope")); err == nil {
+		t.Fatal("ParseStatus accepted junk")
+	}
+}
+
+func TestEnsureRunning(t *testing.T) {
+	ts, _, runs := fake(t, "Running")
+	st, err := ts.Ensure(context.Background(), EnsureOptions{})
+	if err != nil || !st.Running() || st.DNSName != "vps1.example.ts.net" {
+		t.Fatalf("Ensure = %+v, %v", st, err)
+	}
+	if len(*runs) != 1 {
+		t.Fatalf("ran %v; want only a status check", *runs)
+	}
+}
+
+func TestEnsureLogsIn(t *testing.T) {
+	ts, out, runs := fake(t, "NeedsLogin")
+	st, err := ts.Ensure(context.Background(), EnsureOptions{})
+	if err != nil || !st.Running() {
+		t.Fatalf("Ensure = %+v, %v", st, err)
+	}
+	if !strings.Contains(out.String(), "https://login.tailscale.com/a/abc123") {
+		t.Errorf("login URL not shown:\n%s", out)
+	}
+	if !strings.Contains(strings.Join(*runs, "\n"), "tailscale up") {
+		t.Errorf("tailscale up not run: %v", *runs)
+	}
+}
+
+func TestEnsureNotInstalled(t *testing.T) {
+	ts := &Tailscale{Out: &bytes.Buffer{}, LookPath: func() string { return "" }}
+	if _, err := ts.Ensure(context.Background(), EnsureOptions{}); err == nil || !strings.Contains(err.Error(), "not installed") {
+		t.Fatalf("Ensure without Tailscale and without Install = %v", err)
+	}
+}
+
+func TestAskRunAs(t *testing.T) {
+	for in, want := range map[string]RunAsChoice{
+		"\n":                 {RunAs: "fleet"},
+		"1\n":                {RunAs: "fleet"},
+		"  1  \r\n":          {RunAs: "fleet"},
+		"2\nbuilder\n":       {RunAs: "builder"},
+		"2\n carol \r\n":     {RunAs: "carol"},
+		"9\n2\n\n2\nalice\n": {RunAs: "alice"}, // bad choice, then an empty name
+		"2\nbob":             {RunAs: "bob"},   // no trailing newline
+		"3\nroot\n":          {RunAs: "root", AllowRoot: true},
+		"3\nROOT\n":          {RunAs: "root", AllowRoot: true},
+		"3\nno\n1\n":         {RunAs: "fleet"}, // root not confirmed
+		"x\nx\nx\nx\n1\n":    {RunAs: "fleet"},
+	} {
+		got, err := AskRunAs(strings.NewReader(in), &bytes.Buffer{}, "root")
+		if err != nil || got != want {
+			t.Errorf("AskRunAs(%q) = %+v, %v; want %+v", in, got, err, want)
+		}
+	}
+	if _, err := AskRunAs(strings.NewReader(""), &bytes.Buffer{}, "root"); err == nil {
+		t.Error("AskRunAs with no input succeeded")
+	}
+	if _, err := AskRunAs(strings.NewReader("x\nx\nx\nx\nx\nx\n"), &bytes.Buffer{}, "root"); err == nil {
+		t.Error("AskRunAs with only bad answers succeeded")
+	}
+}
+
+func TestBinary(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "download", "fleet-node")
+	dst := filepath.Join(dir, "bin", "fleet-node")
+	os.MkdirAll(filepath.Dir(src), 0o755)
+	os.WriteFile(src, []byte("v1"), 0o755)
+	if changed, err := Binary(src, dst); err != nil || !changed {
+		t.Fatalf("first install: %v, %v", changed, err)
+	}
+	os.WriteFile(src, []byte("v2"), 0o755)
+	if changed, err := Binary(src, dst); err != nil || !changed {
+		t.Fatalf("upgrade: %v, %v", changed, err)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "v2" {
+		t.Fatalf("installed %q", b)
+	}
+	if changed, err := Binary(dst, dst); err != nil || changed {
+		t.Fatalf("installing over itself: %v, %v", changed, err)
+	}
+	if _, err := os.Stat(dst + ".new"); !os.IsNotExist(err) {
+		t.Error("temporary file left behind")
+	}
+}
+
+func TestLink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs a privilege test runners may lack")
+	}
+	dir := t.TempDir()
+	node := filepath.Join(dir, "fleet-node")
+	plane := filepath.Join(dir, "fleet-plane")
+	os.WriteFile(node, []byte("node"), 0o755)
+	os.WriteFile(plane, []byte("plane"), 0o755)
+	link, created, err := Link(node)
+	if err != nil || !created {
+		t.Fatalf("first link: %v, %v", created, err)
+	}
+	if target, _ := os.Readlink(link); target != "fleet-node" {
+		t.Fatalf("link points to %q", target)
+	}
+	// The second binary keeps the first one's link: either forwards.
+	if _, created, err := Link(plane); err != nil || created {
+		t.Fatalf("second binary: %v, %v", created, err)
+	}
+	// A dangling link to a removed Fleet binary is replaced.
+	os.Remove(node)
+	if _, created, err := Link(plane); err != nil || !created {
+		t.Fatalf("dangling link: %v, %v", created, err)
+	}
+	if target, _ := os.Readlink(link); target != "fleet-plane" {
+		t.Fatalf("link points to %q after replacing a dangling one", target)
+	}
+	// Anything Fleet did not make is left alone.
+	os.Remove(link)
+	os.Symlink("/usr/bin/true", link)
+	if _, _, err := Link(plane); err == nil {
+		t.Error("replaced a foreign link")
+	}
+	os.Remove(link)
+	os.WriteFile(link, []byte("mine"), 0o755)
+	if _, _, err := Link(plane); err == nil {
+		t.Error("replaced a regular file")
+	}
+	if b, _ := os.ReadFile(link); string(b) != "mine" {
+		t.Error("regular file changed")
+	}
+}

@@ -1,0 +1,354 @@
+package plane_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+
+	"github.com/nedanwr/fleet/internal/gateway"
+	"github.com/nedanwr/fleet/internal/keys"
+	"github.com/nedanwr/fleet/internal/node"
+	"github.com/nedanwr/fleet/internal/plane"
+	"github.com/nedanwr/fleet/internal/store"
+)
+
+func newHarnessWith(t *testing.T, extra plane.Config) *harness {
+	t.Helper()
+	key, _ := keys.Generate()
+	h := &harness{t: t, dir: t.TempDir(), key: key, dev: &device{}, extra: extra, withURL: true}
+	h.dev.set("ts-1")
+	h.start()
+	t.Cleanup(h.stop)
+	return h
+}
+
+func get(t *testing.T, url string) (int, string, http.Header) {
+	t.Helper()
+	res, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return res.StatusCode, string(b), res.Header
+}
+
+func TestInstallEndpoints(t *testing.T) {
+	bins := t.TempDir()
+	os.WriteFile(filepath.Join(bins, "fleet-node_linux_arm64"), []byte("linux-arm64-binary"), 0o755)
+	os.MkdirAll(filepath.Join(bins, "windows_amd64"), 0o755)
+	os.WriteFile(filepath.Join(bins, "windows_amd64", "fleet-node.exe"), []byte("windows-binary"), 0o755)
+	h := newHarnessWith(t, plane.Config{Binaries: plane.Binaries{Dirs: []string{bins}}})
+
+	code, body, _ := get(t, h.url()+"/install")
+	if code != 200 || !strings.Contains(body, "PLANE='"+h.url()+"'") || !strings.Contains(body, `install --plane "$PLANE" "$@"`) {
+		t.Fatalf("install script: %d\n%s", code, body)
+	}
+	code, body, _ = get(t, h.url()+"/install.ps1")
+	if code != 200 || !strings.Contains(body, "$Plane = '"+h.url()+"'") || !strings.Contains(body, "[string]$Token") {
+		t.Fatalf("PowerShell script: %d\n%s", code, body)
+	}
+	if code, body, _ = get(t, h.url()+"/dl/fleet-node/linux/arm64"); code != 200 || body != "linux-arm64-binary" {
+		t.Fatalf("linux download: %d %q", code, body)
+	}
+	code, body, hdr := get(t, h.url()+"/dl/fleet-node/windows/amd64")
+	if code != 200 || body != "windows-binary" || !strings.Contains(hdr.Get("Content-Disposition"), "fleet-node.exe") {
+		t.Fatalf("windows download: %d %q %v", code, body, hdr)
+	}
+	if code, _, _ = get(t, h.url()+"/dl/fleet-node/darwin/amd64"); code != 404 {
+		t.Fatalf("missing binary: %d", code)
+	}
+	if code, _, _ = get(t, h.url()+"/dl/fleet-node/plan9/386"); code != 404 {
+		t.Fatalf("unsupported platform: %d", code)
+	}
+
+	// A join token comes with both install commands.
+	srv := httptest.NewServer(h.p.AdminHandler())
+	defer srv.Close()
+	res, err := http.Post(srv.URL+"/admin/tokens", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tok plane.TokenResponse
+	json.NewDecoder(res.Body).Decode(&tok)
+	res.Body.Close()
+	if tok.Install == nil || tok.Install.Shell != fmt.Sprintf("curl -fsSL %s/install | sh -s -- --token %s", h.url(), tok.Token) ||
+		!strings.Contains(tok.Install.PowerShell, "install.ps1))) -Token "+tok.Token) {
+		t.Fatalf("install commands: %+v", tok.Install)
+	}
+}
+
+// fakeSSH plays a Linux machine reached over SSH: it answers uname, accepts
+// the binary, and for the install command pairs and starts a node the way
+// 'fleet-node install' would.
+type fakeSSH struct {
+	h        *harness
+	uname    string
+	mu       sync.Mutex
+	copied   []string
+	commands []string
+	stop     []func()
+}
+
+var tokenRE = regexp.MustCompile(`fleet_jt_[a-z0-9]+`)
+
+func (f *fakeSSH) Run(ctx context.Context, target, command string, out io.Writer) error {
+	f.mu.Lock()
+	f.commands = append(f.commands, command)
+	f.mu.Unlock()
+	switch {
+	case target == "unreachable":
+		fmt.Fprintln(out, "ssh: connect to host unreachable port 22: Connection refused")
+		return errors.New("exit status 255")
+	case command == "uname -sm":
+		fmt.Fprintln(out, f.uname)
+		return nil
+	case strings.Contains(command, "install"):
+		tok := tokenRE.FindString(command)
+		fmt.Fprintf(out, "==> Pairing (token %s)\n", tok)
+		st := node.State{Dir: f.h.t.TempDir()}
+		if _, err := node.Pair(ctx, st, f.h.url(), tok, nil); err != nil {
+			fmt.Fprintln(out, err)
+			return errors.New("exit status 1")
+		}
+		c := f.h.client(st)
+		c.Profile = func() gateway.Profile { return gateway.Profile{Hostname: target, OS: "linux", Arch: "amd64"} }
+		cctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { c.Run(cctx); close(done) }()
+		f.mu.Lock()
+		f.stop = append(f.stop, func() { cancel(); <-done })
+		f.mu.Unlock()
+		return nil
+	}
+	return fmt.Errorf("unexpected command %q", command)
+}
+
+func (f *fakeSSH) Copy(_ context.Context, target, local, remote string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.copied = append(f.copied, target+":"+remote+" <- "+filepath.Base(local))
+	return nil
+}
+
+func (f *fakeSSH) close() {
+	for _, s := range f.stop {
+		s()
+	}
+}
+
+func waitInstall(t *testing.T, p *plane.Plane, id string) plane.InstallJob {
+	t.Helper()
+	var job plane.InstallJob
+	waitFor(t, "install "+id, func() bool {
+		job, _ = p.Install(id)
+		return job.State != plane.InstallRunning
+	})
+	return job
+}
+
+func TestPushInstall(t *testing.T) {
+	bins := t.TempDir()
+	os.WriteFile(filepath.Join(bins, "fleet-node_linux_amd64"), []byte("bin"), 0o755)
+	ssh := &fakeSSH{uname: "Linux x86_64"}
+	h := newHarnessWith(t, plane.Config{Binaries: plane.Binaries{Dirs: []string{bins}}, SSH: ssh})
+	ssh.h = h
+	defer ssh.close()
+
+	job, err := h.p.StartInstall(plane.InstallRequest{Target: "root@vps1", RunAs: "builder", Elevation: "approve"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job = waitInstall(t, h.p, job.ID)
+	if job.State != plane.InstallDone || job.NodeID == "" || job.OS != "linux" || job.Arch != "amd64" {
+		t.Fatalf("job: %+v", job)
+	}
+	if !h.p.Online(job.NodeID) {
+		t.Fatal("installed node is not online")
+	}
+	if tokenRE.MatchString(job.Log) {
+		t.Fatalf("join token shown in the log:\n%s", job.Log)
+	}
+	if len(ssh.copied) != 1 || ssh.copied[0] != "root@vps1:.fleet-node-install <- fleet-node_linux_amd64" {
+		t.Fatalf("copied: %v", ssh.copied)
+	}
+	cmd := ssh.commands[len(ssh.commands)-1]
+	for _, want := range []string{"sh -c ", "sudo -n", "--run-as", "builder", "--elevation", "approve", "--yes", h.url()} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("install command lacks %q:\n%s", want, cmd)
+		}
+	}
+	if list := h.p.Installs(); len(list) != 1 || list[0].ID != job.ID || list[0].Log != "" {
+		t.Fatalf("Installs: %+v", list)
+	}
+
+	// Failures are reported, not hung on.
+	job, _ = h.p.StartInstall(plane.InstallRequest{Target: "unreachable"})
+	if job = waitInstall(t, h.p, job.ID); job.State != plane.InstallFailed || !strings.Contains(job.Error, "cannot reach") {
+		t.Fatalf("unreachable: %+v", job)
+	}
+	ssh.uname = "Linux riscv64"
+	job, _ = h.p.StartInstall(plane.InstallRequest{Target: "board"})
+	if job = waitInstall(t, h.p, job.ID); job.State != plane.InstallFailed || !strings.Contains(job.Error, "unsupported") {
+		t.Fatalf("unsupported arch: %+v", job)
+	}
+	for _, bad := range []plane.InstallRequest{{Target: "-oProxyCommand=x"}, {Target: "a b"}, {Target: "ok", RunAs: "a;b"}, {Target: "ok", Elevation: "maybe"}} {
+		if _, err := h.p.StartInstall(bad); err == nil {
+			t.Errorf("StartInstall(%+v) accepted", bad)
+		}
+	}
+}
+
+func TestLocalNode(t *testing.T) {
+	h := newHarnessWith(t, plane.Config{})
+	dir := filepath.Join(t.TempDir(), "local-node")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := h.p.StartLocalNode(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	id := h.p.LocalNodeID()
+	if id == "" {
+		t.Fatal("no local node ID")
+	}
+	waitFor(t, "local node online", func() bool { return h.p.Online(id) })
+	host, _ := os.Hostname()
+	nodes, _ := h.p.Nodes(ctx)
+	if len(nodes) != 1 || !strings.HasPrefix(nodes[0].TailscaleID, "local:") || nodes[0].Hostname != host {
+		t.Fatalf("nodes: %+v", nodes)
+	}
+	// Agents can use it like any node.
+	posixOnly(t)
+	if got := h.mustTool("fleet_exec", map[string]any{"node": id, "command": "echo hi from local"}); !strings.Contains(got, "hi from local") {
+		t.Fatalf("exec on the local node: %s", got)
+	}
+
+	// Revoked, it stops and stays gone on the next start.
+	if err := h.p.Revoke(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if h.p.LocalNodeID() != "" {
+		t.Fatal("local node still running after revoke")
+	}
+	if err := h.p.StartLocalNode(ctx, dir); err != nil || h.p.LocalNodeID() != "" {
+		t.Fatalf("revoked local node restarted: %v", err)
+	}
+}
+
+func TestLocalNodeIdentityNotReachableFromTailnet(t *testing.T) {
+	// A tailnet peer cannot claim the local node's identity: only the
+	// in-memory connection carries it.
+	h := newHarnessWith(t, plane.Config{})
+	h.dev.set("")
+	_, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), h.token(), nil)
+	if err == nil || !strings.Contains(err.Error(), "not a tailnet peer") {
+		t.Fatalf("pairing from outside the tailnet: %v", err)
+	}
+}
+
+func TestSetElevationUnsupervised(t *testing.T) {
+	h := newHarness(t)
+	h.startNode("plain")
+	_, err := h.p.SetElevation(context.Background(), "plain", "off")
+	if err == nil || !strings.Contains(err.Error(), "without a supervisor") {
+		t.Fatalf("SetElevation on an unsupervised node: %v", err)
+	}
+	if _, err := h.p.SetElevation(context.Background(), "plain", "sometimes"); err == nil {
+		t.Fatal("bad setting accepted")
+	}
+	entries, _ := h.st.Audit(context.Background(), store.AuditQuery{})
+	if len(entries) == 0 || entries[0].Tool != "settings.elevation" || entries[0].Via != "dashboard" {
+		t.Fatalf("audit: %+v", entries)
+	}
+}
+
+func TestDashboard(t *testing.T) {
+	h := newHarness(t)
+	ui := fstest.MapFS{
+		"index.html":       {Data: []byte("<!doctype html><title>Fleet</title>")},
+		"assets/app-1.js":  {Data: []byte("console.log(1)")},
+		"assets/app-1.css": {Data: []byte("body{}")},
+	}
+	srv := httptest.NewServer(h.p.UIHandler(ui))
+	defer srv.Close()
+	do := func(method, path, host, origin string, uiHeader bool, body string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		if host != "" {
+			req.Host = host
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if uiHeader {
+			req.Header.Set(plane.UIHeader, "1")
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+	if code, body := do("GET", "/", "", "", false, ""); code != 200 || !strings.Contains(body, "<title>Fleet") {
+		t.Fatalf("index: %d %s", code, body)
+	}
+	if code, body := do("GET", "/machines/n-abc", "", "", false, ""); code != 200 || !strings.Contains(body, "<title>Fleet") {
+		t.Fatalf("client route: %d %s", code, body)
+	}
+	if code, _ := do("GET", "/assets/app-1.js", "", "", false, ""); code != 200 {
+		t.Fatalf("asset: %d", code)
+	}
+	if code, _ := do("GET", "/assets/missing.js", "", "", false, ""); code != 404 {
+		t.Fatalf("missing asset: %d", code)
+	}
+	if code, body := do("GET", "/admin/plane", "", "", false, ""); code != 200 || !strings.Contains(body, h.p.ID()) {
+		t.Fatalf("plane info: %d %s", code, body)
+	}
+	// DNS rebinding: a page on evil.example resolving to 127.0.0.1.
+	if code, _ := do("GET", "/admin/nodes", "evil.example:7700", "", false, ""); code != 403 {
+		t.Fatalf("foreign Host header: %d", code)
+	}
+	// Cross-site request forgery.
+	if code, _ := do("POST", "/admin/tokens", "", "", false, ""); code != 403 {
+		t.Fatalf("POST without the UI header: %d", code)
+	}
+	if code, _ := do("POST", "/admin/tokens", "", "http://evil.example", true, ""); code != 403 {
+		t.Fatalf("POST from another origin: %d", code)
+	}
+	if code, body := do("POST", "/admin/tokens", "", "http://"+strings.TrimPrefix(srv.URL, "http://"), true, ""); code != 200 || !strings.Contains(body, "fleet_jt_") {
+		t.Fatalf("POST from the dashboard: %d %s", code, body)
+	}
+	if code, _ := do("POST", "/mcp", "", "", true, "{}"); code != 404 {
+		t.Fatalf("MCP on the dashboard: %d", code)
+	}
+}
+
+func TestBinariesFind(t *testing.T) {
+	dir := t.TempDir()
+	own := "fleet-node"
+	if runtime.GOOS == "windows" {
+		own += ".exe"
+	}
+	os.WriteFile(filepath.Join(dir, own), []byte("x"), 0o755)
+	b := plane.Binaries{Dirs: []string{filepath.Join(dir, "missing"), dir}}
+	if p, err := b.Find(runtime.GOOS, runtime.GOARCH); err != nil || p != filepath.Join(dir, own) {
+		t.Fatalf("own platform: %q %v", p, err)
+	}
+	if _, err := b.Find("linux", "s390x"); err == nil {
+		t.Fatal("unsupported platform found")
+	}
+}

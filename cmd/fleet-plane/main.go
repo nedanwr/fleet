@@ -1,0 +1,714 @@
+// Command fleet-plane is the Fleet control plane: it joins the tailnet, serves
+// the dashboard and MCP endpoint, and accepts node connections. Users type it
+// as `fleet plane`; see package fleetcmd.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"golang.org/x/term"
+
+	"github.com/nedanwr/fleet/internal/fleetcmd"
+	"github.com/nedanwr/fleet/internal/mcp"
+	"github.com/nedanwr/fleet/internal/plane"
+	"github.com/nedanwr/fleet/internal/runner"
+	"github.com/nedanwr/fleet/internal/version"
+	"github.com/nedanwr/fleet/web"
+)
+
+const usage = `fleet plane: the Fleet control plane
+
+Usage:
+  fleet plane <command> [flags]
+
+Commands:
+  serve      Join the tailnet and accept node connections
+  mcp        Serve MCP on stdin/stdout for a local agent (bridges to 'serve')
+  token      Issue a one-time join token and print the install commands
+  install    Install a node on a machine over SSH (push install)
+  nodes      List paired nodes and whether they are online
+  note       Set a node's FLEET.md, the note agents read before acting
+  tag        Set a node's tags
+  elevation  Set a node's elevation setting (always, approve or off)
+  audit      Show the audit log of agent tool calls
+  mcp-token  Create, list or revoke tokens for the tailnet MCP endpoint
+  secret     Set, list or remove secrets in the vault
+  update     Update nodes to the node binary this plane serves
+  revoke     Revoke a node's key and drop its connection
+  version    Print build information
+  help       Show this help
+
+The dashboard runs at http://localhost:7700 while 'serve' is running.
+
+Connect a local agent:
+  claude mcp add fleet -- fleet plane mcp
+  codex mcp add fleet -- fleet plane mcp
+
+Run 'fleet plane <command> -h' for a command's flags.
+`
+
+func main() {
+	os.Exit(fleetcmd.Main(fleetcmd.Plane, os.Args[1:], run))
+}
+
+func run(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+	cmd, rest := args[0], args[1:]
+	var err error
+	switch cmd {
+	case runner.EnvDumpCommand: // run by the local node's shell sessions
+		return runner.EnvDump(rest)
+	case "install":
+		err = pushInstall(rest)
+	case "elevation":
+		err = elevation(rest)
+	case "serve":
+		err = serve(rest)
+	case "token":
+		err = token(rest)
+	case "nodes":
+		err = nodes(rest)
+	case "revoke":
+		err = revoke(rest)
+	case "update":
+		err = update(rest)
+	case "mcp":
+		err = mcpStdio(rest)
+	case "note":
+		err = note(rest)
+	case "tag":
+		err = tag(rest)
+	case "audit":
+		err = audit(rest)
+	case "mcp-token":
+		err = mcpToken(rest)
+	case "secret", "secrets":
+		err = secret(rest)
+	case "version", "--version", "-v":
+		ui := "none"
+		if web.Built() {
+			ui = "embedded"
+		}
+		fmt.Printf("fleet-plane %s, ui %s\n", version.Get(), ui)
+		return 0
+	case "help", "--help", "-h":
+		fmt.Print(usage)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "fleet plane: unknown command %q\n\n%s", cmd, usage)
+		return 2
+	}
+	if err == flag.ErrHelp {
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fleet plane %s: %v\n", cmd, err)
+		return 1
+	}
+	return 0
+}
+
+func flags(name, args string) (*flag.FlagSet, *string) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: fleet plane %s [flags] %s\n\nFlags:\n", name, args)
+		fs.PrintDefaults()
+	}
+	state := fs.String("state", plane.DefaultStateDir(), "state `directory` (keys, database, admin socket)")
+	return fs, state
+}
+
+func serve(args []string) error {
+	fs, state := flags("serve", "")
+	hostname := fs.String("hostname", "fleet", "machine name on the tailnet")
+	https := fs.Bool("https", false, "also serve HTTPS on :443 (requires HTTPS certificates enabled in the tailnet)")
+	verbose := fs.Bool("verbose", false, "debug logging, including tsnet")
+	outputLimit := fs.Int("output-limit", plane.DefaultOutputLimit, "trim tool output streams larger than this many `bytes` to head and tail")
+	retention := fs.Duration("output-retention", plane.DefaultOutputRetention, "keep full output of trimmed results this long")
+	ui := fs.String("ui", plane.DefaultUIAddr, "loopback `address` for the dashboard; empty to disable")
+	localNode := fs.Bool("local-node", true, "run a node for this machine inside the plane")
+	var bins stringList
+	fs.Var(&bins, "node-binaries", "`directory` of fleet-node binaries for installers (fleet-node_<os>_<arch>); repeatable")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *outputLimit < 1024 {
+		return fmt.Errorf("--output-limit must be at least 1024")
+	}
+	level := slog.LevelInfo
+	if *verbose {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	o := plane.ServeOptions{
+		StateDir: *state, Hostname: *hostname, HTTPS: *https, Verbose: *verbose, Logger: log,
+		OutputLimit: *outputLimit, OutputRetention: *retention,
+		UIAddr: *ui, LocalNode: *localNode, NodeBinaries: bins,
+	}
+	if web.Built() {
+		o.UI = web.Dist()
+	}
+	return plane.Serve(ctx, o)
+}
+
+func admin(state string) (*plane.AdminClient, context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	return plane.NewAdminClient(plane.SocketPath(state)), ctx, cancel
+}
+
+func token(args []string) error {
+	fs, state := flags("token", "")
+	ttl := fs.Duration("ttl", plane.DefaultTokenTTL, "how long the token stays valid")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	res, err := ac.Token(ctx, *ttl)
+	if err != nil {
+		return err
+	}
+	fmt.Println(res.Token)
+	if res.Install != nil {
+		fmt.Fprintf(os.Stderr, "\nSingle use, expires %s. On the new machine run, on Linux or macOS:\n\n  %s\n\n"+
+			"or on Windows, in an elevated PowerShell:\n\n  %s\n\n",
+			res.ExpiresAt.Local().Format("15:04 MST"), res.Install.Shell, res.Install.PowerShell)
+	}
+	return nil
+}
+
+func nodes(args []string) error {
+	fs, state := flags("nodes", "")
+	asJSON := fs.Bool("json", false, "print JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	list, err := ac.Nodes(ctx)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(list)
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(os.Stderr, "No nodes paired yet. Run 'fleet plane token' to add one.")
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tHOSTNAME\tOS/ARCH\tSTATUS\tVERSION\tKEY")
+	for _, n := range list {
+		var prof struct{ OS, Arch, Software string }
+		json.Unmarshal(n.Profile, &prof) //nolint:errcheck
+		status := "offline"
+		switch {
+		case n.Online:
+			status = "online " + ago(n.Since)
+		case !n.LastSeen.IsZero():
+			status = "offline, seen " + ago(n.LastSeen) + " ago"
+		}
+		sw := prof.Software
+		if n.UpdateAvailable {
+			sw += " (update available)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s/%s\t%s\t%s\t%s\n", n.ID, n.Hostname, prof.OS, prof.Arch, status, sw, n.Fingerprint)
+	}
+	return tw.Flush()
+}
+
+func ago(t time.Time) string {
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
+}
+
+func revoke(args []string) error {
+	fs, state := flags("revoke", "<node-id>")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return fmt.Errorf("expected one node ID")
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	if err := ac.Revoke(ctx, fs.Arg(0)); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "Revoked %s. Its key is deleted and any live connection dropped.\n", fs.Arg(0))
+	return nil
+}
+
+func update(args []string) error {
+	fs, state := flags("update", "<node>... | --all")
+	all := fs.Bool("all", false, "update every online node that runs a different version")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if (fs.NArg() == 0) == !*all {
+		fs.Usage()
+		return fmt.Errorf("name nodes to update, or pass --all")
+	}
+	ac := plane.NewAdminClient(plane.SocketPath(*state))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	targets := fs.Args()
+	if *all {
+		list, err := ac.Nodes(ctx)
+		if err != nil {
+			return err
+		}
+		for _, n := range list {
+			if n.Online && n.UpdateAvailable {
+				targets = append(targets, n.ID)
+			}
+		}
+		if len(targets) == 0 {
+			fmt.Fprintln(os.Stderr, "Every online node already runs this plane's version.")
+			return nil
+		}
+	}
+	failed := 0
+	for _, t := range targets {
+		res, err := ac.UpdateNode(ctx, t)
+		switch {
+		case err != nil:
+			failed++
+			fmt.Fprintf(os.Stderr, "%s: %v\n", t, err)
+		case !res.Restarting:
+			fmt.Fprintf(os.Stderr, "%s: already runs %s\n", t, res.From)
+		default:
+			to := res.To
+			if to == "" {
+				to = "the plane's build"
+			}
+			fmt.Fprintf(os.Stderr, "%s: updating %s -> %s (%s); it restarts and reconnects by itself\n", t, res.From, to, res.Trust)
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d updates failed", failed, len(targets))
+	}
+	return nil
+}
+
+func mcpStdio(args []string) error {
+	fs, state := flags("mcp", "")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: fleet plane mcp [flags]\n\n"+
+			"Serves the Model Context Protocol on stdin and stdout, forwarding to the\n"+
+			"running 'fleet plane serve' over its admin socket. Agents start it themselves:\n\n"+
+			"  claude mcp add fleet -- fleet plane mcp\n"+
+			"  codex mcp add fleet -- fleet plane mcp\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return mcp.Relay(ctx, os.Stdin, os.Stdout, plane.MCPBridge(plane.SocketPath(*state)))
+}
+
+func note(args []string) error {
+	fs, state := flags("note", "<node>")
+	file := fs.String("file", "", "read the note from this `file` (- for stdin)")
+	set := fs.String("set", "", "the note `text`")
+	clear := fs.Bool("clear", false, "remove the note")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return fmt.Errorf("expected one node")
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	var text string
+	switch {
+	case *clear:
+	case *set != "":
+		text = *set
+	case *file == "-":
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		text = string(b)
+	case *file != "":
+		b, err := os.ReadFile(*file)
+		if err != nil {
+			return err
+		}
+		text = string(b)
+	default:
+		list, err := ac.Nodes(ctx)
+		if err != nil {
+			return err
+		}
+		for _, n := range list {
+			if n.ID == fs.Arg(0) || strings.EqualFold(n.Hostname, fs.Arg(0)) {
+				if n.Note == "" {
+					fmt.Fprintf(os.Stderr, "%s has no FLEET.md. Set one with --set, --file or --clear.\n", n.Hostname)
+				}
+				fmt.Print(n.Note)
+				return nil
+			}
+		}
+		return fmt.Errorf("no node %q", fs.Arg(0))
+	}
+	if err := ac.SetNote(ctx, fs.Arg(0), text); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "FLEET.md for %s updated.\n", fs.Arg(0))
+	return nil
+}
+
+func elevation(args []string) error {
+	fs, state := flags("elevation", "<node> always|approve|off")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		fs.Usage()
+		return fmt.Errorf("expected a node and a setting")
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	res, err := ac.SetElevation(ctx, fs.Arg(0), fs.Arg(1))
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "Elevation on %s is now %s.\n", fs.Arg(0), res.Elevation)
+	return nil
+}
+
+func pushInstall(args []string) error {
+	fs, state := flags("install", "<ssh-destination>")
+	runAs := fs.String("run-as", "", "run agent work as `who`: fleet (default), an existing user, or root")
+	allowRoot := fs.Bool("allow-root", false, "confirm --run-as root")
+	elev := fs.String("elevation", "", "elevated commands: always, approve or off")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: fleet plane install [flags] <ssh-destination>\n\n"+
+			"Installs a node on a machine over SSH, using your ssh config and agent: detects\n"+
+			"its OS and architecture, copies fleet-node there and runs 'fleet node install'.\n"+
+			"The SSH user must be root, have passwordless sudo, or be a Windows administrator.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return fmt.Errorf("expected one SSH destination")
+	}
+	ac := plane.NewAdminClient(plane.SocketPath(*state))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	job, err := ac.StartInstall(ctx, plane.InstallRequest{Target: fs.Arg(0), RunAs: *runAs, AllowRoot: *allowRoot, Elevation: *elev})
+	if err != nil {
+		return err
+	}
+	shown := 0
+	for {
+		if len(job.Log) > shown {
+			fmt.Fprint(os.Stderr, job.Log[shown:])
+			shown = len(job.Log)
+		}
+		switch job.State {
+		case plane.InstallDone:
+			fmt.Fprintf(os.Stderr, "\n%s is online as node %s.\n", fs.Arg(0), job.NodeID)
+			return nil
+		case plane.InstallFailed:
+			return errors.New(job.Error)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+		if job, err = ac.Install(ctx, job.ID); err != nil {
+			return err
+		}
+	}
+}
+
+func tag(args []string) error {
+	fs, state := flags("tag", "<node> [tag...]")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		fs.Usage()
+		return fmt.Errorf("expected a node")
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	tags := fs.Args()[1:]
+	if err := ac.SetTags(ctx, fs.Arg(0), tags); err != nil {
+		return err
+	}
+	if len(tags) == 0 {
+		fmt.Fprintf(os.Stderr, "Tags cleared on %s.\n", fs.Arg(0))
+	} else {
+		fmt.Fprintf(os.Stderr, "Tags on %s: %s\n", fs.Arg(0), strings.Join(tags, ", "))
+	}
+	return nil
+}
+
+func audit(args []string) error {
+	fs, state := flags("audit", "")
+	node := fs.String("node", "", "only this `node` (hostname or ID)")
+	limit := fs.Int("n", 50, "show this many entries")
+	asJSON := fs.Bool("json", false, "print JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	list, err := ac.Audit(ctx, *node, *limit)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(list)
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(os.Stderr, "No tool calls recorded yet.")
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "TIME\tVIA\tTOOL\tNODE\tAS\tEXIT\tDURATION\tCOMMAND")
+	for i := len(list) - 1; i >= 0; i-- {
+		e := list[i]
+		exit := "-"
+		if e.ExitCode != nil {
+			exit = fmt.Sprint(*e.ExitCode)
+		}
+		if e.Error != "" {
+			exit = "error"
+		}
+		as := e.Identity
+		if e.Elevated {
+			as += " (elevated)"
+		}
+		cmd, _, more := strings.Cut(e.Command, "\n")
+		if more {
+			cmd += " …"
+		}
+		if len(cmd) > 80 {
+			cmd = cmd[:80] + "…"
+		}
+		if e.Error != "" {
+			cmd += "  [" + e.Error + "]"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", e.At.Local().Format("01-02 15:04:05"), e.Via,
+			strings.TrimPrefix(e.Tool, "fleet."), e.Hostname, as, exit, time.Duration(e.Duration)*time.Millisecond, cmd)
+	}
+	return tw.Flush()
+}
+
+func mcpToken(args []string) error {
+	fs, state := flags("mcp-token", "create <name> | list | revoke <id>")
+	if len(args) == 0 {
+		fs.Usage()
+		return fmt.Errorf("expected create, list or revoke")
+	}
+	action := args[0]
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	switch action {
+	case "create":
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: fleet plane mcp-token create <name>")
+		}
+		res, err := ac.CreateMCPToken(ctx, fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		fmt.Println(res.Token)
+		fmt.Fprintf(os.Stderr, "\nToken %s (%s). It is shown only once. A remote agent on the tailnet connects\n"+
+			"to %s with the header:\n\n  Authorization: Bearer %s\n\n", res.ID, res.Name, res.URL, res.Token)
+		return nil
+	case "list":
+		list, err := ac.MCPTokens(ctx)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			fmt.Fprintln(os.Stderr, "No MCP tokens. Local agents need none ('fleet plane mcp').")
+			return nil
+		}
+		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ID\tNAME\tCREATED\tLAST USED")
+		for _, t := range list {
+			used := "never"
+			if !t.LastUsed.IsZero() {
+				used = ago(t.LastUsed) + " ago"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", t.ID, t.Name, t.Created.Local().Format("2006-01-02"), used)
+		}
+		return tw.Flush()
+	case "revoke":
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: fleet plane mcp-token revoke <id>")
+		}
+		if err := ac.RevokeMCPToken(ctx, fs.Arg(0)); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Token %s revoked.\n", fs.Arg(0))
+		return nil
+	}
+	return fmt.Errorf("unknown action %q; use create, list or revoke", action)
+}
+
+// stringList is a repeatable string flag.
+type stringList []string
+
+func (l *stringList) String() string     { return strings.Join(*l, ",") }
+func (l *stringList) Set(v string) error { *l = append(*l, v); return nil }
+
+func secret(args []string) error {
+	fs, state := flags("secret", "set <name> | list | rm <name>")
+	var nodes, tags stringList
+	fs.Var(&nodes, "node", "set: a `node` (hostname or ID) that may use the secret; repeatable")
+	fs.Var(&tags, "tag", "set: nodes with this `tag` may use the secret; repeatable")
+	all := fs.Bool("all", false, "set: every node may use the secret")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage:\n"+
+			"  fleet plane secret set <name> (--node <node> | --tag <tag> | --all)...  # value read from stdin\n"+
+			"  fleet plane secret list\n"+
+			"  fleet plane secret rm <name>\n\n"+
+			"Agents see only names, and pass them in a command's environment as\n"+
+			"secret://<name>; the value is filled in on the node and redacted from output.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if len(args) == 0 {
+		fs.Usage()
+		return fmt.Errorf("expected set, list or rm")
+	}
+	if strings.HasPrefix(args[0], "-") {
+		return fs.Parse(args) // -h, --help
+	}
+	action, rest := args[0], args[1:]
+	var name string
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		name, rest = rest[0], rest[1:]
+	}
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	if name == "" && fs.NArg() > 0 {
+		name = fs.Arg(0)
+	}
+	ac, ctx, cancel := admin(*state)
+	defer cancel()
+	switch action {
+	case "set":
+		if name == "" {
+			return fmt.Errorf("usage: fleet plane secret set <name> --node <node>")
+		}
+		scope := append([]string{}, nodes...)
+		for _, t := range tags {
+			scope = append(scope, "tag:"+t)
+		}
+		if *all {
+			scope = append(scope, "*")
+		}
+		if len(scope) == 0 {
+			return fmt.Errorf("say which nodes may use %s: --node, --tag or --all", name)
+		}
+		value, err := readSecret(name)
+		if err != nil {
+			return err
+		}
+		if err := ac.SetSecret(ctx, name, value, scope); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Secret %s stored. Agents pass it as env {\"VAR\": \"secret://%s\"}.\n", name, name)
+		return nil
+	case "list", "ls":
+		list, err := ac.Secrets(ctx)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			fmt.Fprintln(os.Stderr, "No secrets. Add one with 'fleet plane secret set <name> --node <node>'.")
+			return nil
+		}
+		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "NAME\tNODES\tUPDATED")
+		for _, s := range list {
+			updated := s.Updated
+			if t, err := time.Parse(time.RFC3339, s.Updated); err == nil {
+				updated = t.Local().Format("2006-01-02 15:04")
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", s.Name, strings.Join(s.Scope, ", "), updated)
+		}
+		return tw.Flush()
+	case "rm", "delete":
+		if name == "" {
+			return fmt.Errorf("usage: fleet plane secret rm <name>")
+		}
+		if err := ac.DeleteSecret(ctx, name); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Secret %s removed.\n", name)
+		return nil
+	}
+	return fmt.Errorf("unknown action %q; use set, list or rm", action)
+}
+
+// readSecret reads a secret value from stdin: typed without echo on a
+// terminal, or piped (one trailing newline is dropped). It is never taken
+// from the command line, where it would land in shell history.
+func readSecret(name string) (string, error) {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprintf(os.Stderr, "Value for %s: ", name)
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	b, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimSuffix(string(b), "\n")
+	return strings.TrimSuffix(s, "\r"), nil
+}

@@ -1,0 +1,331 @@
+package xfer
+
+import (
+	"archive/tar"
+	"bufio"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+// A transfer stream is gzip-compressed and holds a JSON header (one line)
+// followed by a tar archive. Both are optional for the reader: a stream may
+// carry only a header (a sync manifest).
+
+// Packer writes a transfer stream.
+type Packer struct {
+	gz *gzip.Writer
+	tw *tar.Writer
+}
+
+// NewPacker starts a stream on w with header encoded as JSON.
+func NewPacker(w io.Writer, header any) (*Packer, error) {
+	gz, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+	if err := json.NewEncoder(gz).Encode(header); err != nil {
+		return nil, err
+	}
+	return &Packer{gz: gz, tw: tar.NewWriter(gz)}, nil
+}
+
+// ErrUnreadable wraps a failure to open a file Add was given. Nothing was
+// written for it, so the stream is still good and the caller may carry on.
+var ErrUnreadable = errors.New("unreadable")
+
+// Add archives the file or symlink at full under the name rel
+// (slash-separated). It returns the content bytes written. A file that
+// changes size while it is read is an error, and leaves the stream broken.
+func (p *Packer) Add(rel, full string) (int64, error) {
+	unreadable := func(err error) (int64, error) { return 0, fmt.Errorf("%w: %v", ErrUnreadable, err) }
+	fi, err := os.Lstat(full)
+	if err != nil {
+		return unreadable(err)
+	}
+	switch {
+	case fi.Mode()&fs.ModeSymlink != 0:
+		target, err := os.Readlink(full)
+		if err != nil {
+			return unreadable(err)
+		}
+		return 0, p.tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: rel,
+			Linkname: filepath.ToSlash(target), Mode: 0o777, Format: tar.FormatPAX})
+	case !fi.Mode().IsRegular():
+		return unreadable(fmt.Errorf("%s is not a regular file", full))
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return unreadable(err)
+	}
+	defer f.Close()
+	mode := int64(0o644)
+	if Executable(fi.Mode()) {
+		mode = 0o755
+	}
+	hdr := &tar.Header{Typeflag: tar.TypeReg, Name: rel, Size: fi.Size(), Mode: mode,
+		ModTime: fi.ModTime(), Format: tar.FormatPAX}
+	if err := p.tw.WriteHeader(hdr); err != nil {
+		return 0, err
+	}
+	n, err := io.CopyN(p.tw, f, fi.Size())
+	if err != nil {
+		return n, fmt.Errorf("%s changed while it was sent: %w", full, err)
+	}
+	return n, nil
+}
+
+// Close ends the archive and the stream. It does not close the writer.
+func (p *Packer) Close() error {
+	if err := p.tw.Close(); err != nil {
+		return err
+	}
+	return p.gz.Close()
+}
+
+// Unpack reads a stream's header into header and returns a reader for the
+// tar archive that follows. limit bounds the uncompressed size, so a small
+// stream cannot inflate without end.
+func Unpack(r io.Reader, header any, limit int64) (*tar.Reader, error) {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return nil, fmt.Errorf("transfer stream: %w", err)
+	}
+	br := bufio.NewReader(&limitReader{r: gz, n: limit})
+	line, err := br.ReadBytes('\n')
+	if err != nil {
+		return nil, fmt.Errorf("transfer header: %w", err)
+	}
+	if err := json.Unmarshal(line, header); err != nil {
+		return nil, fmt.Errorf("transfer header: %w", err)
+	}
+	return tar.NewReader(br), nil
+}
+
+// ErrTooLarge is returned when a stream exceeds its size limit.
+var ErrTooLarge = errors.New("transfer exceeds its size limit")
+
+type limitReader struct {
+	r io.Reader
+	n int64
+}
+
+func (l *limitReader) Read(p []byte) (int, error) {
+	if l.n <= 0 {
+		// Allow the reader to see a clean EOF right at the limit.
+		var one [1]byte
+		if n, _ := l.r.Read(one[:]); n > 0 {
+			return 0, ErrTooLarge
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > l.n {
+		p = p[:l.n]
+	}
+	n, err := l.r.Read(p)
+	l.n -= int64(n)
+	return n, err
+}
+
+// SafeRel checks a slash-separated relative path from the other side and
+// returns it cleaned. It refuses absolute paths, parent references and
+// names this OS cannot hold safely.
+func SafeRel(rel string) (string, error) {
+	bad := func(why string) (string, error) { return "", fmt.Errorf("unsafe path %q: %s", rel, why) }
+	switch {
+	case rel == "":
+		return bad("empty")
+	case strings.ContainsRune(rel, 0):
+		return bad("NUL byte")
+	case strings.HasPrefix(rel, "/"):
+		return bad("absolute")
+	case runtime.GOOS == "windows" && strings.ContainsAny(rel, `\:`):
+		return bad(`backslash or colon`)
+	}
+	clean := path.Clean(rel)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return bad("outside the destination")
+	}
+	if filepath.IsAbs(filepath.FromSlash(clean)) || filepath.VolumeName(filepath.FromSlash(clean)) != "" {
+		return bad("absolute")
+	}
+	return clean, nil
+}
+
+// Extractor writes archive entries under a root directory. It never writes
+// through a symlink: parent directories are checked component by component.
+type Extractor struct {
+	Root string
+	// Cache, if set, learns the hash of every file written.
+	Cache *HashCache
+	dirs  map[string]bool // verified directories, relative to Root
+}
+
+// Written describes one extracted entry.
+type Written struct {
+	Rel   string
+	Path  string
+	Bytes int64
+	Link  bool
+}
+
+// ErrSymlinkUnsupported is returned when the OS refuses to create a
+// symlink (Windows without developer mode or the privilege).
+var ErrSymlinkUnsupported = errors.New("cannot create symlinks here")
+
+// Extract writes the entry hdr, whose content r yields, as rel under the
+// root. Regular files are written beside their target and renamed into
+// place, so readers never see a partial file.
+func (x *Extractor) Extract(rel string, hdr *tar.Header, r io.Reader) (Written, error) {
+	rel, err := SafeRel(rel)
+	if err != nil {
+		return Written{}, err
+	}
+	full := filepath.Join(x.Root, filepath.FromSlash(rel))
+	if err := x.mkdirs(path.Dir(rel)); err != nil {
+		return Written{}, err
+	}
+	if fi, err := os.Lstat(full); err == nil && fi.IsDir() {
+		// A directory where a file now goes: replace it if it is empty.
+		if err := os.Remove(full); err != nil {
+			return Written{}, fmt.Errorf("%s: a directory is in the way", rel)
+		}
+	}
+	switch hdr.Typeflag {
+	case tar.TypeSymlink:
+		os.Remove(full) //nolint:errcheck // absent is fine
+		if err := os.Symlink(filepath.FromSlash(hdr.Linkname), full); err != nil {
+			if runtime.GOOS == "windows" {
+				return Written{}, fmt.Errorf("%s: %w (%v)", rel, ErrSymlinkUnsupported, err)
+			}
+			return Written{}, err
+		}
+		return Written{Rel: rel, Path: full, Link: true}, nil
+	case tar.TypeReg:
+	default:
+		return Written{}, fmt.Errorf("%s: unsupported entry type %q", rel, hdr.Typeflag)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(full), "."+filepath.Base(full)+".fleet-*")
+	if err != nil {
+		return Written{}, err
+	}
+	defer os.Remove(tmp.Name()) //nolint:errcheck // gone after the rename
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), r)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return Written{}, err
+	}
+	if n != hdr.Size {
+		return Written{}, fmt.Errorf("%s: got %d bytes, expected %d", rel, n, hdr.Size)
+	}
+	if runtime.GOOS != "windows" {
+		mode := fs.FileMode(0o644)
+		if hdr.Mode&0o111 != 0 {
+			mode = 0o755
+		}
+		if err := os.Chmod(tmp.Name(), mode); err != nil {
+			return Written{}, err
+		}
+	}
+	if err := os.Rename(tmp.Name(), full); err != nil {
+		return Written{}, err
+	}
+	if x.Cache != nil {
+		if fi, err := os.Stat(full); err == nil {
+			x.Cache.Put(full, fi, HashString(h.Sum(nil)))
+		}
+	}
+	return Written{Rel: rel, Path: full, Bytes: n}, nil
+}
+
+// mkdirs creates directory rel under the root, refusing to pass through a
+// symlink and replacing a file that is in the way.
+func (x *Extractor) mkdirs(rel string) error {
+	if x.dirs == nil {
+		x.dirs = map[string]bool{}
+	}
+	if err := os.MkdirAll(x.Root, 0o755); err != nil {
+		return err
+	}
+	if rel == "." || rel == "" || x.dirs[rel] {
+		return nil
+	}
+	cur := ""
+	for _, part := range strings.Split(rel, "/") {
+		cur = path.Join(cur, part)
+		if x.dirs[cur] {
+			continue
+		}
+		full := filepath.Join(x.Root, filepath.FromSlash(cur))
+		fi, err := os.Lstat(full)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			if err := os.Mkdir(full, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+				return err
+			}
+		case err != nil:
+			return err
+		case fi.Mode()&fs.ModeSymlink != 0:
+			return fmt.Errorf("%s is a symlink; refusing to write through it", cur)
+		case !fi.IsDir():
+			if err := os.Remove(full); err != nil {
+				return err
+			}
+			if err := os.Mkdir(full, 0o755); err != nil {
+				return err
+			}
+		}
+		x.dirs[cur] = true
+	}
+	return nil
+}
+
+// Remove deletes the file or symlink rel under the root, then any parent
+// directories it leaves empty (up to the root). A missing file is not an
+// error, and Remove never follows a symlinked parent.
+func (x *Extractor) Remove(rel string) error {
+	rel, err := SafeRel(rel)
+	if err != nil {
+		return err
+	}
+	for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+		fi, err := os.Lstat(filepath.Join(x.Root, filepath.FromSlash(d)))
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("%s is not a directory; refusing to remove %s", d, rel)
+		}
+	}
+	full := filepath.Join(x.Root, filepath.FromSlash(rel))
+	fi, err := os.Lstat(full)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("%s is a directory", rel)
+	}
+	if err := os.Remove(full); err != nil {
+		return err
+	}
+	for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+		if os.Remove(filepath.Join(x.Root, filepath.FromSlash(d))) != nil {
+			break // not empty
+		}
+		delete(x.dirs, d)
+	}
+	return nil
+}

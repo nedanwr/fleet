@@ -1,0 +1,261 @@
+package plane_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nedanwr/fleet/internal/plane"
+	"github.com/nedanwr/fleet/internal/store"
+)
+
+func writeFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func exists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}
+
+func TestSyncAndDownload(t *testing.T) {
+	h := newHarness(t)
+	ws := h.startNode("node-a")
+
+	src := filepath.Join(t.TempDir(), "proj")
+	writeFile(t, src, ".gitignore", "build/\n*.log\n")
+	writeFile(t, src, "main.go", "package main\n")
+	writeFile(t, src, "pkg/a.go", "package pkg\n")
+	writeFile(t, src, "build/out", "local build output")
+	writeFile(t, src, "debug.log", "noise")
+	writeFile(t, src, ".git/HEAD", "ref: refs/heads/main\n")
+
+	out := h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a"},
+		"node-a: synced", "3 file(s) sent")
+	dest := filepath.Join(ws, "proj")
+	if !strings.Contains(out, dest) {
+		t.Fatalf("default destination not %s:\n%s", dest, out)
+	}
+	for _, rel := range []string{".gitignore", "main.go", "pkg/a.go"} {
+		if !exists(filepath.Join(dest, rel)) {
+			t.Fatalf("%s not synced", rel)
+		}
+	}
+	for _, rel := range []string{"build", "debug.log", ".git"} {
+		if exists(filepath.Join(dest, rel)) {
+			t.Fatalf("%s should not be synced", rel)
+		}
+	}
+
+	// The node builds (ignored output) and something strays in.
+	writeFile(t, dest, "build/artifact", "node build output")
+	writeFile(t, dest, "stray.txt", "not in the source")
+	// Edit one file and delete another locally.
+	writeFile(t, src, "main.go", "package main\n\nfunc main() {}\n")
+	os.Remove(filepath.Join(src, "pkg", "a.go"))
+
+	h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a", "dry_run": true},
+		"would sync", "1 file(s) to send", "2 to delete")
+	if !exists(filepath.Join(dest, "stray.txt")) {
+		t.Fatal("dry run changed the destination")
+	}
+	h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a"},
+		"1 file(s) sent", "2 deleted", "sent: main.go")
+	if b, _ := os.ReadFile(filepath.Join(dest, "main.go")); !strings.Contains(string(b), "func main") {
+		t.Fatalf("main.go not updated: %q", b)
+	}
+	if exists(filepath.Join(dest, "pkg")) || exists(filepath.Join(dest, "stray.txt")) {
+		t.Fatal("deleted files survived")
+	}
+	if !exists(filepath.Join(dest, "build", "artifact")) {
+		t.Fatal("ignored build output on the node was deleted")
+	}
+	h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a"}, "up to date")
+
+	// A destination fleet_sync did not create is never pruned.
+	other := filepath.Join(ws, "existing")
+	writeFile(t, other, "mine.txt", "keep me")
+	h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a", "dest": "existing"},
+		"left in place", "not created by fleet_sync")
+	if !exists(filepath.Join(other, "mine.txt")) || !exists(filepath.Join(other, "main.go")) {
+		t.Fatal("unmanaged destination mishandled")
+	}
+
+	// Download a directory and a single file back.
+	local := t.TempDir()
+	h.mustTool("fleet_download", map[string]any{"node": "node-a", "path": "proj/build", "dest": filepath.Join(local, "build")},
+		"Downloaded node-a:", "1 file(s)")
+	if b, _ := os.ReadFile(filepath.Join(local, "build", "artifact")); string(b) != "node build output" {
+		t.Fatalf("downloaded %q", b)
+	}
+	h.mustTool("fleet_download", map[string]any{"node": "node-a", "path": "proj/main.go", "dest": local})
+	if b, _ := os.ReadFile(filepath.Join(local, "main.go")); !strings.Contains(string(b), "func main") {
+		t.Fatalf("downloaded file %q", b)
+	}
+	h.mustTool("fleet_download", map[string]any{"node": "node-a", "path": "proj/main.go", "dest": filepath.Join(local, "renamed.go")})
+	if !exists(filepath.Join(local, "renamed.go")) {
+		t.Fatal("file not written to the named destination")
+	}
+	if r := h.tool("fleet_download", map[string]any{"node": "node-a", "path": "proj", "dest": filepath.Join(local, "big"), "max_mb": 0.00001}); !r.isError {
+		t.Fatalf("size limit not enforced:\n%s", r.text)
+	}
+	if r := h.tool("fleet_sync", map[string]any{"source": "relative/dir", "node": "node-a"}); !r.isError {
+		t.Fatal("relative source accepted")
+	}
+
+	// Remote agents cannot reach the plane machine's files.
+	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "fleet_sync", "arguments": map[string]any{"source": src, "node": "node-a"}}})
+	if res := string(h.p.MCP().Handle(plane.WithVia(context.Background(), "token:laptop"), b)); !strings.Contains(res, "only available to local agents") {
+		t.Fatalf("remote agent allowed to sync: %s", res)
+	}
+}
+
+func TestSyncSeveralNodes(t *testing.T) {
+	h := newHarness(t)
+	h.startNode("node-a")
+	h.dev.set("ts-2")
+	h.startNode("node-b")
+	src := t.TempDir()
+	writeFile(t, src, "f.txt", "x")
+	h.mustTool("fleet_sync", map[string]any{"source": src, "nodes": []string{"all"}}, "node-a: synced", "node-b: synced")
+}
+
+// TestSyncSpeed checks that re-syncing a one-file change in a
+// mid-size repository takes well under two seconds.
+func TestSyncSpeed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	h := newHarness(t)
+	h.startNode("node-a")
+	src := t.TempDir()
+	writeFile(t, src, ".gitignore", "node_modules/\n")
+	for i := range 5000 {
+		writeFile(t, src, fmt.Sprintf("pkg%02d/sub%d/file%d.go", i%50, i%7, i), strings.Repeat(fmt.Sprintf("// line %d\n", i), 200))
+	}
+	for i := range 2000 {
+		writeFile(t, src, fmt.Sprintf("node_modules/dep%d/index.js", i), "module.exports = 1\n")
+	}
+	h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a"}, "5,001 file(s) sent")
+
+	writeFile(t, src, "pkg07/sub0/file7.go", "package changed\n")
+	start := time.Now()
+	h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a"}, "1 file(s) sent", "5,000 unchanged")
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("one-file re-sync took %s", d)
+	} else {
+		t.Logf("one-file re-sync of 5,001 files: %s", d)
+	}
+}
+
+func TestSecrets(t *testing.T) {
+	posixOnly(t)
+	h := newHarness(t)
+	h.startNode("node-a")
+	h.dev.set("ts-2")
+	h.startNode("node-b")
+	ctx := context.Background()
+	const value = "hunter2-very-secret"
+	if err := h.p.SetSecret(ctx, "api", []byte(value), []string{"node-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.p.SetSecret(ctx, "x", []byte("abc"), []string{"*"}); err == nil {
+		t.Fatal("short secret accepted")
+	}
+	if err := h.p.SetSecret(ctx, "nobody", []byte("value"), nil); err == nil {
+		t.Fatal("secret without scope accepted")
+	}
+
+	h.mustTool("fleet_secrets_list", map[string]any{"node": "node-a"}, "secret://api")
+	if out := h.mustTool("fleet_secrets_list", map[string]any{"node": "node-b"}); strings.Contains(out, "api") {
+		t.Fatalf("node-b sees a secret out of scope:\n%s", out)
+	}
+	h.mustTool("fleet_secrets_list", map[string]any{}, "secret://api", "node-a")
+
+	// The command gets the value; the agent sees it redacted.
+	out := h.mustTool("fleet_exec", map[string]any{"node": "node-a", "env": map[string]string{"TOKEN": "secret://api"},
+		"command": `test "$TOKEN" = "` + value + `" && echo "token is $TOKEN"`}, "token is [redacted secret://api]")
+	if strings.Contains(out, value) {
+		t.Fatalf("value leaked:\n%s", out)
+	}
+	// Large output is trimmed and stored; neither copy holds the value.
+	out = h.mustTool("fleet_exec", map[string]any{"node": "node-a", "env": map[string]string{"TOKEN": "secret://api"},
+		"command": `for i in $(seq 1 2000); do echo "line $i $TOKEN"; done`}, "fleet_output")
+	handle := match(t, handleRE, out)
+	full := h.mustTool("fleet_output", map[string]any{"handle": handle, "grep": "line 1000 "}, "[redacted secret://api]")
+	if strings.Contains(out+full, value) {
+		t.Fatal("value leaked through trimmed output")
+	}
+	o, err := h.st.Output(ctx, handle, time.Now())
+	if err != nil || strings.Contains(string(o.Data), value) {
+		t.Fatalf("stored output holds the value (%v)", err)
+	}
+	// Shell sessions resolve too; reading a file holding the value is redacted.
+	out = h.mustTool("fleet_shell", map[string]any{"node": "node-a", "env": map[string]string{"TOKEN": "secret://api"},
+		"command": `printf '%s' "$TOKEN" > token.txt; echo ok`}, "ok")
+	h.mustTool("fleet_read", map[string]any{"node": "node-a", "path": "token.txt"}, "[redacted secret://api]")
+	if r := h.tool("fleet_read", map[string]any{"node": "node-a", "path": "token.txt", "encoding": "base64"}); strings.Contains(r.text, "aHVudGVy") {
+		t.Fatal("base64 read leaked the value")
+	}
+
+	// Out of scope, or unknown: refused, nothing runs.
+	r := h.tool("fleet_exec", map[string]any{"node": "node-b", "env": map[string]string{"TOKEN": "secret://api"}, "command": "echo ran"})
+	if !r.isError || !strings.Contains(r.text, "not available on this node") || strings.Contains(r.text, "ran") {
+		t.Fatalf("out-of-scope secret: %+v", r)
+	}
+	// Tags widen the scope.
+	h.p.SetSecret(ctx, "shared", []byte("tagged-value"), []string{"tag:ci"})
+	if r := h.tool("fleet_exec", map[string]any{"node": "node-b", "env": map[string]string{"S": "secret://shared"}, "command": "echo $S"}); !r.isError {
+		t.Fatal("tag scope matched an untagged node")
+	}
+	h.st.SetTags(ctx, mustNodeID(t, h, "node-b"), []string{"ci"})
+	h.mustTool("fleet_exec", map[string]any{"node": "node-b", "env": map[string]string{"S": "secret://shared"}, "command": "echo $S"},
+		"[redacted secret://shared]")
+
+	// The audit log never holds a value.
+	entries, err := h.st.Audit(ctx, store.AuditQuery{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Command+e.Error, value) {
+			t.Fatalf("audit entry holds the value: %+v", e)
+		}
+	}
+	// Values are sealed at rest.
+	sec, err := h.st.Secret(ctx, "api")
+	if err != nil || strings.Contains(string(sec.Sealed), value) {
+		t.Fatalf("secret stored in the clear (%v)", err)
+	}
+	if err := h.p.DeleteSecret(ctx, "api"); err != nil {
+		t.Fatal(err)
+	}
+	if r := h.tool("fleet_exec", map[string]any{"node": "node-a", "env": map[string]string{"T": "secret://api"}, "command": "true"}); !r.isError {
+		t.Fatal("deleted secret still resolves")
+	}
+}
+
+func mustNodeID(t *testing.T, h *harness, hostname string) string {
+	t.Helper()
+	ns, _ := h.p.Nodes(context.Background())
+	for _, n := range ns {
+		if n.Hostname == hostname {
+			return n.ID
+		}
+	}
+	t.Fatalf("no node %s", hostname)
+	return ""
+}
