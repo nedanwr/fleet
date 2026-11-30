@@ -62,17 +62,22 @@ func (c *conn) send(f *proto.Frame) error {
 }
 
 // hello sends local's hello, reads the peer's and negotiates a version. Both
-// sides write first; hellos are small enough to sit in the socket buffer.
+// sides speak first, so the write runs alongside the read: a transport with no
+// buffering (such as a named pipe with a zero-size buffer) would otherwise
+// deadlock with each end blocked in its write. On error the caller closes the
+// connection, which ends a write still in flight.
 func (c *conn) hello(local proto.Hello, want proto.Role) (uint16, error) {
 	f, err := local.Frame()
 	if err != nil {
 		return 0, err
 	}
-	if err := c.send(f); err != nil {
-		return 0, err
-	}
+	werr := make(chan error, 1)
+	go func() { werr <- c.send(f) }()
 	rf, err := c.r.ReadFrame()
 	if err != nil {
+		return 0, err
+	}
+	if err := <-werr; err != nil {
 		return 0, err
 	}
 	if rf.Kind == proto.KindError && rf.Error != nil {

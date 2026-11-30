@@ -20,8 +20,16 @@ func Listen(addr string, a Access) (net.Listener, error) {
 		}
 		sddl += "(A;;GRGW;;;" + a.SID + ")"
 	}
-	return winio.ListenPipe(addr, &winio.PipeConfig{SecurityDescriptor: sddl})
+	return winio.ListenPipe(addr, &winio.PipeConfig{
+		SecurityDescriptor: sddl,
+		// The default of 0 makes every write wait for the reader.
+		InputBufferSize:  pipeBuffer,
+		OutputBufferSize: pipeBuffer,
+	})
 }
+
+// pipeBuffer is the pipe's in and out buffer size, enough for a stream chunk.
+const pipeBuffer = 64 << 10
 
 // Dial connects to the named pipe addr.
 func Dial(ctx context.Context, addr string) (net.Conn, error) {
