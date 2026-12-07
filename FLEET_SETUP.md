@@ -43,15 +43,21 @@ To build from source instead (Go and pnpm needed): `make web build`, then use `b
 
 ## 2. Start the plane **(user, once)**
 
-The plane must keep running, so start it somewhere it survives your session (a terminal tab the user keeps open, `tmux`, or a user service). It joins the tailnet as `fleet`:
+The plane must keep running, so install it as a background service. It runs as the current user, starts at login (or boot), restarts if it exits, and joins the tailnet as `fleet`:
 
 ```sh
-fleet plane serve
+fleet plane service install
 ```
 
-On first start it logs a Tailscale login URL (`To start this tsnet server, … go to: https://login.tailscale.com/…`). **Ask the user to open it** and approve the device. Alternatively the user can create an auth key in the Tailscale admin console and start it with `TS_AUTHKEY=tskey-… fleet plane serve`.
+On Windows, run it from an elevated PowerShell. It takes the same flags as `fleet plane serve` (for example `--node-binaries <dir>` or `--https`); run it again to change them.
 
-**Check:** the log reaches `plane ready` and `dashboard ready`; `fleet plane nodes` lists this machine (the plane adds it as a node automatically). The dashboard is at <http://localhost:7700>.
+On first start the plane needs a Tailscale login: `service install` waits and prints the login URL (`https://login.tailscale.com/…`). **Ask the user to open it** and approve the device; `service install` returns once the plane is ready. If you stopped waiting, `fleet plane service status` shows the URL again. Alternatively the user can create an auth key in the Tailscale admin console and run `TS_AUTHKEY=tskey-… fleet plane serve` once in the foreground to log in, stop it, then install the service.
+
+- On Linux, if `service install` prints a note about `loginctl enable-linger`, relay it: without it the plane stops when the user logs out.
+- On macOS over SSH only (no desktop login), a per-user service cannot be loaded; use `fleet plane serve` in `tmux` instead.
+- If you cannot install a service at all, run `fleet plane serve` somewhere it survives your session (a terminal tab the user keeps open, or `tmux`).
+
+**Check:** `fleet plane service status` says `running` and `answering` (or, in the foreground, the log reaches `plane ready` and `dashboard ready`); `fleet plane nodes` lists this machine (the plane adds it as a node automatically). The dashboard is at <http://localhost:7700>.
 
 ## 3. Connect yourself
 
@@ -111,7 +117,7 @@ When the dashboard shows **update available** on a machine (or `fleet plane node
 fleet plane update --all
 ```
 
-Nodes restart on the new binary and reconnect by themselves. A node only installs a binary signed by the Fleet release key, unless its elevation setting is `always` (the plane could already run anything as root there). To update the plane itself, replace the `fleet-plane` binary and restart `fleet plane serve`; then update the nodes.
+Nodes restart on the new binary and reconnect by themselves. A node only installs a binary signed by the Fleet release key, unless its elevation setting is `always` (the plane could already run anything as root there). To update the plane itself, replace the `fleet-plane` binary and restart the plane (`fleet plane service install` again, or restart `fleet plane serve`); then update the nodes.
 
 ## Using Fleet well
 
@@ -126,7 +132,7 @@ Nodes restart on the new binary and reconnect by themselves. A node only install
 | Symptom | Check |
 | --- | --- |
 | `fleet: command not found`, or `fleet plane …` says the plane is not installed | `fleet` is a link beside the binary: `ln -s fleet-plane fleet` in the directory holding `fleet-plane`. A node machine has only `fleet node`; nodes installed before `fleet` existed get the link when they next update. |
-| `fleet plane nodes`: "connection refused" or no socket | The plane is not running; start `fleet plane serve` (step 2). |
+| `fleet plane nodes`: "connection refused" or no socket | The plane is not running; check `fleet plane service status` and its log, or start it (step 2). |
 | The plane never gets past `joining tailnet` | The Tailscale login URL in its log has not been approved, or `TS_AUTHKEY` is invalid. |
 | Installer fails at "Checking Tailscale" | On that machine, run `tailscale up` (user), then rerun the installer. |
 | Machine offline in `fleet_machines` | On it: `fleet node status`. If the service is stopped, `sudo fleet node service install`. |

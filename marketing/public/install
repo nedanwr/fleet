@@ -68,9 +68,10 @@ main() {
 	esac
 
 	say ""
-	say "Next, start the plane (it joins your tailnet as 'fleet'):"
-	say "  fleet plane serve"
-	say "then open http://localhost:7700 to add machines and connect your agent."
+	say "Next, start the plane in the background (it joins your tailnet as 'fleet'):"
+	say "  fleet plane service install"
+	say "(or 'fleet plane serve' to run it in this terminal), then open"
+	say "http://localhost:7700 to add machines and connect your agent."
 }
 
 main "$@"

@@ -25,8 +25,11 @@ Both are typed as one command, `fleet`: `fleet plane …` for the control plane 
 On the main machine, start the plane. It joins your tailnet as `fleet`, opens the dashboard at http://localhost:7700, and adds the main machine itself as a node:
 
 ```sh
-fleet plane serve
+fleet plane service install   # in the background, at login or boot; prints the Tailscale login link on first start
+fleet plane serve             # or in the foreground, in this terminal
 ```
+
+The service runs as you (a launchd agent on macOS, a systemd user unit on Linux, a Scheduled Task on Windows, registered from an elevated PowerShell), so the main machine's local node runs agent commands as you, as `serve` would. `install` takes `serve`'s flags; run it again to change them. `fleet plane service status` shows whether it is running and where it logs, and `fleet plane service uninstall` removes it.
 
 Add other machines on the tailnet from the dashboard's **Add machine** page, either with a one-line install command it generates:
 

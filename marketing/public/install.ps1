@@ -60,9 +60,10 @@ function Install-Fleet {
     Write-Host "Installed $bin"
     & $bin version
     Write-Host ""
-    Write-Host "Next, start the plane (it joins your tailnet as 'fleet'):"
-    Write-Host "  fleet plane serve"
-    Write-Host "then open http://localhost:7700 to add machines and connect your agent."
+    Write-Host "Next, start the plane in the background (it joins your tailnet as 'fleet'):"
+    Write-Host "  fleet plane service install    # in an elevated PowerShell"
+    Write-Host "(or 'fleet plane serve' to run it in this window), then open"
+    Write-Host "http://localhost:7700 to add machines and connect your agent."
 }
 
 Install-Fleet
