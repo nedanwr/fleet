@@ -1,0 +1,130 @@
+package planesvc
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/csv"
+	"encoding/xml"
+	"fmt"
+	"os"
+	"os/user"
+	"strings"
+	"unicode/utf16"
+
+	"golang.org/x/sys/windows"
+)
+
+// taskName is the Scheduled Task, in a Fleet folder of the task library.
+const taskName = `\Fleet\` + Name
+
+func xmlEscape(s string) string {
+	var b bytes.Buffer
+	xml.EscapeText(&b, []byte(s)) //nolint:errcheck // bytes.Buffer never fails
+	return b.String()
+}
+
+// TaskXML is the Scheduled Task for s, run as account. It starts at boot and
+// at the account's logon (a second start is ignored while one is running),
+// runs without a window or a stored password (S4U), never times out, and is
+// restarted if it fails. A task cannot redirect output, so the plane writes
+// its own log with --log-file.
+func TaskXML(s Spec, account string) string {
+	args := make([]string, 0, len(s.Args)+2)
+	for _, a := range append(s.Args, "--log-file", s.Log) {
+		args = append(args, windows.EscapeArg(a))
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Fleet control plane</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger><Enabled>true</Enabled></BootTrigger>
+    <LogonTrigger><Enabled>true</Enabled><UserId>%[1]s</UserId></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>%[1]s</UserId>
+      <LogonType>S4U</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%[2]s</Command>
+      <Arguments>%[3]s</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+`, xmlEscape(account), xmlEscape(s.Exe), xmlEscape(strings.Join(args, " ")))
+}
+
+// utf16File encodes s as UTF-16LE with a byte order mark, which schtasks
+// expects of task XML.
+func utf16File(s string) []byte {
+	var b bytes.Buffer
+	b.Write([]byte{0xFF, 0xFE})
+	binary.Write(&b, binary.LittleEndian, utf16.Encode([]rune(s))) //nolint:errcheck // bytes.Buffer never fails
+	return b.Bytes()
+}
+
+func install(s Spec) ([]string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp("", "fleet-plane-task-*.xml")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(utf16File(TaskXML(s, u.Username)))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	run("schtasks", "/End", "/TN", taskName) //nolint:errcheck // may not exist or run
+	if _, err := run("schtasks", "/Create", "/TN", taskName, "/XML", f.Name(), "/F"); err != nil {
+		return nil, fmt.Errorf("%w\n(a task that runs without a stored password needs an elevated PowerShell to register; run this again as administrator)", err)
+	}
+	if _, err := run("schtasks", "/Run", "/TN", taskName); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func uninstall() error {
+	if _, err := run("schtasks", "/Query", "/TN", taskName); err != nil {
+		return nil // not installed
+	}
+	run("schtasks", "/End", "/TN", taskName) //nolint:errcheck // may not be running
+	_, err := run("schtasks", "/Delete", "/TN", taskName, "/F")
+	return err
+}
+
+func query() (Status, error) {
+	st := Status{Path: "Task Scheduler " + taskName}
+	out, err := run("schtasks", "/Query", "/TN", taskName, "/FO", "CSV", "/NH")
+	if err != nil {
+		return st, nil
+	}
+	st.Installed = true
+	// "TaskName","Next Run Time","Status"
+	rec, err := csv.NewReader(strings.NewReader(out)).Read()
+	if err == nil && len(rec) >= 3 {
+		st.Detail = strings.ToLower(rec[2])
+		st.Running = rec[2] == "Running"
+	}
+	return st, nil
+}

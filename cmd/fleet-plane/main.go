@@ -35,6 +35,7 @@ Usage:
 
 Commands:
   serve      Join the tailnet and accept node connections
+  service    Run 'serve' in the background at login or boot (install, uninstall, status)
   mcp        Serve MCP on stdin/stdout for a local agent (bridges to 'serve')
   token      Issue a one-time join token and print the install commands
   install    Install a node on a machine over SSH (push install)
@@ -79,6 +80,8 @@ func run(args []string) int {
 		err = elevation(rest)
 	case "serve":
 		err = serve(rest)
+	case "service":
+		err = service(rest)
 	case "token":
 		err = token(rest)
 	case "nodes":
@@ -133,39 +136,84 @@ func flags(name, args string) (*flag.FlagSet, *string) {
 	return fs, state
 }
 
-func serve(args []string) error {
-	fs, state := flags("serve", "")
-	hostname := fs.String("hostname", "fleet", "machine name on the tailnet")
-	https := fs.Bool("https", false, "also serve HTTPS on :443 (requires HTTPS certificates enabled in the tailnet)")
-	verbose := fs.Bool("verbose", false, "debug logging, including tsnet")
-	outputLimit := fs.Int("output-limit", plane.DefaultOutputLimit, "trim tool output streams larger than this many `bytes` to head and tail")
-	retention := fs.Duration("output-retention", plane.DefaultOutputRetention, "keep full output of trimmed results this long")
-	ui := fs.String("ui", plane.DefaultUIAddr, "loopback `address` for the dashboard; empty to disable")
-	localNode := fs.Bool("local-node", true, "run a node for this machine inside the plane")
-	var bins stringList
-	fs.Var(&bins, "node-binaries", "`directory` of fleet-node binaries for installers (fleet-node_<os>_<arch>); repeatable")
-	if err := fs.Parse(args); err != nil {
+// serveFlags are the flags of 'serve', which 'service install' takes too
+// and passes on to the service.
+type serveFlags struct {
+	fs          *flag.FlagSet
+	state       *string
+	hostname    *string
+	https       *bool
+	verbose     *bool
+	outputLimit *int
+	retention   *time.Duration
+	ui          *string
+	localNode   *bool
+	logFile     *string
+	bins        stringList
+}
+
+func newServeFlags(name, args string) *serveFlags {
+	fs, state := flags(name, args)
+	f := &serveFlags{fs: fs, state: state}
+	f.hostname = fs.String("hostname", "fleet", "machine name on the tailnet")
+	f.https = fs.Bool("https", false, "also serve HTTPS on :443 (requires HTTPS certificates enabled in the tailnet)")
+	f.verbose = fs.Bool("verbose", false, "debug logging, including tsnet")
+	f.outputLimit = fs.Int("output-limit", plane.DefaultOutputLimit, "trim tool output streams larger than this many `bytes` to head and tail")
+	f.retention = fs.Duration("output-retention", plane.DefaultOutputRetention, "keep full output of trimmed results this long")
+	f.ui = fs.String("ui", plane.DefaultUIAddr, "loopback `address` for the dashboard; empty to disable")
+	f.localNode = fs.Bool("local-node", true, "run a node for this machine inside the plane")
+	f.logFile = fs.String("log-file", "", "append logs to this `file` instead of stderr")
+	fs.Var(&f.bins, "node-binaries", "`directory` of fleet-node binaries for installers (fleet-node_<os>_<arch>); repeatable")
+	return f
+}
+
+func (f *serveFlags) parse(args []string) error {
+	if err := f.fs.Parse(args); err != nil {
 		return err
 	}
-	if *outputLimit < 1024 {
+	if *f.outputLimit < 1024 {
 		return fmt.Errorf("--output-limit must be at least 1024")
 	}
+	return nil
+}
+
+func serve(args []string) error {
+	f := newServeFlags("serve", "")
+	if err := f.parse(args); err != nil {
+		return err
+	}
+	if f.fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", f.fs.Arg(0))
+	}
 	level := slog.LevelInfo
-	if *verbose {
+	if *f.verbose {
 		level = slog.LevelDebug
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	var out io.Writer = os.Stderr
+	if *f.logFile != "" {
+		lf, err := os.OpenFile(*f.logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		defer lf.Close()
+		out = lf
+	}
+	log := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	o := plane.ServeOptions{
-		StateDir: *state, Hostname: *hostname, HTTPS: *https, Verbose: *verbose, Logger: log,
-		OutputLimit: *outputLimit, OutputRetention: *retention,
-		UIAddr: *ui, LocalNode: *localNode, NodeBinaries: bins,
+		StateDir: *f.state, Hostname: *f.hostname, HTTPS: *f.https, Verbose: *f.verbose, Logger: log,
+		OutputLimit: *f.outputLimit, OutputRetention: *f.retention,
+		UIAddr: *f.ui, LocalNode: *f.localNode, NodeBinaries: f.bins,
 	}
 	if web.Built() {
 		o.UI = web.Dist()
 	}
-	return plane.Serve(ctx, o)
+	err := plane.Serve(ctx, o)
+	if err != nil && *f.logFile != "" {
+		log.Error("plane stopped", "err", err)
+	}
+	return err
 }
 
 func admin(state string) (*plane.AdminClient, context.Context, context.CancelFunc) {
