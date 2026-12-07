@@ -39,7 +39,20 @@ function Install-Fleet {
 
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $bin = Join-Path $dir 'fleet-plane.exe'
-        Move-Item -Force (Join-Path $tmp $asset) $bin
+        # Windows will not replace a running binary: stop the plane's
+        # service first; it is started again below.
+        if (Test-Path $bin) {
+            & schtasks /End /TN '\Fleet\fleet-plane' 2>&1 | Out-Null
+            for ($i = 0; $i -lt 20; $i++) {
+                if (-not (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $bin })) { break }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+        try {
+            Move-Item -Force (Join-Path $tmp $asset) $bin
+        } catch {
+            throw "fleet install: could not replace $bin; stop any running 'fleet plane serve' and try again ($_)"
+        }
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
@@ -59,11 +72,33 @@ function Install-Fleet {
 
     Write-Host "Installed $bin"
     & $bin version
+
+    # Run the plane as a background service: installed on a first install,
+    # restarted on the new binary (keeping its flags) on an upgrade.
+    # Registering the task needs an elevated PowerShell.
     Write-Host ""
-    Write-Host "Next, start the plane in the background (it joins your tailnet as 'fleet'):"
-    Write-Host "  fleet plane service install    # in an elevated PowerShell"
-    Write-Host "(or 'fleet plane serve' to run it in this window), then open"
-    Write-Host "http://localhost:7700 to add machines and connect your agent."
+    $why = $null
+    if ($env:FLEET_NO_SERVICE) {
+        $why = 'FLEET_NO_SERVICE is set'
+    } elseif (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        $why = 'this PowerShell is not elevated'
+    }
+    if (-not $why) {
+        Write-Host "Starting the plane in the background (it joins your tailnet as 'fleet')."
+        & $bin service install
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host ""
+            Write-Host "Open http://localhost:7700 to add machines and connect your agent."
+        } else {
+            Write-Host ""
+            Write-Host "The plane is not running yet; see above, and check it with 'fleet plane service status'."
+        }
+        return
+    }
+    Write-Host "Not starting the plane: $why. Start it with:"
+    Write-Host "  fleet plane service install    # in an elevated PowerShell; in the background, at logon or boot"
+    Write-Host "  fleet plane serve              # or in this window"
+    Write-Host "then open http://localhost:7700 to add machines and connect your agent."
 }
 
 Install-Fleet

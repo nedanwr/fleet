@@ -49,9 +49,9 @@ The plane must keep running, so install it as a background service. It runs as t
 fleet plane service install
 ```
 
-On Windows, run it from an elevated PowerShell. It takes the same flags as `fleet plane serve` (for example `--node-binaries <dir>` or `--https`); run it again to change them.
+On Windows, run it from an elevated PowerShell. It takes the same flags as `fleet plane serve` (for example `--node-binaries <dir>` or `--https`). Running it again restarts the service on the current binary, keeping its flags unless you pass new ones. If the user installed with the install script, the service may already be running: check `fleet plane service status` first.
 
-On first start the plane needs a Tailscale login: `service install` waits and prints the login URL (`https://login.tailscale.com/…`). **Ask the user to open it** and approve the device; `service install` returns once the plane is ready. If you stopped waiting, `fleet plane service status` shows the URL again. Alternatively the user can create an auth key in the Tailscale admin console and run `TS_AUTHKEY=tskey-… fleet plane serve` once in the foreground to log in, stop it, then install the service.
+On first start the plane needs a Tailscale login. Run without a terminal (as you do), `service install` prints the login URL (`https://login.tailscale.com/…`) and returns. **Ask the user to open it** and approve the device, then run `fleet plane service status` until it says the plane is answering; it shows the URL again while the login is pending. Alternatively the user can create an auth key in the Tailscale admin console and run `TS_AUTHKEY=tskey-… fleet plane serve` once in the foreground to log in, stop it, then install the service.
 
 - On Linux, if `service install` prints a note about `loginctl enable-linger`, relay it: without it the plane stops when the user logs out.
 - On macOS over SSH only (no desktop login), a per-user service cannot be loaded; use `fleet plane serve` in `tmux` instead.

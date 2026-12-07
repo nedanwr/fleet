@@ -67,11 +67,44 @@ main() {
 	*) say "" && say "Add $dir to your PATH, for example:" && say "  export PATH=\"$dir:\$PATH\"" ;;
 	esac
 
+	start_service "$dir/fleet-plane"
+}
+
+# start_service runs the plane as a background service: installed on a first
+# install, restarted on the new binary (keeping its flags) on an upgrade. It
+# leaves that to the user as root (agent commands on this machine would run
+# as root) or when FLEET_NO_SERVICE is set. Without a terminal (an agent
+# running this), 'service install' prints the Tailscale login link and
+# returns rather than waiting for it to be approved.
+start_service() {
+	bin=$1
+	why=
+	if [ -n "${FLEET_NO_SERVICE:-}" ]; then
+		why="FLEET_NO_SERVICE is set"
+	elif [ "$(id -u)" -eq 0 ]; then
+		why="running as root; run it as the user agent commands should run as"
+	fi
+	tty=/dev/null
+	if (: </dev/tty) 2>/dev/null; then
+		tty=/dev/tty
+	fi
+	if [ -z "$why" ]; then
+		say ""
+		say "Starting the plane in the background (it joins your tailnet as 'fleet')."
+		if "$bin" service install <"$tty"; then
+			say ""
+			say "Open http://localhost:7700 to add machines and connect your agent."
+			return 0
+		fi
+		say ""
+		say "The plane is not running yet; see above, and check it with 'fleet plane service status'."
+		return 0
+	fi
 	say ""
-	say "Next, start the plane in the background (it joins your tailnet as 'fleet'):"
-	say "  fleet plane service install"
-	say "(or 'fleet plane serve' to run it in this terminal), then open"
-	say "http://localhost:7700 to add machines and connect your agent."
+	say "Not starting the plane: $why. Start it with:"
+	say "  fleet plane service install   # in the background, at login or boot"
+	say "  fleet plane serve             # or in this terminal"
+	say "then open http://localhost:7700 to add machines and connect your agent."
 }
 
 main "$@"
