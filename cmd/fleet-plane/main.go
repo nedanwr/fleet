@@ -210,6 +210,11 @@ func serve(args []string) error {
 		o.UI = web.Dist()
 	}
 	err := plane.Serve(ctx, o)
+	if err != nil && ctx.Err() != nil {
+		// Stopped by a signal (Ctrl-C, or the service manager) while
+		// starting up: a normal stop, not a failure.
+		return nil
+	}
 	if err != nil && *f.logFile != "" {
 		log.Error("plane stopped", "err", err)
 	}

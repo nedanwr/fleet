@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const label = "io.github.nedanwr." + Name
@@ -66,8 +67,16 @@ func install(s Spec) ([]string, error) {
 	if err := os.WriteFile(plist, []byte(Plist(s)), 0o644); err != nil {
 		return nil, err
 	}
-	run("launchctl", "bootout", domain+"/"+label) //nolint:errcheck // not loaded yet
-	if _, err := run("launchctl", "bootstrap", domain, plist); err != nil {
+	bootout(domain)
+	// Even once the old job is gone, bootstrap can briefly fail with an
+	// I/O error (5) while launchd finishes tearing it down.
+	for i := 0; i < 10; i++ {
+		if _, err = run("launchctl", "bootstrap", domain, plist); err == nil || !strings.Contains(err.Error(), "Bootstrap failed: 5:") {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if err != nil {
 		if domain != "system" {
 			return nil, fmt.Errorf("%w\n(a per-user launchd agent needs you to be logged in to this Mac's desktop; over SSH alone, install it as root with sudo instead)", err)
 		}
@@ -76,12 +85,26 @@ func install(s Spec) ([]string, error) {
 	return nil, nil
 }
 
+// bootout unloads the job, if loaded, and waits for launchd to finish:
+// bootout returns while the job is still stopping.
+func bootout(domain string) {
+	if _, err := run("launchctl", "bootout", domain+"/"+label); err != nil {
+		return // not loaded
+	}
+	for i := 0; i < 40; i++ {
+		if _, err := run("launchctl", "print", domain+"/"+label); err != nil {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
 func uninstall() error {
 	plist, domain, err := target()
 	if err != nil {
 		return err
 	}
-	run("launchctl", "bootout", domain+"/"+label) //nolint:errcheck // may not be loaded
+	bootout(domain)
 	if err := os.Remove(plist); err != nil && !os.IsNotExist(err) {
 		return err
 	}

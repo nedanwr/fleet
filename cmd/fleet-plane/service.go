@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/planesvc"
 )
@@ -23,9 +26,11 @@ const serviceUsage = `Usage:
   fleet plane service status [--state dir]    show whether it is running, and its log
 
 'install' takes the same flags as 'serve' (run 'fleet plane serve -h') and
-starts the service with them; run it again to change them. The service runs
-as you, like 'serve' would, so the local node runs agent commands as you.
-Run as root, it installs a system service that runs as root instead.
+starts the service with them. Run it again to restart the service on the
+current binary (after an upgrade, say): with no flags it keeps the ones it
+was installed with, with flags it replaces them. The service runs as you,
+like 'serve' would, so the local node runs agent commands as you. Run as
+root, it installs a system service that runs as root instead.
 `
 
 func service(args []string) error {
@@ -43,6 +48,7 @@ func service(args []string) error {
 		if err := planesvc.Uninstall(); err != nil {
 			return err
 		}
+		os.Remove(recordPath()) //nolint:errcheck // may not exist
 		fmt.Fprintln(os.Stderr, "Service removed. Its state (keys, database, tailnet login) is kept; 'fleet plane serve' uses it as before.")
 		return nil
 	case "status":
@@ -54,6 +60,38 @@ func service(args []string) error {
 		fmt.Fprintf(os.Stderr, "fleet plane service: unknown command %q\n\n%s", args[0], serviceUsage)
 		return flag.ErrHelp
 	}
+}
+
+// serviceRecord is what 'service install' last installed, so running it
+// again without flags keeps them, and 'status' finds the service's state
+// directory and log. It lives in the default state directory whatever
+// --state the service uses.
+type serviceRecord struct {
+	State string   `json:"state"`
+	Log   string   `json:"log"`
+	Args  []string `json:"args"`
+}
+
+func recordPath() string { return filepath.Join(plane.DefaultStateDir(), "service.json") }
+
+func loadRecord() (serviceRecord, bool) {
+	var r serviceRecord
+	b, err := os.ReadFile(recordPath())
+	if err != nil || json.Unmarshal(b, &r) != nil || r.State == "" || len(r.Args) == 0 {
+		return serviceRecord{}, false
+	}
+	return r, true
+}
+
+func saveRecord(r serviceRecord) error {
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(recordPath()), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(recordPath(), append(b, '\n'), 0o600)
 }
 
 // logPath is the service's log, in the state directory.
@@ -72,15 +110,12 @@ func serviceInstall(args []string) error {
 	if f.fs.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", f.fs.Arg(0))
 	}
-	state, err := filepath.Abs(*f.state)
+	rec, err := installRecord(f)
 	if err != nil {
 		return err
 	}
+	state, logFile := rec.State, rec.Log
 	if err := os.MkdirAll(state, 0o700); err != nil {
-		return err
-	}
-	logFile, err := filepath.Abs(logPath(state, *f.logFile))
-	if err != nil {
 		return err
 	}
 
@@ -101,7 +136,48 @@ func serviceInstall(args []string) error {
 		return fmt.Errorf("%s is a temporary build (go run?); install fleet-plane somewhere permanent first", exe)
 	}
 
-	svcArgs := []string{"serve", "--state", state}
+	var offset int64
+	if fi, err := os.Stat(logFile); err == nil {
+		offset = fi.Size()
+	}
+	warnings, err := planesvc.Install(planesvc.Spec{Exe: exe, Args: rec.Args, Log: logFile})
+	if err != nil {
+		return err
+	}
+	if err := saveRecord(rec); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not save the service's settings: %v\n", err)
+	}
+	st, _ := planesvc.Query()
+	fmt.Fprintf(os.Stderr, "Service installed (%s) and started.\nLog: %s\n", st.Path, logFile)
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "\nNote: %s\n", w)
+	}
+	fmt.Fprintln(os.Stderr)
+	return waitReady(logFile, offset)
+}
+
+// installRecord works out what the service runs: the flags given, or, given
+// none, the ones an installed service already has.
+func installRecord(f *serveFlags) (serviceRecord, error) {
+	if f.fs.NFlag() == 0 {
+		if st, _ := planesvc.Query(); st.Installed {
+			if rec, ok := loadRecord(); ok {
+				if len(rec.Args) > 3 {
+					fmt.Fprintf(os.Stderr, "Keeping the flags the service was installed with: %s\n", strings.Join(rec.Args[3:], " "))
+				}
+				return rec, nil
+			}
+		}
+	}
+	state, err := filepath.Abs(*f.state)
+	if err != nil {
+		return serviceRecord{}, err
+	}
+	logFile, err := filepath.Abs(logPath(state, *f.logFile))
+	if err != nil {
+		return serviceRecord{}, err
+	}
+	rec := serviceRecord{State: state, Log: logFile, Args: []string{"serve", "--state", state}}
 	var visitErr error
 	f.fs.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
@@ -114,31 +190,13 @@ func serviceInstall(args []string) error {
 					visitErr = err
 					return
 				}
-				svcArgs = append(svcArgs, "--node-binaries", abs)
+				rec.Args = append(rec.Args, "--node-binaries", abs)
 			}
 		default:
-			svcArgs = append(svcArgs, "--"+fl.Name+"="+fl.Value.String())
+			rec.Args = append(rec.Args, "--"+fl.Name+"="+fl.Value.String())
 		}
 	})
-	if visitErr != nil {
-		return visitErr
-	}
-
-	var offset int64
-	if fi, err := os.Stat(logFile); err == nil {
-		offset = fi.Size()
-	}
-	warnings, err := planesvc.Install(planesvc.Spec{Exe: exe, Args: svcArgs, Log: logFile})
-	if err != nil {
-		return err
-	}
-	st, _ := planesvc.Query()
-	fmt.Fprintf(os.Stderr, "Service installed (%s) and started.\nLog: %s\n", st.Path, logFile)
-	for _, w := range warnings {
-		fmt.Fprintf(os.Stderr, "\nNote: %s\n", w)
-	}
-	fmt.Fprintln(os.Stderr)
-	return waitReady(logFile, offset)
+	return rec, visitErr
 }
 
 var (
@@ -158,6 +216,7 @@ func waitReady(logFile string, offset int64) error {
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt)
 	defer signal.Stop(interrupt)
+	interactive := term.IsTerminal(int(os.Stdin.Fd()))
 
 	deadline := time.Now().Add(90 * time.Second)
 	shownURL := ""
@@ -167,12 +226,26 @@ func waitReady(logFile string, offset int64) error {
 			offset += int64(len(b))
 			buf.Write(b)
 		}
-		lines := strings.Split(buf.String(), "\n")
+		// Only what the new process wrote: the one it replaced may have
+		// logged its own shutdown after offset.
+		cur := buf.String()
+		if i := strings.Index(cur, "joining tailnet"); i >= 0 {
+			cur = cur[i:]
+		} else {
+			cur = ""
+		}
+		lines := strings.Split(cur, "\n")
 		for _, line := range lines {
 			if u := loginURL.FindString(line); u != "" && u != shownURL {
 				shownURL = u
 				deadline = time.Now().Add(10 * time.Minute)
 				fmt.Fprintf(os.Stderr, "\nTo add the plane to your tailnet, open:\n\n  %s\n\n", u)
+				if !interactive {
+					// Nobody here to approve it (an agent or a script):
+					// hand the link over rather than block.
+					fmt.Fprintln(os.Stderr, "Once it is approved, 'fleet plane service status' shows the plane answering.")
+					return nil
+				}
 			}
 		}
 		for _, line := range lines {
@@ -186,7 +259,7 @@ func waitReady(logFile string, offset int64) error {
 				return nil
 			}
 		}
-		if m := failLine.FindString(buf.String()); m != "" {
+		if m := failLine.FindString(cur); m != "" {
 			return fmt.Errorf("the plane failed to start: %s\nThe service manager keeps retrying; see %s", strings.TrimSpace(m), logFile)
 		}
 		if time.Now().After(deadline) {
@@ -237,6 +310,11 @@ func serviceStatus(args []string) error {
 		return err
 	}
 	logFile := logPath(*state, "")
+	stateGiven := false
+	fs.Visit(func(fl *flag.Flag) { stateGiven = stateGiven || fl.Name == "state" })
+	if rec, ok := loadRecord(); ok && st.Installed && !stateGiven {
+		*state, logFile = rec.State, rec.Log
+	}
 	if !st.Installed {
 		fmt.Println("Service: not installed")
 		if planeAnswers(*state) {
