@@ -122,8 +122,8 @@ func (b Binaries) fetchRelease(ctx context.Context, v, goos, goarch string) erro
 // nodeBinary returns the node binary the plane hands out for goos/goarch,
 // and the release it resolved for the platform (empty for a development
 // build): one in Dirs; else that release's, from the cache, from Defaults
-// or, if fetch is set, downloaded; else the plane's own release's the same
-// way; else any in Defaults.
+// or, if fetch is set, downloaded; else, unless that release is pinned, the
+// plane's own release's the same way, or any in Defaults.
 func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string, fetch bool) (*NodeBinary, string, error) {
 	b := p.binaries
 	if !platforms[goos+"/"+goarch] {
@@ -138,7 +138,10 @@ func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string, fetch bool)
 	if target != "" {
 		versions = append(versions, target)
 	}
-	if own := version.Version; releaseTag.MatchString(own) && own != target {
+	// A pinned release is the only one handed out; the fallbacks below are
+	// for the automatic policy.
+	pinned := p.nodeRelease != "" && p.nodeRelease != NodeReleaseLatest && p.nodeRelease != NodeReleaseOwn
+	if own := version.Version; !pinned && releaseTag.MatchString(own) && own != target {
 		versions = append(versions, own)
 	}
 	var errs []error
@@ -164,6 +167,13 @@ func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string, fetch bool)
 			p.log.Warn("fetching a release node binary", "version", v, "platform", goos+"/"+goarch, "err", err)
 			errs = append(errs, fmt.Errorf("fetching it from release %s failed: %v", v, err))
 		}
+	}
+	if pinned {
+		err := fmt.Errorf("no fleet-node binary for %s/%s from pinned release %s (--node-release)", goos, goarch, target)
+		if len(errs) > 0 {
+			err = fmt.Errorf("%w (%w)", err, errors.Join(errs...))
+		}
+		return nil, target, err
 	}
 	if path, ok := b.find(b.Defaults, goos, goarch); ok {
 		nb, err := b.binaryAt(path, goos, goarch)

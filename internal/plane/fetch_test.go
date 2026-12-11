@@ -157,6 +157,12 @@ func TestNodeTarget(t *testing.T) {
 	if v, _ := p.nodeTarget(ctx, "linux", "arm64", lookupNetwork); v != "v0.3.0" {
 		t.Errorf("pinned: %q", v)
 	}
+	// A pinned release without a binary for the platform fails rather than
+	// handing out another release's.
+	p.nodeRelease = "v0.2.2"
+	if nb, target, err := p.nodeBinary(ctx, "linux", "arm64", true); err == nil || target != "v0.2.2" {
+		t.Errorf("pinned, no binary: %+v, %q, %v", nb, target, err)
+	}
 	p.nodeRelease = ""
 
 	// A plane-only release of the plane: its nodes still get v0.2.1, and
