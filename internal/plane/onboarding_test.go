@@ -332,6 +332,17 @@ func TestDashboard(t *testing.T) {
 	if code, body := do("POST", "/admin/tokens", "", "http://"+strings.TrimPrefix(srv.URL, "http://"), true, ""); code != 200 || !strings.Contains(body, "fleet_jt_") {
 		t.Fatalf("POST from the dashboard: %d %s", code, body)
 	}
+	// A refreshed update check calls GitHub, so it is guarded too; a plain
+	// one is not.
+	if code, _ := do("GET", "/admin/plane/update?refresh=1", "", "", false, ""); code != 403 {
+		t.Fatalf("refresh without the UI header: %d", code)
+	}
+	if code, _ := do("GET", "/admin/plane/update?refresh=1", "", "http://evil.example", true, ""); code != 403 {
+		t.Fatalf("refresh from another origin: %d", code)
+	}
+	if code, _ := do("GET", "/admin/plane/update", "", "", false, ""); code != 200 {
+		t.Fatalf("update check: %d", code)
+	}
 	if code, _ := do("POST", "/mcp", "", "", true, "{}"); code != 404 {
 		t.Fatalf("MCP on the dashboard: %d", code)
 	}
