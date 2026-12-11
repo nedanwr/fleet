@@ -212,12 +212,41 @@ func (r *Runner) startJob(sh shell, steps []*step, st *state, timeout time.Durat
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	j := &job{id: newID("j-"), sh: sh, started: time.Now(), cancel: cancel, done: make(chan struct{}),
 		steps: steps, state: tools.JobRunning}
+	r.mu.Lock()
+	closed := r.closed
+	if !closed {
+		r.running.Add(1)
+	}
+	r.mu.Unlock()
 	r.register(j)
+	if closed {
+		// Closing: the job ends at once, cancelled, without running.
+		j.stop()
+		r.runJob(ctx, j, st, stopOnError, env, reason)
+		return j
+	}
 	go func() {
+		defer r.running.Done()
 		defer cancel()
 		r.runJob(ctx, j, st, stopOnError, env, reason)
 	}()
 	return j
+}
+
+// Close cancels the running jobs and waits until they and their commands
+// have ended. Jobs started afterwards are cancelled before they run.
+func (r *Runner) Close() {
+	r.mu.Lock()
+	r.closed = true
+	jobs := make([]*job, 0, len(r.jobs))
+	for _, j := range r.jobs {
+		jobs = append(jobs, j)
+	}
+	r.mu.Unlock()
+	for _, j := range jobs {
+		j.stop()
+	}
+	r.running.Wait()
 }
 
 func (r *Runner) runJob(ctx context.Context, j *job, st *state, stopOnError bool, env map[string]string, reason string) {

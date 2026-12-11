@@ -201,3 +201,25 @@ func TestPath(t *testing.T) {
 		t.Fatalf("empty: %s", p)
 	}
 }
+
+// Close kills running jobs and waits for them; later jobs never run.
+func TestClose(t *testing.T) {
+	posixOnly(t)
+	r := newRunner(t)
+	steps, _ := r.buildSteps(tools.ExecRequest{Command: "sleep 30"})
+	sh, _ := findShell("")
+	start := time.Now()
+	j := r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "")
+	r.Close()
+	if !j.finished() || j.state != tools.JobCancelled {
+		t.Fatalf("after Close: finished %v state %s", j.finished(), j.state)
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Fatal("Close took too long")
+	}
+	steps, _ = r.buildSteps(tools.ExecRequest{Command: "echo ran"})
+	j = r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "")
+	if !j.finished() || j.state != tools.JobCancelled || !steps[0].skipped {
+		t.Fatalf("job after Close: state %s skipped %v", j.state, steps[0].skipped)
+	}
+}

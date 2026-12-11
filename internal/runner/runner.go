@@ -73,6 +73,8 @@ type Runner struct {
 	mu       sync.Mutex
 	jobs     map[string]*job
 	sessions map[string]*session
+	closed   bool           // Close was called
+	running  sync.WaitGroup // background job goroutines
 }
 
 // New returns a Runner, creating the workspace if needed.

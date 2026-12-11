@@ -192,8 +192,10 @@ func (p *Plane) Handler() http.Handler {
 	return mux
 }
 
-// Close drops every session and refuses new ones.
+// Close stops the local node, waiting for its jobs, then drops every
+// session and refuses new ones.
 func (p *Plane) Close() {
+	p.closeLocal()
 	p.mu.Lock()
 	p.closed = true
 	ss := p.sessions
