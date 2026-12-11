@@ -155,8 +155,14 @@ func (b Binaries) cached(v, goos, goarch string) *NodeBinary {
 }
 
 // localRelease returns a node binary for goos/goarch in Defaults that a
-// signed manifest beside it says is release v's, or nil.
+// manifest beside it, verified with the built-in release key, says is
+// release v's, or nil. A development build has no key to verify one with,
+// so its unsigned binaries are only handed out from Dirs or as the
+// unpinned fallback.
 func (b Binaries) localRelease(v, goos, goarch string) *NodeBinary {
+	if key, err := release.Key(); key == nil || err != nil {
+		return nil
+	}
 	path, ok := b.find(b.Defaults, goos, goarch)
 	if !ok {
 		return nil

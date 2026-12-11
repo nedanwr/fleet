@@ -307,3 +307,35 @@ func TestUpdateAvailable(t *testing.T) {
 		}
 	}
 }
+
+// A local copy is release v's only once the built-in key verifies its
+// signature; a development build has no key, so signature bytes are not
+// enough.
+func TestLocalReleaseVerifies(t *testing.T) {
+	defer func(k string) { release.PublicKey = k }(release.PublicKey)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	dir := t.TempDir()
+	asset := release.AssetName("fleet-node", "linux", "arm64")
+	os.WriteFile(filepath.Join(dir, asset), []byte("node"), 0o755)
+	manifest, _, err := release.Build(dir, "v0.3.0", []string{asset}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
+	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(priv, manifest), 0o644)
+	b := Binaries{Defaults: []string{dir}}
+
+	release.PublicKey = ""
+	if nb := b.localRelease("v0.3.0", "linux", "arm64"); nb != nil {
+		t.Fatal("development build trusted an unverified signature")
+	}
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	release.PublicKey = base64.StdEncoding.EncodeToString(other)
+	if nb := b.localRelease("v0.3.0", "linux", "arm64"); nb != nil {
+		t.Fatal("trusted a signature by another key")
+	}
+	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
+	if nb := b.localRelease("v0.3.0", "linux", "arm64"); nb == nil || nb.Version != "v0.3.0" {
+		t.Fatalf("verified copy: %+v", nb)
+	}
+}
