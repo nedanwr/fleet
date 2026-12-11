@@ -272,19 +272,19 @@ func updateAvailable(software, target string) bool {
 }
 
 // UpdateTarget is the version the plane updates a node of goos/goarch to,
-// as far as it knows without asking GitHub: the node release it resolved
-// for the platform, or, before it has, or with --node-binaries, its own
-// version.
+// as far as it knows without asking GitHub: that of a --node-binaries
+// binary for the platform (its release if signed, else the plane's own
+// version); else the node release it resolved for the platform or, before
+// it has, its own version.
 func (p *Plane) UpdateTarget(goos, goarch string) string {
 	if !platforms[goos+"/"+goarch] {
 		return version.Version
 	}
-	if len(p.binaries.Dirs) > 0 {
-		// The release of the binary handed out, if it is signed.
-		if path, ok := p.binaries.find(p.binaries.Dirs, goos, goarch); ok {
-			if v := p.nodes.localVersion(p.binaries, path, goos, goarch); v != "" {
-				return v
-			}
+	// As in nodeBinary, a --node-binaries binary for the platform comes
+	// first; without one, the --node-release policy applies.
+	if path, ok := p.binaries.find(p.binaries.Dirs, goos, goarch); ok {
+		if v := p.nodes.localVersion(p.binaries, path, goos, goarch); v != "" {
+			return v
 		}
 		return version.Version
 	}

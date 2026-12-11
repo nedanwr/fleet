@@ -182,6 +182,14 @@ func TestNodeTarget(t *testing.T) {
 	if pb.UpdateTarget("linux", "arm64") != "v0.2.2" || pb.nodeReleaseStatus(ctx, false).Policy != "binaries" {
 		t.Error("--node-binaries")
 	}
+	// A binary in --node-binaries for one platform does not stop the
+	// --node-release policy for the others.
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "fleet-node_linux_arm64"), []byte("node"), 0o755)
+	pd, _ := newTestPlane(t, Config{Binaries: Binaries{Dirs: []string{dir}}, NodeRelease: "v0.2.1"})
+	if pd.UpdateTarget("linux", "arm64") != "v0.2.2" || pd.UpdateTarget("darwin", "arm64") != "v0.2.1" {
+		t.Errorf("--node-binaries with a pin: linux %q darwin %q", pd.UpdateTarget("linux", "arm64"), pd.UpdateTarget("darwin", "arm64"))
+	}
 }
 
 func TestNodeTargetCompat(t *testing.T) {
