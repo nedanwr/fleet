@@ -76,7 +76,12 @@ export const MachinesPageNoDeps = Html.component({
             h.span.class("status").children(
               statusText(node),
               node.id === localId && Badge(h, "neutral").children("this machine"),
-              node.update_available === true && Badge(h, "warn").children("update available")
+              node.update_available === true &&
+                Badge(h, "warn").children(
+                  node.update_target !== undefined ? `update to ${node.update_target}` : "update available"
+                ),
+              node.update_available !== true && node.newer_than_plane === true &&
+                Badge(h, "neutral").children("newer than plane")
             )
           )
         ),

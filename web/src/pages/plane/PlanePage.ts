@@ -3,7 +3,14 @@ import { Html } from "@effect/ui/html"
 import { Effect, Layer, Schedule, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { ago, failureMessage, formatTime } from "../../components/view.ts"
-import { ApiError, AuditTag, type PlaneInfo, PlaneTag, type PlaneUpdateStatus } from "../../domain/Fleet.ts"
+import {
+  ApiError,
+  AuditTag,
+  type NodeReleaseStatus,
+  type PlaneInfo,
+  PlaneTag,
+  type PlaneUpdateStatus
+} from "../../domain/Fleet.ts"
 import { GetPlane } from "../../queries/GetPlane.ts"
 import { GetPlaneUpdate } from "../../queries/GetPlaneUpdate.ts"
 import { AppRoute } from "../../routes.ts"
@@ -152,6 +159,7 @@ const softwareCard = PlanePageDef.fragment((
           ),
         h.div.class("actions").children(checkButton)
       ),
+    status?.node !== undefined && nodeReleaseView(h, status.node),
     h.p.class("muted", "small").children(
       "From a terminal: ",
       h.code("fleet plane update"),
@@ -161,6 +169,28 @@ const softwareCard = PlanePageDef.fragment((
       h.code("fleet node update --all"),
       "."
     )
+  )
+})
+
+// Node releases ship apart from the plane's: which one nodes are updated to.
+const nodeReleaseView = PlanePageDef.fragment((h, node: NodeReleaseStatus) => {
+  const versions = [...new Set(Object.values(node.targets ?? {}))].sort()
+  const how = node.policy === "binaries"
+    ? "from the plane's --node-binaries"
+    : node.policy === "own"
+    ? "this plane's own release (--node-release own)"
+    : node.policy === "latest"
+    ? "the newest node release that works with this plane"
+    : `pinned with --node-release ${node.policy}`
+  return h.div.class("stack").children(
+    h.p.class("muted").children(
+      "Nodes are updated to ",
+      versions.length === 0
+        ? "the node binaries the plane has"
+        : h.strong(versions.join(", ")),
+      node.policy === "binaries" ? ` (${how}).` : `: ${how}. This machine's node updates with the plane.`
+    ),
+    node.error !== undefined && h.p.class("muted").children(`Could not look for newer node releases: ${node.error}`)
   )
 })
 

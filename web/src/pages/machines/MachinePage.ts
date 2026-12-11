@@ -93,6 +93,8 @@ export class UpdateNode extends Command.Service<UpdateNode>()("machines/UpdateNo
           MachinePageMessage.SucceededUpdateNode({
             message: res.restarting
               ? `Updating from ${res.from} to ${res.to ?? "the plane's build"}; the node restarts and reconnects by itself.`
+              : res.to !== undefined && res.to !== res.from
+              ? `Runs ${res.from}, newer than ${res.to} that the plane hands out; left as it is.`
               : `Already on ${res.from}.`
           }),
         onFailure: (e) => MachinePageMessage.FailedUpdateNode({ reason: e.message })
@@ -238,20 +240,31 @@ const SoftwareCard = MachinePageDef.fragment((h, node: NodeStatus, planeVersion:
       h.strong(p.software ?? "an unknown version"),
       planeVersion !== undefined ? `; the plane runs ${planeVersion}.` : "."
     ),
+    node.newer_than_plane === true && h.p.class("muted").children(
+      "Newer than the plane: node releases can ship without a plane update."
+    ),
     node.update_available === true
       ? h.div.class("stack").children(
         h.p.class("muted").children(
-          "Updating sends this plane's node binary to the machine. Its supervisor checks the release signature ",
+          "Updating sends the node release the plane hands out",
+          node.update_target !== undefined ? ` (${node.update_target})` : "",
+          " to the machine. Its supervisor checks the release signature ",
           "(or that elevation is set to always) before installing it and restarting."
         ),
         h.div.class("actions").children(
           h.button.attr("type", "button").class("button", "primary").disabled(!node.online || busy)
             .on("click", MachinePageMessage.ClickedUpdate())
-            .children(busy ? "Updating…" : "Update node")
+            .children(
+              busy ? "Updating…" : node.update_target !== undefined ? `Update to ${node.update_target}` : "Update node"
+            )
         ),
         !node.online && h.p.class("muted").children("The machine must be online to update.")
       )
-      : h.p.class("muted").children("Up to date with the plane.")
+      : h.p.class("muted").children(
+        node.update_target !== undefined
+          ? `Up to date: the plane hands out ${node.update_target}.`
+          : "Up to date with the plane."
+      )
   )
 })
 
