@@ -109,15 +109,23 @@ You do not change these yourself; tell the user they exist and where:
 - **Elevation**, per machine (dashboard, or `fleet plane elevation <machine> always|approve|off`): whether commands you run with `elevate: true` (or `sudo …`) run as root. `always` is the default; `approve` makes each one wait for an admin on that machine (`fleet node approvals`); `off` refuses them.
 - **Secrets** (`fleet plane secret set <name> --node <machine>`, value read from stdin): you pass them as `env: {"NAME": "secret://<name>"}` and never see the value. Ask the user to set them; never ask them to paste a secret to you.
 
-## 6. Keep nodes up to date
+## 6. Keep Fleet up to date
 
-When the dashboard shows **update available** on a machine (or `fleet plane nodes` shows it), the user can update it from its page, or:
+Update the plane first. The dashboard's **Plane** page says when a newer release is out and updates and restarts the plane with one button; or run:
 
 ```sh
-fleet plane update --all
+fleet plane update
 ```
 
-Nodes restart on the new binary and reconnect by themselves. A node only installs a binary signed by the Fleet release key, unless its elevation setting is `always` (the plane could already run anything as root there). To update the plane itself, replace the `fleet-plane` binary and restart the plane (`fleet plane service install` again, or restart `fleet plane serve`); then update the nodes.
+It checks the release's signature, replaces the plane's binary and restarts the plane in place (the background service keeps its flags). `fleet plane update --check` only reports whether a release is out.
+
+Then nodes: when the dashboard shows **update available** on machines (or `fleet plane nodes` does), the user can press **Update all** on the Machines page, update one from its page, or run, where the plane runs:
+
+```sh
+fleet node update --all          # or name nodes
+```
+
+Nodes restart on the new binary and reconnect by themselves. A node only installs a binary signed by the Fleet release key, unless its elevation setting is `always` (the plane could already run anything as root there).
 
 ## Using Fleet well
 
@@ -138,3 +146,5 @@ Nodes restart on the new binary and reconnect by themselves. A node only install
 | Machine offline in `fleet_machines` | On it: `fleet node status`. If the service is stopped, `sudo fleet node service install`. |
 | `fleet_exec` with `elevate: true` is refused | The machine's elevation setting is `off`, or `approve` and nobody approved it in time (`fleet node approvals` on that machine). |
 | Update refused: "not from a signed release" | The plane serves a development build. Use release binaries, or set that machine's elevation to `always`. |
+| `fleet plane update`: "development build without the release key" | This plane cannot check signatures. Reinstall it with the install script, or pass `--allow-unsigned` (or `--binary <file> --allow-unsigned` for a local build). |
+| `fleet node update <node>` says fleet-plane is not installed | Node updates go through the plane: run it on the plane's machine, or use the dashboard. `--binary <file>` installs a binary on this node instead. |

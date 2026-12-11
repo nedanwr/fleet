@@ -59,13 +59,21 @@ fleet plane secret set prod-db --node vps1   # value read from stdin, never the 
 
 Release binaries are signed: each GitHub release carries `manifest.json` (every binary's SHA-256 under the release version), its Ed25519 signature `manifest.json.sig`, and `SHA256SUMS`. Release builds embed the public key, and a node only installs an update the release key signed, for a version no older than its own. Verify a download by hand with `shasum -a 256 -c SHA256SUMS --ignore-missing`.
 
-Update nodes from a machine's dashboard page, or:
+Update the plane from the dashboard's **Plane** page (it shows when a newer release is out), or:
 
 ```sh
-fleet plane update --all      # or name nodes
+fleet plane update               # the newest release; --version vX.Y.Z for another, --check to only look
 ```
 
-The plane streams its node binary for each machine's platform (from `--node-binaries`, or fetched once from its own release) with an order signed by the plane's key. The node's supervisor checks that signature, the release signature and the hash, makes sure the binary runs, installs it and restarts. A development build without a release signature is accepted only where the node's elevation setting is `always`, since the plane can already run anything as root there; an admin on the node can also run `fleet node update <binary>`. To update the plane, replace `fleet-plane` and restart it.
+It downloads the release's `fleet-plane` for this machine, checks it against the signed manifest the same way nodes check theirs (signature, hash, no downgrade without `--allow-downgrade`), makes sure it runs, swaps it in for the binary the plane runs, and restarts the plane in place: the background service keeps its flags, and a plane in a terminal restarts in that terminal. A `fleet-node` next to `fleet-plane` is updated to the same release, since the plane hands it out. For a development build, pass the file: `fleet plane update --binary ./bin/fleet-plane --allow-unsigned`.
+
+Then update nodes from the **Machines** page (**Update all**, or a machine's own page), or where the plane runs:
+
+```sh
+fleet node update --all          # or name nodes: fleet node update web-1 db-1
+```
+
+The plane streams its node binary for each machine's platform (from `--node-binaries`, or fetched once from its own release) with an order signed by the plane's key. The node's supervisor checks that signature, the release signature and the hash, makes sure the binary runs, installs it and restarts. A development build without a release signature is accepted only where the node's elevation setting is `always`, since the plane can already run anything as root there; an admin on the node can also install one there with `fleet node update --binary <file>`. `fleet node update` with node names talks to the plane, so it runs where `fleet-plane` is installed; with `--binary` it works on any node.
 
 Maintainers cut a release by pushing a version tag; the release workflow builds, signs (`cmd/fleet-release`) and publishes it. `make release` does the same locally.
 
