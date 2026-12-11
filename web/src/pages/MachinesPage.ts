@@ -1,27 +1,68 @@
-import { Component, Head } from "@effect/ui"
+import { Command, Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
-import { Layer, Schema } from "effect"
+import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Badge, failureMessage, platformOf, StatusDot, statusText } from "../components/view.ts"
-import { type NodeStatus, runsAsRoot } from "../domain/Fleet.ts"
+import { AuditTag, type NodeStatus, NodesTag, runsAsRoot, updatableNodes } from "../domain/Fleet.ts"
 import { GetPlane } from "../queries/GetPlane.ts"
 import { ListNodes } from "../queries/ListNodes.ts"
 import { FleetApi } from "../services/FleetApi.ts"
 import { AppRoute, machineUrl } from "../routes.ts"
 
+export const MachinesPageMessage = UiSchema.TaggedEnum({
+  ClickedUpdateAll: { nodes: Schema.Array(Schema.Struct({ id: Schema.String, hostname: Schema.String })) },
+  FinishedUpdateAll: { notice: Schema.NullOr(Schema.String), error: Schema.NullOr(Schema.String) }
+})
+
+// Updates the given nodes, a few at a time, and sums up how it went.
+export class UpdateAllNodes extends Command.Service<UpdateAllNodes>()("machines/UpdateAllNodes", {
+  args: { nodes: Schema.Array(Schema.Struct({ id: Schema.String, hostname: Schema.String })) },
+  success: MachinesPageMessage,
+  invalidates: () => [NodesTag, AuditTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ nodes }) =>
+      Effect.forEach(nodes, ({ hostname, id }) =>
+        api.updateNode(id).pipe(Effect.match({
+          onSuccess: (res) => ({ hostname, ok: true as const, restarting: res.restarting }),
+          onFailure: (e) => ({ hostname, ok: false as const, reason: e.message })
+        })), { concurrency: 4 }).pipe(Effect.map((results) => {
+          const updating = results.filter((r) => r.ok && r.restarting).length
+          const failed = results.flatMap((r) => r.ok ? [] : [`${r.hostname}: ${r.reason}`])
+          return MachinesPageMessage.FinishedUpdateAll({
+            notice: updating === 1
+              ? "Updating 1 machine; it restarts and reconnects by itself."
+              : updating > 1
+              ? `Updating ${updating} machines; they restart and reconnect by themselves.`
+              : failed.length === 0
+              ? "Every machine is already up to date."
+              : null,
+            error: failed.length > 0 ? `Not updated: ${failed.join("; ")}` : null
+          })
+        }))
+  }))
+}
+
 export const MachinesPageNoDeps = Html.component({
   name: "MachinesPage",
-  model: Schema.Struct({}),
-  message: Schema.Never,
+  model: Schema.Struct({
+    notice: Schema.NullOr(Schema.String),
+    error: Schema.NullOr(Schema.String)
+  }),
+  message: MachinesPageMessage,
   queries: {
     nodes: { query: ListNodes, args: () => ({}) },
     plane: { query: GetPlane, args: () => ({}) }
   }
 }).make({
-  init: () => ({}),
-  update: (model) => model,
+  init: () => ({ notice: null, error: null }),
+  update: {
+    ClickedUpdateAll: ($, { nodes }) => $.evolve({ notice: null, error: null }).run(UpdateAllNodes.make({ nodes })),
+    FinishedUpdateAll: ($, { error, notice }) => $.evolve({ notice, error })
+  },
   head: () => [Head.title("Machines")],
-  view: (h) => {
+  view: (h, model) => {
     const localId = AsyncResult.isSuccess(h.queries.plane) ? h.queries.plane.value.local_node_id : undefined
     const row = (node: NodeStatus) => {
       const p = node.profile
@@ -60,6 +101,8 @@ export const MachinesPageNoDeps = Html.component({
     }
     const nodes = AsyncResult.isSuccess(h.queries.nodes) ? h.queries.nodes.value : []
     const online = nodes.filter((n) => n.online).length
+    const updatable = updatableNodes(nodes, localId)
+    const updatingAll = h.isRunning(UpdateAllNodes)
     return h.div.class("page").children(
       h.header.class("page-head").children(
         h.div(
@@ -69,8 +112,22 @@ export const MachinesPageNoDeps = Html.component({
             nodes.length === 1 ? " machine online" : " machines online"
           )
         ),
-        h.a.attr("href", AppRoute.print(AppRoute.Add())).class("button", "primary").children("Add machine")
+        h.div.class("actions").children(
+          (updatable.length > 0 || updatingAll) &&
+          h.button.attr("type", "button").class("button").disabled(updatingAll)
+            .attr("title", "Send this plane's node binary to every online machine that runs an older version")
+            .on(
+              "click",
+              MachinesPageMessage.ClickedUpdateAll({
+                nodes: updatable.map(({ hostname, id }) => ({ id, hostname }))
+              })
+            )
+            .children(updatingAll ? "Updating…" : `Update all (${updatable.length})`),
+          h.a.attr("href", AppRoute.print(AppRoute.Add())).class("button", "primary").children("Add machine")
+        )
       ),
+      model.notice !== null && h.p.class("banner", "good").attr("role", "status").children(model.notice),
+      model.error !== null && h.p.class("banner", "danger").attr("role", "alert").children(model.error),
       AsyncResult.match(h.queries.nodes, {
         onInitial: () => h.p.class("muted").children("Loading machines…"),
         onFailure: ({ cause }) => h.p.class("error").attr("role", "alert").children(failureMessage(cause)),
@@ -99,5 +156,7 @@ export const MachinesPageNoDeps = Html.component({
 })
 
 export const MachinesPage = MachinesPageNoDeps.pipe(
-  Component.provide(Layer.mergeAll(ListNodes.layer, GetPlane.layer).pipe(Layer.provide(FleetApi.layerHttp)))
+  Component.provide(
+    Layer.mergeAll(ListNodes.layer, GetPlane.layer, UpdateAllNodes.layer).pipe(Layer.provide(FleetApi.layerHttp))
+  )
 )

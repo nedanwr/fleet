@@ -60,9 +60,34 @@ export const PlaneInfo = Schema.Struct({
   url: Schema.optionalKey(Schema.String),
   mcp_url: Schema.optionalKey(Schema.String),
   version: Schema.String,
-  local_node_id: Schema.optionalKey(Schema.String)
+  local_node_id: Schema.optionalKey(Schema.String),
+  executable: Schema.optionalKey(Schema.String),
+  started_at: Schema.optionalKey(Schema.String)
 })
 export type PlaneInfo = typeof PlaneInfo.Type
+
+// Whether a newer plane release is out, and whether the dashboard can
+// install it (a release build that can restart itself).
+export const PlaneUpdateStatus = Schema.Struct({
+  version: Schema.String,
+  latest: Schema.optionalKey(Schema.String),
+  available: Schema.Boolean,
+  checked_at: Schema.optionalKey(Schema.String),
+  error: Schema.optionalKey(Schema.String),
+  can_update: Schema.Boolean,
+  reason: Schema.optionalKey(Schema.String)
+})
+export type PlaneUpdateStatus = typeof PlaneUpdateStatus.Type
+
+export const PlaneUpdateResult = Schema.Struct({
+  from: Schema.String,
+  to: Schema.optionalKey(Schema.String),
+  trust: Schema.optionalKey(Schema.String),
+  restarting: Schema.Boolean,
+  node: Schema.optionalKey(Schema.String),
+  warning: Schema.optionalKey(Schema.String)
+})
+export type PlaneUpdateResult = typeof PlaneUpdateResult.Type
 
 export const Device = Schema.Struct({
   name: Schema.String,
@@ -152,9 +177,15 @@ export class ApiError extends Schema.TaggedError<ApiError>()("ApiError", {
 export const NodesTag = Query.Tag("nodes")
 export const AuditTag = Query.Tag("audit")
 export const McpTokensTag = Query.Tag("mcp-tokens")
+export const PlaneTag = Query.Tag("plane")
 
 // A node's run identity is fully privileged.
 export const runsAsRoot = (profile: Profile | undefined): boolean => {
   const user = (profile?.run_as ?? "").toLowerCase()
   return user === "root" || user === "system" || user.endsWith("\\system")
 }
+
+// Nodes "Update all" updates: online, behind the plane, and not the plane's
+// own machine (whose node is part of the plane).
+export const updatableNodes = (nodes: ReadonlyArray<NodeStatus>, localId: string | undefined) =>
+  nodes.filter((n) => n.online && n.update_available === true && n.id !== localId)
