@@ -326,3 +326,14 @@ func TestUpdateFromLocalBinary(t *testing.T) {
 		t.Errorf("--release without a manifest: %v", err)
 	}
 }
+
+func TestInstalled(t *testing.T) {
+	skipOnWindows(t)
+	ctx := context.Background()
+	if v := Installed(ctx, installed(t, "v0.2.0"), "v0.1.0"); v != "v0.2.0" {
+		t.Errorf("installed: %q", v)
+	}
+	if v := Installed(ctx, filepath.Join(t.TempDir(), "missing"), "v0.1.0"); v != "v0.1.0" {
+		t.Errorf("fallback: %q", v)
+	}
+}

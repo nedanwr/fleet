@@ -152,18 +152,26 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 	}()
 
 	start := p.now()
-	s, err := selfupdate.Prepare(ctx, selfupdate.Options{Target: p.exe, Current: version.Version, Version: v})
+	// What is installed decides what to replace and what is a downgrade:
+	// the binary may have been replaced since this plane started. From
+	// stays the running version.
+	installed := selfupdate.Installed(ctx, p.exe, version.Version)
+	s, err := selfupdate.Prepare(ctx, selfupdate.Options{Target: p.exe, Current: installed, Version: v})
 	if err == nil {
 		defer s.Close()
 		if s.UpToDate {
 			res.To = s.To
+			// Installed but not yet running: restart on it.
+			if installed != version.Version {
+				done, res.Restarting = true, true
+			}
 			return res, nil
 		}
 		err = s.Install()
 	}
 	entry := store.AuditEntry{At: start, Via: "dashboard", Tool: "plane.update", Hostname: "plane"}
 	if err != nil {
-		entry.Command = "update plane " + version.Version
+		entry.Command = "update plane " + installed
 		if v != "" {
 			entry.Command += " -> " + v
 		}

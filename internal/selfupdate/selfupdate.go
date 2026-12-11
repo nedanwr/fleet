@@ -64,6 +64,17 @@ type Options struct {
 	AllowDowngrade bool
 }
 
+// Installed is the version the binary at target reports, or fallback if
+// it does not say. It can differ from the running plane's version when the
+// binary was replaced without a restart (--no-restart, or a failed one).
+func Installed(ctx context.Context, target, fallback string) string {
+	line, err := release.Probe(ctx, target, PlaneCmd)
+	if f := strings.Fields(line); err == nil && len(f) > 1 {
+		return f[1]
+	}
+	return fallback
+}
+
 // ErrNoKey means this build cannot check release signatures.
 var ErrNoKey = errors.New("this fleet-plane is a development build without the release key, so it cannot check a release's signature")
 

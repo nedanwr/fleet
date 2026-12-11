@@ -186,3 +186,27 @@ func TestUpdatePlaneUnsupported(t *testing.T) {
 		t.Error("no start time")
 	}
 }
+
+// A binary replaced without a restart is what the update compares against,
+// and the plane restarts on it rather than reinstalling it.
+func TestUpdatePlaneAlreadyInstalled(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake binaries are shell scripts")
+	}
+	defer func(v, k string) { version.Version, release.PublicKey = v, k }(version.Version, release.PublicKey)
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
+	version.Version = "v0.1.0"
+	exe := filepath.Join(t.TempDir(), "fleet-plane")
+	os.WriteFile(exe, []byte("#!/bin/sh\necho 'fleet-plane v0.2.0'\n"), 0o755)
+	p, _ := newTestPlane(t, Config{Executable: exe, Restart: func() {}})
+	res, err := p.UpdatePlane(context.Background(), "v0.2.0")
+	if err != nil || res.From != "v0.1.0" || res.To != "v0.2.0" || !res.Restarting {
+		t.Fatalf("update: %+v %v", res, err)
+	}
+	// Downgrades are judged against the installed binary too.
+	p.self.updating = false
+	if _, err := p.UpdatePlane(context.Background(), "v0.1.0"); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Errorf("downgrade: %v", err)
+	}
+}

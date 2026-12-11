@@ -83,13 +83,16 @@ func updatePlane(args []string) error {
 	info, err := ac.Plane(pctx)
 	pcancel()
 	running := err == nil
-	target, current := info.Executable, info.Version
+	target, runningVersion := info.Executable, info.Version
 	if !running || target == "" {
 		if target, err = selfPath(); err != nil {
 			return err
 		}
-		current = version.Version
+		runningVersion = version.Version
 	}
+	// What is installed decides what to replace and what is a downgrade:
+	// the binary may have been replaced since the plane started.
+	current := selfupdate.Installed(ctx, target, runningVersion)
 
 	if *check {
 		latest, err := fetch.LatestPlane(ctx, current)
@@ -126,6 +129,11 @@ func updatePlane(args []string) error {
 			fmt.Fprintf(os.Stderr, "Already on %s; no newer release is out.\n", s.To)
 		} else {
 			fmt.Fprintf(os.Stderr, "Already on %s.\n", s.To)
+		}
+		// Installed but not yet running: restart the plane on it.
+		if running && !*noRestart && runningVersion != current {
+			fmt.Fprintf(os.Stderr, "The running plane is still on %s.\n", runningVersion)
+			return restartRunning(ac, info.StartedAt)
 		}
 		return nil
 	}
