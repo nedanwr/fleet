@@ -75,7 +75,9 @@ main() {
 # binaries. Pre-releases count only if $2 is set (FLEET_PRERELEASE=1), or
 # while no full release has the asset.
 pick_release() {
-	tr ',{}[]' '\n\n\n\n\n' | awk -v want="$1" -v pre="$2" '
+	# Each listed character becomes a newline; the repeats are deliberate.
+	# shellcheck disable=SC2020
+	tr ',{}[]''\n\n\n\n\n' | awk -v want="$1" -v pre="$2" '
 		/"tag_name"[[:space:]]*:/ {
 			tag = $0; sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", tag); sub(/".*/, "", tag)
 			ispre = (tag ~ /-/); done = 0; next
