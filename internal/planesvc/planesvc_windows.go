@@ -139,7 +139,7 @@ func query() (Status, error) {
 	}
 	tn := taskName(u.Uid)
 	st := Status{Path: "Task Scheduler " + tn}
-	out, err := run("schtasks", "/Query", "/TN", tn, "/FO", "CSV", "/NH")
+	out, err := run("schtasks", "/Query", "/TN", tn, "/FO", "CSV", "/NH", "/V")
 	if err != nil {
 		if taskMissing(out) {
 			return st, nil
@@ -151,11 +151,24 @@ func query() (Status, error) {
 		return st, err
 	}
 	st.Installed = true
-	// "TaskName","Next Run Time","Status"
-	rec, err := csv.NewReader(strings.NewReader(out)).Read()
-	if err == nil && len(rec) >= 3 {
-		st.Detail = strings.ToLower(rec[2])
-		st.Running = rec[2] == "Running"
-	}
+	st.Running, st.Detail = parseQuery(out)
 	return st, nil
+}
+
+// schedTaskRunning is SCHED_S_TASK_RUNNING, the Last Result of a task with
+// an instance running.
+const schedTaskRunning = "267009" // 0x41301
+
+// parseQuery reads the task's state from 'schtasks /Query /FO CSV /NH /V'.
+// The Status column is localized, so it is only shown; whether the task is
+// running comes from the numeric Last Result. The verbose output has a row
+// per trigger, all with the same task state, so the first row is enough.
+func parseQuery(out string) (running bool, detail string) {
+	// "HostName","TaskName","Next Run Time","Status","Logon Mode",
+	// "Last Run Time","Last Result",...
+	rec, err := csv.NewReader(strings.NewReader(out)).Read()
+	if err != nil || len(rec) < 7 {
+		return false, ""
+	}
+	return strings.TrimSpace(rec[6]) == schedTaskRunning, strings.ToLower(rec[3])
 }
