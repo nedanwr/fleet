@@ -3,6 +3,8 @@ package fleetcmd
 import (
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -47,6 +49,14 @@ func TestRouting(t *testing.T) {
 		{Plane, true, "version", call{"version", "-", 0}, ""},
 		{Node, true, "status", call{"-", "-", 2}, "did you mean 'fleet node status'"},
 		{Plane, true, "__env-dump /tmp/x", call{"__env-dump /tmp/x", "-", 0}, ""},
+		// Updating nodes goes through the plane, even typed as 'fleet node';
+		// installing a node binary here stays with the node binary.
+		{Plane, true, "node update web-1 db", call{"__update-nodes web-1 db", "-", 0}, ""},
+		{Plane, true, "node update --all", call{"__update-nodes --all", "-", 0}, ""},
+		{Plane, false, "node update --state /s --all", call{"__update-nodes --state /s --all", "-", 0}, ""},
+		{Plane, true, "node update --binary ./fleet-node", call{"-", "node:update --binary ./fleet-node", 0}, ""},
+		{Plane, true, "node update ./fleet-node", call{"-", "node:update ./fleet-node", 0}, ""},
+		{Node, true, "node update web-1", call{"update web-1", "-", 0}, ""},
 		// By its own name: as before, and a role prefix is accepted.
 		{Node, false, "status", call{"status", "-", 0}, ""},
 		{Node, false, "", call{"", "-", 0}, ""},
@@ -69,6 +79,40 @@ func TestRouting(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), c.out) {
 			t.Errorf("%s asFleet=%v %q: output %q lacks %q", c.self, c.asFleet, c.args, out.String(), c.out)
+		}
+	}
+}
+
+func TestUpdatesNodes(t *testing.T) {
+	dir := t.TempDir()
+	file := "fleet-node-test-binary"
+	os.WriteFile(filepath.Join(dir, file), []byte("x"), 0o755)
+	wd, _ := os.Getwd()
+	os.Chdir(dir)
+	defer os.Chdir(wd)
+	for args, want := range map[string]bool{
+		"web-1":                     true,
+		"web-1 db-2":                true,
+		"--all":                     true,
+		"-all":                      true,
+		"--state /tmp/plane --all":  true,
+		"--state=/tmp/plane web-1":  true,
+		"--state /tmp/plane web-1":  true,
+		"-- web-1":                  true,
+		"--binary fleet-node":       false,
+		"--binary=./fleet-node":     false,
+		"--allow-unsigned web-1":    false,
+		"--release /r ./fleet-node": false,
+		"./fleet-node":              false,
+		"/usr/local/bin/fleet-node": false,
+		`C:\fleet\fleet-node.exe`:   false,
+		file:                        false, // an existing file here
+		"":                          false,
+		"-h":                        false,
+		"--state /tmp/plane":        false,
+	} {
+		if got := UpdatesNodes(strings.Fields(args)); got != want {
+			t.Errorf("UpdatesNodes(%q) = %v, want %v", args, got, want)
 		}
 	}
 }

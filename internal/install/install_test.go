@@ -164,6 +164,50 @@ func TestBinary(t *testing.T) {
 	}
 }
 
+// The Windows path: the running binary is renamed aside, not replaced, and
+// a second update while the first aside copy still runs picks a new name.
+func TestBinaryMoveAside(t *testing.T) {
+	defer func(v bool) { moveAsideFirst = v }(moveAsideFirst)
+	moveAsideFirst = true
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "fleet-plane")
+	src := filepath.Join(dir, "new")
+	os.WriteFile(dst, []byte("v1"), 0o755)
+	os.WriteFile(src, []byte("v2"), 0o755)
+	if _, err := Binary(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(dst + ".old"); string(b) != "v1" {
+		t.Fatalf("aside copy holds %q", b)
+	}
+	// Stand in for a still-running dst.old: a non-empty directory cannot
+	// be removed either.
+	os.Remove(dst + ".old")
+	os.MkdirAll(filepath.Join(dst+".old", "busy"), 0o755)
+	os.WriteFile(src, []byte("v3"), 0o755)
+	if _, err := Binary(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "v3" {
+		t.Fatalf("installed %q", b)
+	}
+	aside, _ := filepath.Glob(dst + ".old-*")
+	if len(aside) != 1 {
+		t.Fatalf("aside copies: %v", aside)
+	}
+	if b, _ := os.ReadFile(aside[0]); string(b) != "v2" {
+		t.Fatalf("second aside copy holds %q", b)
+	}
+	os.RemoveAll(dst + ".old")
+	RemoveAside(dst)
+	if left, _ := filepath.Glob(dst + ".old*"); len(left) != 0 {
+		t.Errorf("RemoveAside left %v", left)
+	}
+	if _, err := os.Stat(dst); err != nil {
+		t.Errorf("RemoveAside removed the binary: %v", err)
+	}
+}
+
 func TestLink(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("creating symlinks needs a privilege test runners may lack")

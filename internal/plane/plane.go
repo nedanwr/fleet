@@ -72,6 +72,13 @@ type Config struct {
 	// Devices lists tailnet devices to offer as push install targets.
 	// Optional.
 	Devices func(context.Context) ([]Device, error)
+	// Executable is the plane's own binary (absolute, symlinks resolved),
+	// which UpdatePlane replaces. Empty disables updating the plane through
+	// the admin API.
+	Executable string
+	// Restart, if set, restarts the plane process on Executable. Serve
+	// sets it.
+	Restart func()
 }
 
 // Plane serves the node gateway.
@@ -95,6 +102,10 @@ type Plane struct {
 	devices   func(context.Context) ([]Device, error)
 	installs  installJobs
 	local     localNode
+	exe       string
+	restart   func()
+	self      selfUpdater
+	started   time.Time
 
 	mu        sync.Mutex
 	sessions  map[string]*session
@@ -118,6 +129,8 @@ func New(cfg Config) *Plane {
 		binaries:  cfg.Binaries,
 		ssh:       cfg.SSH,
 		devices:   cfg.Devices,
+		exe:       cfg.Executable,
+		restart:   cfg.Restart,
 		sessions:  make(map[string]*session),
 	}
 	if len(p.binaries.Dirs) == 0 {
@@ -143,6 +156,7 @@ func New(cfg Config) *Plane {
 	if p.now == nil {
 		p.now = time.Now
 	}
+	p.started = p.now()
 	return p
 }
 

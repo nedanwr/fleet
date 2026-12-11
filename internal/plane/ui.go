@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/nedanwr/fleet/internal/version"
 )
@@ -27,11 +28,17 @@ type PlaneInfo struct {
 	MCPURL      string `json:"mcp_url,omitempty"` // for remote agents, with a token
 	Version     string `json:"version"`
 	LocalNodeID string `json:"local_node_id,omitempty"`
+	// Executable is the binary the plane runs, which 'fleet plane update'
+	// replaces.
+	Executable string `json:"executable,omitempty"`
+	// StartedAt is when this plane process started.
+	StartedAt time.Time `json:"started_at"`
 }
 
 // Info describes the plane.
 func (p *Plane) Info() PlaneInfo {
-	info := PlaneInfo{ID: p.id, URL: p.url, Version: version.Version, LocalNodeID: p.LocalNodeID()}
+	info := PlaneInfo{ID: p.id, URL: p.url, Version: version.Version, LocalNodeID: p.LocalNodeID(), Executable: p.exe,
+		StartedAt: p.started}
 	if p.url != "" {
 		info.MCPURL = p.url + MCPPath
 	}

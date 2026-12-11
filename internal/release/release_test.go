@@ -1,10 +1,13 @@
 package release
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -96,5 +99,77 @@ func TestCompare(t *testing.T) {
 		if _, ok := Compare(bad, "v0.1.0"); ok {
 			t.Errorf("Compare accepted %q", bad)
 		}
+	}
+}
+
+func TestCheckUpdate(t *testing.T) {
+	dir := t.TempDir()
+	asset := AssetName("fleet-plane", "darwin", "arm64")
+	os.WriteFile(filepath.Join(dir, asset), []byte("plane v0.2.0"), 0o755)
+	manifest, _, _ := Build(dir, "v0.2.0", []string{asset})
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	sig := Sign(key, manifest)
+	f, _ := HashFile(filepath.Join(dir, asset))
+
+	if m, err := CheckUpdate(pub, manifest, sig, asset, f, "v0.1.0", false); err != nil || m.Version != "v0.2.0" {
+		t.Fatalf("upgrade: %v, %v", m, err)
+	}
+	if _, err := CheckUpdate(pub, manifest, sig, asset, f, "dev", false); err != nil {
+		t.Errorf("from a development build: %v", err)
+	}
+	var de *DowngradeError
+	if _, err := CheckUpdate(pub, manifest, sig, asset, f, "v0.3.0-beta.1", false); !errors.As(err, &de) || de.To != "v0.2.0" {
+		t.Errorf("downgrade: %v", err)
+	}
+	if _, err := CheckUpdate(pub, manifest, sig, asset, f, "v0.3.0", true); err != nil {
+		t.Errorf("allowed downgrade: %v", err)
+	}
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	if _, err := CheckUpdate(other, manifest, sig, asset, f, "v0.1.0", false); err == nil {
+		t.Error("accepted a manifest signed by another key")
+	}
+	if _, err := CheckUpdate(pub, manifest, sig, AssetName("fleet-node", "darwin", "arm64"), f, "v0.1.0", false); err == nil {
+		t.Error("accepted an asset the manifest does not list")
+	}
+	g := f
+	g.SHA256 = strings.Repeat("0", 64)
+	if _, err := CheckUpdate(pub, manifest, sig, asset, g, "v0.1.0", false); err == nil {
+		t.Error("accepted a file with another hash")
+	}
+}
+
+func TestPrerelease(t *testing.T) {
+	for v, want := range map[string][2]bool{
+		"v1.2.0":            {false, true},
+		"v1.2.0-beta.1":     {true, true},
+		"dev":               {false, false},
+		"v1.2.0-3-gabcdef1": {false, false},
+	} {
+		if pre, ok := Prerelease(v); pre != want[0] || ok != want[1] {
+			t.Errorf("Prerelease(%q) = %v, %v; want %v", v, pre, ok, want)
+		}
+	}
+}
+
+func TestProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script")
+	}
+	dir := t.TempDir()
+	script := func(name, out string) string {
+		p := filepath.Join(dir, name)
+		os.WriteFile(p, []byte("#!/bin/sh\necho '"+out+"'\n"), 0o755)
+		return p
+	}
+	if line, err := Probe(context.Background(), script("plane", "fleet-plane v0.2.0 (commit abc), ui embedded"), "fleet-plane"); err != nil ||
+		line != "fleet-plane v0.2.0 (commit abc), ui embedded" {
+		t.Errorf("probe: %q, %v", line, err)
+	}
+	if _, err := Probe(context.Background(), script("node", "fleet-node v0.2.0"), "fleet-plane"); err == nil {
+		t.Error("a node binary passed as the plane")
+	}
+	os.WriteFile(filepath.Join(dir, "junk"), []byte("\x7fELF garbage"), 0o755)
+	if _, err := Probe(context.Background(), filepath.Join(dir, "junk"), "fleet-plane"); err == nil {
+		t.Error("a binary that does not run passed")
 	}
 }

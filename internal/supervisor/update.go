@@ -1,13 +1,11 @@
 package supervisor
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -133,7 +131,7 @@ func (s *Supervisor) update(ctx context.Context, call *ipc.Call, req NodeUpdate)
 		s.log().Warn("update refused", "err", err, "peer", call.Peer)
 		return nil, err
 	}
-	if err := probe(ctx, staged); err != nil {
+	if _, err := release.Probe(ctx, staged, "fleet-node"); err != nil {
 		return nil, proto.Errorf(proto.CodeBadRequest, "the new binary does not run on this machine: %v", err)
 	}
 	dst, err := s.binary()
@@ -161,18 +159,14 @@ func (s *Supervisor) trustUpdate(req *NodeUpdate, f release.File, admin bool) (t
 		return "", "", err
 	}
 	if key != nil && len(req.Request.Manifest) > 0 {
-		m, err := release.Verify(key, req.Request.Manifest, req.Request.ManifestSig)
+		// An admin on the node may downgrade; the plane may not.
+		m, err := release.CheckUpdate(key, req.Request.Manifest, req.Request.ManifestSig,
+			release.AssetName("fleet-node", runtime.GOOS, runtime.GOARCH), f, version.Version, admin)
 		if err != nil {
 			return "", "", proto.Errorf(proto.CodeDenied, "%v", err)
 		}
 		if u.Version != "" && u.Version != m.Version {
 			return "", "", proto.Errorf(proto.CodeBadRequest, "the plane signed version %s but the release is %s", u.Version, m.Version)
-		}
-		if err := m.Check(release.AssetName("fleet-node", runtime.GOOS, runtime.GOARCH), f); err != nil {
-			return "", "", proto.Errorf(proto.CodeDenied, "%v", err)
-		}
-		if c, ok := release.Compare(m.Version, version.Version); ok && c < 0 && !admin {
-			return "", "", proto.Errorf(proto.CodeDenied, "refusing to downgrade from %s to %s", version.Version, m.Version)
 		}
 		return TrustRelease, m.Version, nil
 	}
@@ -191,7 +185,7 @@ func (s *Supervisor) trustUpdate(req *NodeUpdate, f release.File, admin bool) (t
 	}
 	return "", "", proto.Errorf(proto.CodeDenied,
 		"%s, and elevation on this node is %s, so the plane may not install unsigned binaries; "+
-			"set elevation to always, or update from the node with 'fleet node update'", why, s.settings().Elevation)
+			"set elevation to always, or install it on the node with 'fleet node update --binary'", why, s.settings().Elevation)
 }
 
 // stage copies the binary at path into the state directory, where only the
@@ -233,23 +227,6 @@ func (s *Supervisor) stage(path string, size int64) (string, release.File, error
 		return staged, release.File{}, proto.Errorf(proto.CodeBadRequest, "the staged binary is larger than %d bytes", limit)
 	}
 	return staged, f, nil
-}
-
-// probe runs the new binary's version command, so a binary for the wrong
-// platform, or a truncated one, is never installed.
-func probe(ctx context.Context, path string) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	var out bytes.Buffer
-	cmd := exec.CommandContext(ctx, path, "version")
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Run(); err != nil {
-		return err
-	}
-	if !strings.HasPrefix(out.String(), "fleet-node ") {
-		return errors.New("it is not fleet-node")
-	}
-	return nil
 }
 
 // binary is the installed binary node.update replaces.

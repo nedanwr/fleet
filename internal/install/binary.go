@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"time"
 )
 
 // SystemBinary is where the node binary is installed, so the service keeps
@@ -27,7 +29,7 @@ func SystemBinary() string {
 // reports false if src already is dst. The copy is written beside dst and
 // renamed into place, so a running copy of the old binary is unaffected;
 // on Windows, which cannot replace a running executable, the old one is
-// moved aside first.
+// moved aside first (see RemoveAside), and put back if the rename fails.
 func Binary(src, dst string) (bool, error) {
 	if same(src, dst) {
 		return false, nil
@@ -54,19 +56,61 @@ func Binary(src, dst string) (bool, error) {
 		os.Remove(tmp)
 		return false, err
 	}
-	if runtime.GOOS == "windows" {
-		old := dst + ".old"
-		os.Remove(old) //nolint:errcheck // left by an earlier upgrade, or absent
-		if err := os.Rename(dst, old); err != nil && !errors.Is(err, os.ErrNotExist) {
+	var old string
+	if moveAsideFirst {
+		if old, err = moveAside(dst); err != nil {
 			os.Remove(tmp)
-			return false, fmt.Errorf("moving the old binary aside: %w", err)
+			return false, err
 		}
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)
+		if old != "" {
+			os.Rename(old, dst) //nolint:errcheck // best effort: put the old binary back
+		}
 		return false, err
 	}
 	return true, nil
+}
+
+// moveAsideFirst is set where a running executable cannot be replaced, only
+// renamed: Windows. A variable so tests cover it everywhere.
+var moveAsideFirst = runtime.GOOS == "windows"
+
+// moveAside renames dst out of the way, to dst.old, or to dst.old-<n> while
+// an earlier dst.old is still running and so cannot be deleted (a process
+// that updated itself twice). It returns "" if there is no dst.
+func moveAside(dst string) (string, error) {
+	old := dst + ".old"
+	if err := os.Remove(old); err != nil && !errors.Is(err, os.ErrNotExist) {
+		old = fmt.Sprintf("%s.old-%d", dst, time.Now().UnixNano())
+	}
+	if err := os.Rename(dst, old); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("moving the old binary aside: %w", err)
+	}
+	return old, nil
+}
+
+// RemoveAside deletes the copies Binary moved aside next to dst, once
+// nothing runs them any more. Ones still running are left for next time.
+func RemoveAside(dst string) {
+	old, _ := filepath.Glob(globEscape(dst) + ".old*")
+	for _, p := range old {
+		if p == dst+".old" || strings.HasPrefix(p, dst+".old-") {
+			os.Remove(p) //nolint:errcheck // may still be running
+		}
+	}
+}
+
+func globEscape(s string) string {
+	if runtime.GOOS == "windows" {
+		// Backslash is the path separator there, not an escape.
+		return strings.NewReplacer("*", "[*]", "?", "[?]", "[", "[[]").Replace(s)
+	}
+	return strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`, "[", `\[`).Replace(s)
 }
 
 func same(a, b string) bool {

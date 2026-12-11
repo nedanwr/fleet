@@ -12,6 +12,7 @@ import (
 	"strings"
 	"text/template"
 
+	"github.com/nedanwr/fleet/internal/release"
 	"github.com/nedanwr/fleet/internal/version"
 )
 
@@ -82,6 +83,9 @@ func (b Binaries) Find(goos, goarch string) (string, error) {
 		dirs = append(slices.Clip(dirs), b.Cache)
 	}
 	for _, d := range dirs {
+		if b.staleCache(d) {
+			continue
+		}
 		for _, n := range names {
 			p := filepath.Join(d, n)
 			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
@@ -90,6 +94,22 @@ func (b Binaries) Find(goos, goarch string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("no fleet-node binary for %s/%s; build it with 'make build-all' and start the plane with --node-binaries <dir>", goos, goarch)
+}
+
+// staleCache reports whether dir is the release cache and holds another
+// release than this plane's, as it does after the plane is updated: the
+// plane then fetches its own release's node binaries again rather than
+// hand out old ones.
+func (b Binaries) staleCache(dir string) bool {
+	if b.Cache == "" || filepath.Clean(dir) != filepath.Clean(b.Cache) || !releaseTag.MatchString(version.Version) {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(dir, release.ManifestName))
+	if err != nil {
+		return false // binaries put there by hand
+	}
+	m, err := release.Parse(data)
+	return err == nil && m.Version != version.Version
 }
 
 func (p *Plane) handleDownload(w http.ResponseWriter, r *http.Request) {

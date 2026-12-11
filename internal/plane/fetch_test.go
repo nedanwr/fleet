@@ -13,12 +13,13 @@ import (
 	"testing"
 
 	"github.com/nedanwr/fleet/internal/release"
+	"github.com/nedanwr/fleet/internal/release/fetch"
 	"github.com/nedanwr/fleet/internal/version"
 )
 
 func TestFetchRelease(t *testing.T) {
 	pub, key, _ := ed25519.GenerateKey(rand.Reader)
-	defer func(k, v, b string) { release.PublicKey, version.Version, releaseBase = k, v, b }(release.PublicKey, version.Version, releaseBase)
+	defer func(k, v, b string) { release.PublicKey, version.Version, fetch.DownloadBase = k, v, b }(release.PublicKey, version.Version, fetch.DownloadBase)
 
 	assets := t.TempDir()
 	asset := release.AssetName("fleet-node", "linux", "arm64")
@@ -28,7 +29,7 @@ func TestFetchRelease(t *testing.T) {
 	os.WriteFile(filepath.Join(assets, release.SigName), release.Sign(key, manifest), 0o644)
 	srv := httptest.NewServer(http.StripPrefix("/v0.3.0", http.FileServer(http.Dir(assets))))
 	defer srv.Close()
-	releaseBase = srv.URL + "/"
+	fetch.DownloadBase = srv.URL + "/"
 
 	b := Binaries{Cache: filepath.Join(t.TempDir(), "bin")}
 	ctx := context.Background()
@@ -44,6 +45,14 @@ func TestFetchRelease(t *testing.T) {
 	if err != nil || nb.Version != "v0.3.0" || !strings.HasPrefix(nb.Path, b.Cache) {
 		t.Fatalf("cached binary: %+v, %v", nb, err)
 	}
+
+	// Once the plane runs a newer release, the cached binaries of the old
+	// one are not handed out.
+	version.Version = "v0.4.0"
+	if _, err := b.Find("linux", "arm64"); err == nil {
+		t.Fatal("found the previous release's cached binary")
+	}
+	version.Version = "v0.3.0"
 
 	// Signed by another key: nothing is kept.
 	other, _, _ := ed25519.GenerateKey(rand.Reader)

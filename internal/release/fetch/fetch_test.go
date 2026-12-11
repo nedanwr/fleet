@@ -1,0 +1,93 @@
+package fetch
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/nedanwr/fleet/internal/release"
+)
+
+func TestPickLatest(t *testing.T) {
+	list := []ghRelease{
+		{Tag: "v0.3.0-beta.2", Prerelease: true},
+		{Tag: "v0.4.0", Draft: true},
+		{Tag: "v0.2.1"},
+		{Tag: "v0.10.0-rc.1"}, // a pre-release by its tag alone
+		{Tag: "nightly"},
+		{Tag: "v0.2.0"},
+	}
+	for current, want := range map[string]string{
+		"v0.2.0":        "v0.2.1",       // a full release is offered full releases
+		"v0.2.0-beta.1": "v0.10.0-rc.1", // a pre-release is offered pre-releases too
+		"dev":           "v0.10.0-rc.1", // so is a development build
+		"v0.9.0":        "v0.2.1",       // the newest; deciding on a downgrade is the caller's
+	} {
+		if got := pickLatest(list, current); got != want {
+			t.Errorf("pickLatest(%s) = %q, want %q", current, got, want)
+		}
+	}
+	// Only pre-releases published: offered even to a full release.
+	if got := pickLatest([]ghRelease{{Tag: "v0.1.0-beta.1", Prerelease: true}}, "v0.0.9"); got != "v0.1.0-beta.1" {
+		t.Errorf("pre-releases only: %q", got)
+	}
+	if got := pickLatest(nil, "v1.0.0"); got != "" {
+		t.Errorf("no releases: %q", got)
+	}
+}
+
+func TestLatestAndManifest(t *testing.T) {
+	dir := t.TempDir()
+	rel := filepath.Join(dir, "v0.2.0")
+	os.MkdirAll(rel, 0o755)
+	asset := release.AssetName("fleet-plane", "linux", "amd64")
+	os.WriteFile(filepath.Join(rel, asset), []byte("plane"), 0o755)
+	manifest, _, _ := release.Build(rel, "v0.2.0", []string{asset})
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	os.WriteFile(filepath.Join(rel, release.ManifestName), manifest, 0o644)
+	os.WriteFile(filepath.Join(rel, release.SigName), release.Sign(key, manifest), 0o644)
+	// A release whose manifest claims another version.
+	os.MkdirAll(filepath.Join(dir, "v0.2.1"), 0o755)
+	os.WriteFile(filepath.Join(dir, "v0.2.1", release.ManifestName), manifest, 0o644)
+	os.WriteFile(filepath.Join(dir, "v0.2.1", release.SigName), release.Sign(key, manifest), 0o644)
+
+	mux := http.NewServeMux()
+	mux.Handle("/dl/", http.StripPrefix("/dl/", http.FileServer(http.Dir(dir))))
+	mux.HandleFunc("/releases", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != "fleet-updater" {
+			t.Errorf("User-Agent = %q", r.Header.Get("User-Agent"))
+		}
+		w.Write([]byte(`[{"tag_name":"v0.2.0"},{"tag_name":"v0.1.0"}]`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	defer func(a, b string) { DownloadBase, ReleasesAPI = a, b }(DownloadBase, ReleasesAPI)
+	DownloadBase, ReleasesAPI = srv.URL+"/dl/", srv.URL+"/releases"
+	ctx := context.Background()
+
+	if v, err := Latest(ctx, "v0.1.0"); err != nil || v != "v0.2.0" {
+		t.Fatalf("Latest = %q, %v", v, err)
+	}
+	m, _, _, err := FetchManifest(ctx, "v0.2.0", pub)
+	if err != nil || m.Version != "v0.2.0" {
+		t.Fatalf("FetchManifest: %v, %v", m, err)
+	}
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	if _, _, _, err := FetchManifest(ctx, "v0.2.0", other); err == nil {
+		t.Error("accepted a manifest signed by another key")
+	}
+	if _, _, _, err := FetchManifest(ctx, "v0.2.1", pub); err == nil {
+		t.Error("accepted another release's manifest")
+	}
+	if _, _, _, err := FetchManifest(ctx, "../v0.2.0", pub); err == nil {
+		t.Error("accepted a version with a path in it")
+	}
+	if _, err := Download(ctx, "v0.2.0", asset, 2); err == nil {
+		t.Error("Download ignored its size limit")
+	}
+}

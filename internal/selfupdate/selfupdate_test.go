@@ -1,0 +1,268 @@
+package selfupdate
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/nedanwr/fleet/internal/release"
+	"github.com/nedanwr/fleet/internal/release/fetch"
+)
+
+// fakeBinary is a shell script that answers 'version' like cmd at version v.
+func fakeBinary(cmd, v string) []byte {
+	return []byte("#!/bin/sh\necho '" + cmd + " " + v + " (commit test)'\n")
+}
+
+// fakeRelease serves releases at their versions, signed by key, and points
+// the fetch package at them.
+type fakeRelease struct {
+	dir string
+	key ed25519.PrivateKey
+}
+
+func newFakeRelease(t *testing.T, key ed25519.PrivateKey, latest string) *fakeRelease {
+	t.Helper()
+	r := &fakeRelease{dir: t.TempDir(), key: key}
+	mux := http.NewServeMux()
+	mux.Handle("/dl/", http.StripPrefix("/dl/", http.FileServer(http.Dir(r.dir))))
+	mux.HandleFunc("/releases", func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`[{"tag_name":"` + latest + `"}]`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	base, api := fetch.DownloadBase, fetch.ReleasesAPI
+	t.Cleanup(func() { fetch.DownloadBase, fetch.ReleasesAPI = base, api })
+	fetch.DownloadBase, fetch.ReleasesAPI = srv.URL+"/dl/", srv.URL+"/releases"
+	return r
+}
+
+// publish writes release v with these binaries (by command) for this
+// platform, and returns its directory.
+func (r *fakeRelease) publish(t *testing.T, v string, bins map[string][]byte) string {
+	t.Helper()
+	dir := filepath.Join(r.dir, v)
+	os.MkdirAll(dir, 0o755)
+	var names []string
+	for cmd, data := range bins {
+		name := release.AssetName(cmd, runtime.GOOS, runtime.GOARCH)
+		os.WriteFile(filepath.Join(dir, name), data, 0o755)
+		names = append(names, name)
+	}
+	manifest, _, err := release.Build(dir, v, names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
+	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(r.key, manifest), 0o644)
+	return dir
+}
+
+func setKey(t *testing.T, pub ed25519.PublicKey) {
+	t.Helper()
+	old := release.PublicKey
+	t.Cleanup(func() { release.PublicKey = old })
+	release.PublicKey = ""
+	if pub != nil {
+		release.PublicKey = base64.StdEncoding.EncodeToString(pub)
+	}
+}
+
+func skipOnWindows(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake binaries are shell scripts")
+	}
+}
+
+// installed is a plane binary at v in its own directory, as Target.
+func installed(t *testing.T, v string) string {
+	target := filepath.Join(t.TempDir(), "fleet-plane")
+	os.WriteFile(target, fakeBinary(PlaneCmd, v), 0o755)
+	return target
+}
+
+func read(t *testing.T, path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestUpdateFromRelease(t *testing.T) {
+	skipOnWindows(t)
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	setKey(t, pub)
+	r := newFakeRelease(t, key, "v0.2.0")
+	newPlane, newNode := fakeBinary(PlaneCmd, "v0.2.0"), fakeBinary(NodeCmd, "v0.2.0")
+	r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: newPlane, NodeCmd: newNode})
+	target := installed(t, "v0.1.0")
+	sibling := filepath.Join(filepath.Dir(target), "fleet-node")
+	os.WriteFile(sibling, fakeBinary(NodeCmd, "v0.1.0"), 0o755)
+	ctx := context.Background()
+
+	s, err := Prepare(ctx, Options{Target: target, Current: "v0.1.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.UpToDate || s.To != "v0.2.0" || s.Trust != TrustRelease || s.Describe() != "v0.1.0 -> v0.2.0 (release)" {
+		t.Fatalf("staged %+v", s)
+	}
+	if read(t, target) == string(newPlane) {
+		t.Fatal("Prepare replaced the binary")
+	}
+	if err := s.Install(); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, target) != string(newPlane) {
+		t.Error("the plane binary was not replaced")
+	}
+	if path, err := s.UpdateSibling(ctx); err != nil || path != sibling || read(t, sibling) != string(newNode) {
+		t.Errorf("sibling %s: %v", path, err)
+	}
+	s.Close()
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(target), ".fleet-plane-update-*")); len(left) != 0 {
+		t.Errorf("staging left behind: %v", left)
+	}
+
+	// Already there, or newer than the newest release: nothing to do.
+	for _, cur := range []string{"v0.2.0", "v0.3.0-beta.1"} {
+		s, err = Prepare(ctx, Options{Target: target, Current: cur})
+		if err != nil || !s.UpToDate || s.To != cur {
+			t.Fatalf("up to date at %s: %+v, %v", cur, s, err)
+		}
+	}
+	// No sibling: said so.
+	os.Remove(sibling)
+	s, _ = Prepare(ctx, Options{Target: target, Current: "v0.1.0", Version: "v0.2.0"})
+	defer s.Close()
+	if _, err := s.UpdateSibling(ctx); !errors.Is(err, ErrNoSibling) {
+		t.Errorf("missing sibling: %v", err)
+	}
+}
+
+func TestUpdateRefusals(t *testing.T) {
+	skipOnWindows(t)
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	setKey(t, pub)
+	r := newFakeRelease(t, key, "v0.2.0")
+	r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.2.0")})
+	r.publish(t, "v0.1.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.1.0")})
+	// A release whose plane binary is not the plane.
+	r.publish(t, "v0.3.0", map[string][]byte{PlaneCmd: fakeBinary(NodeCmd, "v0.3.0")})
+	ctx := context.Background()
+
+	check := func(name string, o Options, want string) {
+		t.Helper()
+		before := read(t, o.Target)
+		s, err := Prepare(ctx, o)
+		if err == nil {
+			s.Close()
+			t.Errorf("%s: accepted", name)
+			return
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v; want %q", name, err, want)
+		}
+		if read(t, o.Target) != before {
+			t.Errorf("%s: the binary changed", name)
+		}
+	}
+	check("downgrade", Options{Target: installed(t, "v0.2.0"), Current: "v0.2.0", Version: "v0.1.0"}, "refusing to downgrade")
+	check("missing release", Options{Target: installed(t, "v0.1.0"), Current: "v0.1.0", Version: "v9.9.9"}, "404")
+	check("wrong program", Options{Target: installed(t, "v0.1.0"), Current: "v0.1.0", Version: "v0.3.0"}, "it is not fleet-plane")
+
+	// Tampered: the binary differs from the signed manifest.
+	os.WriteFile(filepath.Join(r.dir, "v0.2.0", release.AssetName(PlaneCmd, runtime.GOOS, runtime.GOARCH)),
+		fakeBinary(PlaneCmd, "v0.2.0-evil"), 0o755)
+	check("tampered", Options{Target: installed(t, "v0.1.0"), Current: "v0.1.0"}, "does not match")
+
+	// Signed by another key.
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	setKey(t, other)
+	check("other key", Options{Target: installed(t, "v0.0.1"), Current: "v0.0.1", Version: "v0.1.0"}, "signature")
+
+	// Allowed downgrade goes through, signed by the right key.
+	setKey(t, pub)
+	s, err := Prepare(ctx, Options{Target: installed(t, "v0.2.0"), Current: "v0.2.0", Version: "v0.1.0", AllowDowngrade: true})
+	if err != nil || s.To != "v0.1.0" {
+		t.Errorf("allowed downgrade: %+v, %v", s, err)
+	}
+	s.Close()
+}
+
+func TestUpdateWithoutKey(t *testing.T) {
+	skipOnWindows(t)
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	setKey(t, nil)
+	r := newFakeRelease(t, key, "v0.2.0")
+	r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.2.0")})
+	target := installed(t, "dev")
+	ctx := context.Background()
+	if _, err := Prepare(ctx, Options{Target: target, Current: "dev"}); !errors.Is(err, ErrNoKey) {
+		t.Fatalf("development build fetched a release: %v", err)
+	}
+	s, err := Prepare(ctx, Options{Target: target, Current: "dev", AllowUnsigned: true})
+	if err != nil || s.Trust != TrustUnverified || s.To != "v0.2.0" {
+		t.Fatalf("unverified: %+v, %v", s, err)
+	}
+	defer s.Close()
+	if err := s.Install(); err != nil || read(t, target) != string(fakeBinary(PlaneCmd, "v0.2.0")) {
+		t.Errorf("install: %v", err)
+	}
+}
+
+func TestUpdateFromLocalBinary(t *testing.T) {
+	skipOnWindows(t)
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	setKey(t, pub)
+	ctx := context.Background()
+	build := filepath.Join(t.TempDir(), "fleet-plane")
+	os.WriteFile(build, fakeBinary(PlaneCmd, "v0.3.0-dev"), 0o755)
+
+	target := installed(t, "v0.2.0")
+	if _, err := Prepare(ctx, Options{Target: target, Current: "v0.2.0", Binary: build}); err == nil ||
+		!strings.Contains(err.Error(), "--allow-unsigned") {
+		t.Fatalf("unsigned local build without --allow-unsigned: %v", err)
+	}
+	s, err := Prepare(ctx, Options{Target: target, Current: "v0.2.0", Binary: build, AllowUnsigned: true})
+	if err != nil || s.Trust != TrustUnsigned || s.To != "v0.3.0-dev" {
+		t.Fatalf("unsigned: %+v, %v", s, err)
+	}
+	if err := s.Install(); err != nil || read(t, target) != read(t, build) {
+		t.Errorf("install: %v", err)
+	}
+	s.Close()
+	if _, err := s.UpdateSibling(ctx); err == nil {
+		t.Error("a local build updated the node binary")
+	}
+
+	// A local copy of a signed release is checked like a download, and
+	// --allow-unsigned does not excuse a bad one.
+	r := &fakeRelease{dir: t.TempDir(), key: key}
+	dir := r.publish(t, "v0.4.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.4.0")})
+	asset := filepath.Join(dir, release.AssetName(PlaneCmd, runtime.GOOS, runtime.GOARCH))
+	s, err = Prepare(ctx, Options{Target: target, Current: "v0.3.0", Binary: asset})
+	if err != nil || s.Trust != TrustRelease || s.To != "v0.4.0" {
+		t.Fatalf("signed local release: %+v, %v", s, err)
+	}
+	s.Close()
+	os.WriteFile(asset, fakeBinary(PlaneCmd, "v0.4.0-evil"), 0o755)
+	if _, err := Prepare(ctx, Options{Target: target, Current: "v0.3.0", Binary: asset, AllowUnsigned: true}); err == nil {
+		t.Error("accepted a local binary that does not match its signed manifest")
+	}
+	if _, err := Prepare(ctx, Options{Target: target, Current: "v0.3.0", Binary: build, ReleaseDir: t.TempDir()}); err == nil ||
+		!strings.Contains(err.Error(), "no signed manifest") {
+		t.Errorf("--release without a manifest: %v", err)
+	}
+}

@@ -46,7 +46,7 @@ Commands:
   audit      Show the audit log of agent tool calls
   mcp-token  Create, list or revoke tokens for the tailnet MCP endpoint
   secret     Set, list or remove secrets in the vault
-  update     Update nodes to the node binary this plane serves
+  update     Update the plane itself to the newest release (nodes: 'fleet node update')
   revoke     Revoke a node's key and drop its connection
   version    Print build information
   help       Show this help
@@ -89,7 +89,9 @@ func run(args []string) int {
 	case "revoke":
 		err = revoke(rest)
 	case "update":
-		err = update(rest)
+		err = updatePlane(rest)
+	case fleetcmd.NodeUpdateCommand: // 'fleet node update <node>...'; see package fleetcmd
+		err = updateNodes(rest)
 	case "mcp":
 		err = mcpStdio(rest)
 	case "note":
@@ -120,7 +122,11 @@ func run(args []string) int {
 		return 0
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "fleet plane %s: %v\n", cmd, err)
+		name := "fleet plane " + cmd
+		if cmd == fleetcmd.NodeUpdateCommand {
+			name = "fleet node update"
+		}
+		fmt.Fprintf(os.Stderr, "%s: %v\n", name, err)
 		return 1
 	}
 	return 0
@@ -199,17 +205,29 @@ func serve(args []string) error {
 		out = lf
 	}
 	log := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
+	// The binary to restart on after the dashboard updates the plane,
+	// resolved now: on Windows the update moves the running file aside.
+	exe, err := selfPath()
+	if err != nil {
+		log.Warn("updating the plane from the dashboard is off: cannot find its binary", "err", err)
+		exe = ""
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	o := plane.ServeOptions{
 		StateDir: *f.state, Hostname: *f.hostname, HTTPS: *f.https, Verbose: *f.verbose, Logger: log,
 		OutputLimit: *f.outputLimit, OutputRetention: *f.retention,
-		UIAddr: *f.ui, LocalNode: *f.localNode, NodeBinaries: f.bins,
+		UIAddr: *f.ui, LocalNode: *f.localNode, NodeBinaries: f.bins, Executable: exe,
 	}
 	if web.Built() {
 		o.UI = web.Dist()
 	}
-	err := plane.Serve(ctx, o)
+	err = plane.Serve(ctx, o)
+	if errors.Is(err, plane.ErrRestart) && ctx.Err() == nil {
+		log.Info("restarting", "path", exe)
+		stop()
+		return restartSelf(exe)
+	}
 	if err != nil && ctx.Err() != nil {
 		// Stopped by a signal (Ctrl-C, or the service manager) while
 		// starting up: a normal stop, not a failure.
@@ -318,58 +336,6 @@ func revoke(args []string) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "Revoked %s. Its key is deleted and any live connection dropped.\n", fs.Arg(0))
-	return nil
-}
-
-func update(args []string) error {
-	fs, state := flags("update", "<node>... | --all")
-	all := fs.Bool("all", false, "update every online node that runs a different version")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if (fs.NArg() == 0) == !*all {
-		fs.Usage()
-		return fmt.Errorf("name nodes to update, or pass --all")
-	}
-	ac := plane.NewAdminClient(plane.SocketPath(*state))
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
-	targets := fs.Args()
-	if *all {
-		list, err := ac.Nodes(ctx)
-		if err != nil {
-			return err
-		}
-		for _, n := range list {
-			if n.Online && n.UpdateAvailable {
-				targets = append(targets, n.ID)
-			}
-		}
-		if len(targets) == 0 {
-			fmt.Fprintln(os.Stderr, "Every online node already runs this plane's version.")
-			return nil
-		}
-	}
-	failed := 0
-	for _, t := range targets {
-		res, err := ac.UpdateNode(ctx, t)
-		switch {
-		case err != nil:
-			failed++
-			fmt.Fprintf(os.Stderr, "%s: %v\n", t, err)
-		case !res.Restarting:
-			fmt.Fprintf(os.Stderr, "%s: already runs %s\n", t, res.From)
-		default:
-			to := res.To
-			if to == "" {
-				to = "the plane's build"
-			}
-			fmt.Fprintf(os.Stderr, "%s: updating %s -> %s (%s); it restarts and reconnects by itself\n", t, res.From, to, res.Trust)
-		}
-	}
-	if failed > 0 {
-		return fmt.Errorf("%d of %d updates failed", failed, len(targets))
-	}
 	return nil
 }
 

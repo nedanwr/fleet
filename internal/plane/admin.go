@@ -76,6 +76,36 @@ func (p *Plane) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/plane", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, p.Info())
 	})
+	mux.HandleFunc("GET /admin/plane/update", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, p.CheckPlaneUpdate(r.Context(), r.URL.Query().Get("refresh") != ""))
+	})
+	mux.HandleFunc("POST /admin/plane/update", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Version string `json:"version"`
+		}
+		if r.ContentLength != 0 {
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+				httpError(w, http.StatusBadRequest, "bad request body")
+				return
+			}
+		}
+		res, err := p.UpdatePlane(r.Context(), req.Version)
+		if err != nil {
+			httpError(w, protoStatus(err), protoMessage(err))
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		if res.Restarting {
+			p.RestartPlane() //nolint:errcheck // UpdatePlane checked it can
+		}
+	})
+	mux.HandleFunc("POST /admin/plane/restart", func(w http.ResponseWriter, r *http.Request) {
+		if err := p.RestartPlane(); err != nil {
+			httpError(w, protoStatus(err), protoMessage(err))
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]bool{"restarting": true})
+	})
 	mux.HandleFunc("GET /admin/devices", func(w http.ResponseWriter, r *http.Request) {
 		list, err := p.Devices(r.Context())
 		if err != nil {
@@ -284,6 +314,15 @@ func (p *Plane) AdminHandler() http.Handler {
 	return mux
 }
 
+// protoMessage is an error's message without its proto code.
+func protoMessage(err error) string {
+	var pe *proto.Error
+	if errors.As(err, &pe) {
+		return pe.Message
+	}
+	return err.Error()
+}
+
 // protoStatus maps a proto error code to an HTTP status.
 func protoStatus(err error) int {
 	var pe *proto.Error
@@ -484,6 +523,18 @@ func (c *AdminClient) UpdateNode(ctx context.Context, node string) (gateway.Upda
 	long := AdminClient{http: &hc}
 	err := long.do(ctx, http.MethodPost, "/admin/nodes/"+url.PathEscape(node)+"/update", nil, &res)
 	return res, err
+}
+
+// Plane describes the running plane.
+func (c *AdminClient) Plane(ctx context.Context) (PlaneInfo, error) {
+	var res PlaneInfo
+	err := c.do(ctx, http.MethodGet, "/admin/plane", nil, &res)
+	return res, err
+}
+
+// RestartPlane asks the plane to restart on its binary.
+func (c *AdminClient) RestartPlane(ctx context.Context) error {
+	return c.do(ctx, http.MethodPost, "/admin/plane/restart", nil, nil)
 }
 
 // StartInstall starts a push install over SSH.

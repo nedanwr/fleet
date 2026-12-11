@@ -1,0 +1,188 @@
+package plane
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nedanwr/fleet/internal/keys"
+	"github.com/nedanwr/fleet/internal/release"
+	"github.com/nedanwr/fleet/internal/release/fetch"
+	"github.com/nedanwr/fleet/internal/store"
+	"github.com/nedanwr/fleet/internal/version"
+)
+
+func newTestPlane(t *testing.T, cfg Config) (*Plane, *store.Store) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "plane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cfg.Store = st
+	cfg.Key, _ = keys.Generate()
+	p := New(cfg)
+	t.Cleanup(p.Close)
+	return p, st
+}
+
+func TestCheckPlaneUpdate(t *testing.T) {
+	defer func(f func(context.Context, string) (string, error), v, k string) {
+		latestRelease, version.Version, release.PublicKey = f, v, k
+	}(latestRelease, version.Version, release.PublicKey)
+	calls := 0
+	latest, latestErr := "v0.2.0", error(nil)
+	latestRelease = func(context.Context, string) (string, error) { calls++; return latest, latestErr }
+	now := time.Now()
+	p, _ := newTestPlane(t, Config{Now: func() time.Time { return now }})
+
+	version.Version = "v0.1.0"
+	st := p.CheckPlaneUpdate(context.Background(), false)
+	if !st.Available || st.Latest != "v0.2.0" || st.CanUpdate || !strings.Contains(st.Reason, "binary") {
+		t.Errorf("status = %+v", st)
+	}
+	// Cached until refreshed or stale.
+	latest = "v0.3.0"
+	if st = p.CheckPlaneUpdate(context.Background(), false); st.Latest != "v0.2.0" || calls != 1 {
+		t.Errorf("not cached: %+v after %d calls", st, calls)
+	}
+	if st = p.CheckPlaneUpdate(context.Background(), true); st.Latest != "v0.3.0" || calls != 2 {
+		t.Errorf("refresh: %+v after %d calls", st, calls)
+	}
+	now = now.Add(latestTTL + time.Minute)
+	latestErr = errors.New("offline")
+	if st = p.CheckPlaneUpdate(context.Background(), false); st.Error != "offline" || calls != 3 {
+		t.Errorf("stale: %+v after %d calls", st, calls)
+	}
+	latestErr = nil
+	version.Version = "v0.3.0"
+	if st = p.CheckPlaneUpdate(context.Background(), true); st.Available {
+		t.Errorf("newest reported as an update: %+v", st)
+	}
+
+	// Why the dashboard cannot update it, when it cannot.
+	p.exe = "/opt/fleet-plane"
+	release.PublicKey = ""
+	if ok, why := p.canUpdate(); ok || !strings.Contains(why, "development build") {
+		t.Errorf("no release key: %v %q", ok, why)
+	}
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
+	if ok, why := p.canUpdate(); ok || !strings.Contains(why, "restart") {
+		t.Errorf("no restart: %v %q", ok, why)
+	}
+	p.restart = func() {}
+	if ok, why := p.canUpdate(); !ok {
+		t.Errorf("can update: %q", why)
+	}
+}
+
+func TestUpdatePlaneFromDashboard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake binaries are shell scripts")
+	}
+	defer func(v, k, b string) { version.Version, release.PublicKey, fetch.DownloadBase = v, k, b }(
+		version.Version, release.PublicKey, fetch.DownloadBase)
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
+	version.Version = "v0.1.0"
+
+	fake := func(cmd, v string) []byte { return []byte("#!/bin/sh\necho '" + cmd + " " + v + "'\n") }
+	rel := filepath.Join(t.TempDir(), "v0.2.0")
+	os.MkdirAll(rel, 0o755)
+	var names []string
+	for cmd, data := range map[string][]byte{"fleet-plane": fake("fleet-plane", "v0.2.0"), "fleet-node": fake("fleet-node", "v0.2.0")} {
+		n := release.AssetName(cmd, runtime.GOOS, runtime.GOARCH)
+		os.WriteFile(filepath.Join(rel, n), data, 0o755)
+		names = append(names, n)
+	}
+	manifest, _, _ := release.Build(rel, "v0.2.0", names)
+	os.WriteFile(filepath.Join(rel, release.ManifestName), manifest, 0o644)
+	os.WriteFile(filepath.Join(rel, release.SigName), release.Sign(key, manifest), 0o644)
+	srv := httptest.NewServer(http.FileServer(http.Dir(filepath.Dir(rel))))
+	defer srv.Close()
+	fetch.DownloadBase = srv.URL + "/"
+
+	bin := t.TempDir()
+	exe := filepath.Join(bin, "fleet-plane")
+	os.WriteFile(exe, fake("fleet-plane", "v0.1.0"), 0o755)
+	os.WriteFile(filepath.Join(bin, "fleet-node"), fake("fleet-node", "v0.1.0"), 0o755)
+	var restarted atomic.Int32
+	p, st := newTestPlane(t, Config{Executable: exe, Restart: func() { restarted.Add(1) }})
+	api := httptest.NewServer(p.AdminHandler())
+	defer api.Close()
+
+	post := func(path, body string) (int, map[string]any) {
+		res, err := http.Post(api.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out
+	}
+	// Never a downgrade from the dashboard.
+	if code, out := post("/admin/plane/update", `{"version":"v0.0.1"}`); code != http.StatusForbidden ||
+		!strings.Contains(out["error"].(string), "downgrade") {
+		t.Errorf("downgrade: %d %v", code, out)
+	}
+	code, out := post("/admin/plane/update", `{"version":"v0.2.0"}`)
+	if code != http.StatusOK || out["to"] != "v0.2.0" || out["restarting"] != true || out["node"] != filepath.Join(bin, "fleet-node") {
+		t.Fatalf("update: %d %v", code, out)
+	}
+	for _, f := range []string{"fleet-plane", "fleet-node"} {
+		if b, _ := os.ReadFile(filepath.Join(bin, f)); !strings.Contains(string(b), "v0.2.0") {
+			t.Errorf("%s not updated: %q", f, b)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for restarted.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if restarted.Load() != 1 {
+		t.Errorf("restarted %d times", restarted.Load())
+	}
+	entries, _ := st.Audit(context.Background(), store.AuditQuery{})
+	if len(entries) == 0 || entries[0].Tool != "plane.update" || !strings.Contains(entries[0].Command, "v0.1.0 -> v0.2.0") {
+		t.Errorf("audit: %+v", entries)
+	}
+	// Until it restarts, a second update is refused.
+	if code, _ := post("/admin/plane/update", ""); code != http.StatusServiceUnavailable {
+		t.Errorf("second update: %d", code)
+	}
+	if code, _ := post("/admin/plane/restart", ""); code != http.StatusAccepted {
+		t.Errorf("restart: %d", code)
+	}
+}
+
+func TestUpdatePlaneUnsupported(t *testing.T) {
+	p, _ := newTestPlane(t, Config{})
+	api := httptest.NewServer(p.AdminHandler())
+	defer api.Close()
+	for _, path := range []string{"/admin/plane/update", "/admin/plane/restart"} {
+		res, err := http.Post(api.URL+path, "application/json", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNotImplemented {
+			t.Errorf("%s: %d", path, res.StatusCode)
+		}
+	}
+	if info := p.Info(); info.StartedAt.IsZero() {
+		t.Error("no start time")
+	}
+}

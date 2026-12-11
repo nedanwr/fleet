@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -15,6 +13,7 @@ import (
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/release"
+	"github.com/nedanwr/fleet/internal/release/fetch"
 	"github.com/nedanwr/fleet/internal/store"
 	"github.com/nedanwr/fleet/internal/version"
 )
@@ -73,12 +72,10 @@ func (b Binaries) Binary(goos, goarch string) (*NodeBinary, error) {
 // release build, or has no cache directory.
 var errNoFetch = errors.New("not a release build")
 
-// releaseBase is where a release's assets are downloaded from; a test hook.
-var releaseBase = "https://github.com/nedanwr/fleet/releases/download/"
-
 // fetchRelease downloads the node binary for goos/goarch from this plane's
 // own GitHub release into Cache, with the release manifest and signature,
-// and keeps it only if the built-in release key verifies it.
+// and keeps it only if the built-in release key verifies it. It replaces
+// what an earlier version of the plane cached there.
 func (b Binaries) fetchRelease(ctx context.Context, goos, goarch string) error {
 	key, err := release.Key()
 	if b.Cache == "" || key == nil || err != nil || !releaseTag.MatchString(version.Version) || !platforms[goos+"/"+goarch] {
@@ -87,50 +84,20 @@ func (b Binaries) fetchRelease(ctx context.Context, goos, goarch string) error {
 	if err := os.MkdirAll(b.Cache, 0o755); err != nil {
 		return err
 	}
-	get := func(name string, limit int64) ([]byte, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, releaseBase+version.Version+"/"+name, nil)
-		if err != nil {
-			return nil, err
-		}
-		res, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer res.Body.Close()
-		if res.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("GET %s: %s", req.URL, res.Status)
-		}
-		data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-		if err == nil && int64(len(data)) > limit {
-			err = fmt.Errorf("GET %s: larger than %d bytes", req.URL, limit)
-		}
-		return data, err
-	}
-	manifest, err := get(release.ManifestName, 64<<10)
+	m, manifest, sig, err := fetch.FetchManifest(ctx, version.Version, key)
 	if err != nil {
 		return err
-	}
-	sig, err := get(release.SigName, 1024)
-	if err != nil {
-		return err
-	}
-	m, err := release.Verify(key, manifest, sig)
-	if err != nil {
-		return err
-	}
-	if m.Version != version.Version {
-		return fmt.Errorf("release manifest is for %s, not %s", m.Version, version.Version)
 	}
 	asset := release.AssetName("fleet-node", goos, goarch)
-	data, err := get(asset, release.MaxBinarySize)
+	var buf bytes.Buffer
+	f, err := fetch.DownloadTo(ctx, version.Version, asset, &buf)
 	if err != nil {
 		return err
 	}
-	f, _ := release.Hash(bytes.NewReader(data))
 	if err := m.Check(asset, f); err != nil {
 		return err
 	}
-	for name, d := range map[string][]byte{asset: data, release.ManifestName: manifest, release.SigName: sig} {
+	for name, d := range map[string][]byte{asset: buf.Bytes(), release.ManifestName: manifest, release.SigName: sig} {
 		if err := keys.WriteFileAtomic(filepath.Join(b.Cache, name), d, 0o644); err != nil {
 			return err
 		}

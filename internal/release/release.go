@@ -298,3 +298,10 @@ func comparePre(a, b []string) int {
 	}
 	return 0
 }
+
+// Prerelease reports whether v is a pre-release version (v1.2.0-beta.1).
+// ok is false if v is not a release version at all (see Compare).
+func Prerelease(v string) (pre, ok bool) {
+	sv, ok := parseVersion(v)
+	return ok && len(sv.pre) > 0, ok
+}
