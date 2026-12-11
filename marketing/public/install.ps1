@@ -9,16 +9,23 @@ function Install-Fleet {
         default { throw "fleet install: unsupported architecture $env:PROCESSOR_ARCHITECTURE" }
     }
 
-    $version = $env:FLEET_VERSION
-    if (-not $version) {
-        $releases = Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=1"
-        if (-not $releases) { throw "fleet install: no release found at https://github.com/$repo/releases" }
-        $version = @($releases)[0].tag_name
-    }
-
     $dir = $env:FLEET_INSTALL_DIR
     if (-not $dir) { $dir = Join-Path $env:LOCALAPPDATA 'Programs\Fleet' }
     $asset = "fleet-plane_windows_$arch.exe"
+
+    $version = $env:FLEET_VERSION
+    if (-not $version) {
+        # The newest release with this platform's plane: releases may carry
+        # only node binaries. Pre-releases count only with
+        # FLEET_PRERELEASE=1, or while no full release has the plane.
+        $releases = @(Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=30") |
+            Where-Object { -not $_.draft -and (@($_.assets | ForEach-Object { $_.name }) -contains $asset) }
+        $isPre = { param($r) $r.prerelease -or ($r.tag_name -like '*-*') }
+        $pick = $releases | Where-Object { $env:FLEET_PRERELEASE -or -not (& $isPre $_) } | Select-Object -First 1
+        if (-not $pick) { $pick = $releases | Select-Object -First 1 }
+        if (-not $pick) { throw "fleet install: no release with $asset found at https://github.com/$repo/releases" }
+        $version = $pick.tag_name
+    }
     $base = "https://github.com/$repo/releases/download/$version"
 
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fleet-" + [guid]::NewGuid())
