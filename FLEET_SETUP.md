@@ -25,11 +25,12 @@ You need:
 
 ## 1. Install the plane
 
-Download `fleet-plane` for this machine from the newest release at <https://github.com/nedanwr/fleet/releases> (pre-releases included; assets are named `fleet-plane_<os>_<arch>`, for example `fleet-plane_darwin_arm64`). Verify it against the release's `SHA256SUMS`, then put it on `PATH`:
+Download `fleet-plane` for this machine from the newest release that has it at <https://github.com/nedanwr/fleet/releases> (pre-releases included; assets are named `fleet-plane_<os>_<arch>`, for example `fleet-plane_darwin_arm64`; some releases carry only node binaries). Verify it against the release's `SHA256SUMS`, then put it on `PATH`:
 
 ```sh
 os=$(uname -s | tr A-Z a-z); arch=$(uname -m); [ "$arch" = x86_64 ] && arch=amd64; [ "$arch" = aarch64 ] && arch=arm64
-ver=$(curl -fsSL https://api.github.com/repos/nedanwr/fleet/releases | grep -m1 '"tag_name"' | cut -d'"' -f4)
+ver=$(curl -fsSL https://api.github.com/repos/nedanwr/fleet/releases | tr ',' '\n' |
+  awk -F'"' -v a="fleet-plane_${os}_${arch}" '/"tag_name"/ { t = $4 } /"name"/ && $4 == a { print t; exit }')
 base=https://github.com/nedanwr/fleet/releases/download/$ver
 curl -fsSLO "$base/fleet-plane_${os}_${arch}" && curl -fsSLO "$base/SHA256SUMS"
 grep " fleet-plane_${os}_${arch}\$" SHA256SUMS | shasum -a 256 -c -
@@ -126,6 +127,8 @@ fleet node update --all          # or name nodes
 ```
 
 Nodes restart on the new binary and reconnect by themselves. A node only installs a binary signed by the Fleet release key, unless its elevation setting is `always` (the plane could already run anything as root there).
+
+Node fixes can ship without a plane update, so nodes may be offered (and run) a newer version than the plane; the dashboard says **update to vX** and marks such nodes **newer than plane**, which is fine. The plane's own machine is the exception: its node runs inside the plane and updates only with `fleet plane update`.
 
 ## Using Fleet well
 
