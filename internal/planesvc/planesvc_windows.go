@@ -19,6 +19,14 @@ import (
 // account's task apart.
 func taskName(sid string) string { return `\Fleet\` + sid + `\` + Name }
 
+// taskMissing reports whether a failed schtasks /Query, which printed out,
+// failed because the task does not exist. schtasks exits 1 for every error,
+// so this matches the system's own (localized) not-found message.
+func taskMissing(out string) bool {
+	return strings.Contains(out, windows.ERROR_FILE_NOT_FOUND.Error()) ||
+		strings.Contains(out, windows.ERROR_PATH_NOT_FOUND.Error())
+}
+
 func xmlEscape(s string) string {
 	var b bytes.Buffer
 	xml.EscapeText(&b, []byte(s)) //nolint:errcheck // bytes.Buffer never fails
@@ -113,8 +121,11 @@ func uninstall() error {
 		return err
 	}
 	tn := taskName(u.Uid)
-	if _, err := run("schtasks", "/Query", "/TN", tn); err != nil {
-		return nil // not installed
+	if out, err := run("schtasks", "/Query", "/TN", tn); err != nil {
+		if taskMissing(out) {
+			return nil // not installed
+		}
+		return err
 	}
 	run("schtasks", "/End", "/TN", tn) //nolint:errcheck // may not be running
 	_, err = run("schtasks", "/Delete", "/TN", tn, "/F")
@@ -130,7 +141,14 @@ func query() (Status, error) {
 	st := Status{Path: "Task Scheduler " + tn}
 	out, err := run("schtasks", "/Query", "/TN", tn, "/FO", "CSV", "/NH")
 	if err != nil {
-		return st, nil
+		if taskMissing(out) {
+			return st, nil
+		}
+		// Unknown, not absent: callers that ignore the error keep treating
+		// the service as installed.
+		st.Installed = true
+		st.Detail = "unknown"
+		return st, err
 	}
 	st.Installed = true
 	// "TaskName","Next Run Time","Status"
