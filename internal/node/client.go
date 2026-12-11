@@ -234,7 +234,7 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 
 // handshake runs the node side of the exchange described in package gateway.
 func handshake(ctx context.Context, conn *transport.Conn, cfg *Config, sign func(nonce []byte, ts int64) ([]byte, error)) (uint16, error) {
-	_, v, err := transport.Hello(ctx, conn, proto.LocalHello(proto.RoleNode, version.Version), proto.RolePlane)
+	_, v, err := transport.Hello(ctx, conn, proto.LocalHello(proto.RoleNode, version.Version, proto.NodeFeatures()...), proto.RolePlane)
 	if err != nil {
 		return 0, fmt.Errorf("hello: %w", err)
 	}

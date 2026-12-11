@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -30,13 +31,31 @@ type fakeRelease struct {
 	key ed25519.PrivateKey
 }
 
-func newFakeRelease(t *testing.T, key ed25519.PrivateKey, latest string) *fakeRelease {
+// newFakeRelease lists the releases listed (published or not), with the
+// assets they have when listed.
+func newFakeRelease(t *testing.T, key ed25519.PrivateKey, listed ...string) *fakeRelease {
 	t.Helper()
 	r := &fakeRelease{dir: t.TempDir(), key: key}
 	mux := http.NewServeMux()
 	mux.Handle("/dl/", http.StripPrefix("/dl/", http.FileServer(http.Dir(r.dir))))
 	mux.HandleFunc("/releases", func(w http.ResponseWriter, _ *http.Request) {
-		w.Write([]byte(`[{"tag_name":"` + latest + `"}]`))
+		type asset struct {
+			Name string `json:"name"`
+		}
+		type rel struct {
+			Tag    string  `json:"tag_name"`
+			Assets []asset `json:"assets"`
+		}
+		var list []rel
+		for _, v := range listed {
+			r1 := rel{Tag: v}
+			entries, _ := os.ReadDir(filepath.Join(r.dir, v))
+			for _, e := range entries {
+				r1.Assets = append(r1.Assets, asset{e.Name()})
+			}
+			list = append(list, r1)
+		}
+		json.NewEncoder(w).Encode(list)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -58,7 +77,7 @@ func (r *fakeRelease) publish(t *testing.T, v string, bins map[string][]byte) st
 		os.WriteFile(filepath.Join(dir, name), data, 0o755)
 		names = append(names, name)
 	}
-	manifest, _, err := release.Build(dir, v, names)
+	manifest, _, err := release.Build(dir, v, names, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +167,47 @@ func TestUpdateFromRelease(t *testing.T) {
 	defer s.Close()
 	if _, err := s.UpdateSibling(ctx); !errors.Is(err, ErrNoSibling) {
 		t.Errorf("missing sibling: %v", err)
+	}
+}
+
+// A node-only release is never a plane update, and a plane-only one leaves
+// the node binary next to the plane alone.
+func TestComponentReleases(t *testing.T) {
+	skipOnWindows(t)
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	setKey(t, pub)
+	r := newFakeRelease(t, key, "v0.2.0", "v0.2.1", "v0.3.0")
+	r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.2.0"), NodeCmd: fakeBinary(NodeCmd, "v0.2.0")})
+	r.publish(t, "v0.2.1", map[string][]byte{NodeCmd: fakeBinary(NodeCmd, "v0.2.1")})
+	ctx := context.Background()
+
+	s, err := Prepare(ctx, Options{Target: installed(t, "v0.1.0"), Current: "v0.1.0"})
+	if err != nil || s.To != "v0.2.0" {
+		t.Fatalf("newest plane release: %+v, %v", s, err)
+	}
+	s.Close()
+	if s, err = Prepare(ctx, Options{Target: installed(t, "v0.2.0"), Current: "v0.2.0"}); err != nil || !s.UpToDate {
+		t.Fatalf("a node-only release offered to the plane: %+v, %v", s, err)
+	}
+	if _, err = Prepare(ctx, Options{Target: installed(t, "v0.2.0"), Current: "v0.2.0", Version: "v0.2.1"}); err == nil ||
+		!strings.Contains(err.Error(), "node-only") {
+		t.Fatalf("installed a node-only release as the plane: %v", err)
+	}
+
+	r.publish(t, "v0.3.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.3.0")})
+	target := installed(t, "v0.2.0")
+	sibling := filepath.Join(filepath.Dir(target), "fleet-node")
+	os.WriteFile(sibling, fakeBinary(NodeCmd, "v0.2.1"), 0o755)
+	s, err = Prepare(ctx, Options{Target: target, Current: "v0.2.0"})
+	if err != nil || s.To != "v0.3.0" {
+		t.Fatalf("plane-only release: %+v, %v", s, err)
+	}
+	defer s.Close()
+	if err := s.Install(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateSibling(ctx); !errors.Is(err, ErrPlaneOnly) || read(t, sibling) != string(fakeBinary(NodeCmd, "v0.2.1")) {
+		t.Errorf("sibling of a plane-only release: %v", err)
 	}
 }
 

@@ -5,11 +5,13 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nedanwr/fleet/internal/release"
@@ -17,51 +19,285 @@ import (
 	"github.com/nedanwr/fleet/internal/version"
 )
 
-func TestFetchRelease(t *testing.T) {
+// fakeReleases serves releases from dir/<version>/ and lists every one of
+// them, as GitHub does, unless offline is set.
+type fakeReleases struct {
+	t       *testing.T
+	dir     string
+	key     ed25519.PrivateKey
+	offline atomic.Bool
+	lists   atomic.Int32
+}
+
+// newFakeReleases points the fetch package at a fake GitHub and makes this
+// a release build of version plane with the fake's release key.
+func newFakeReleases(t *testing.T, plane string) *fakeReleases {
+	t.Helper()
 	pub, key, _ := ed25519.GenerateKey(rand.Reader)
-	defer func(k, v, b string) { release.PublicKey, version.Version, fetch.DownloadBase = k, v, b }(release.PublicKey, version.Version, fetch.DownloadBase)
+	f := &fakeReleases{t: t, dir: t.TempDir(), key: key}
+	mux := http.NewServeMux()
+	mux.Handle("/dl/", http.StripPrefix("/dl/", http.FileServer(http.Dir(f.dir))))
+	mux.HandleFunc("/releases", func(w http.ResponseWriter, _ *http.Request) {
+		f.lists.Add(1)
+		if f.offline.Load() {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		type asset struct {
+			Name string `json:"name"`
+		}
+		var list []map[string]any
+		entries, _ := os.ReadDir(f.dir)
+		for _, e := range entries {
+			var assets []asset
+			files, _ := os.ReadDir(filepath.Join(f.dir, e.Name()))
+			for _, a := range files {
+				assets = append(assets, asset{a.Name()})
+			}
+			list = append(list, map[string]any{"tag_name": e.Name(), "assets": assets})
+		}
+		json.NewEncoder(w).Encode(list)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	base, api, v, k := fetch.DownloadBase, fetch.ReleasesAPI, version.Version, release.PublicKey
+	t.Cleanup(func() { fetch.DownloadBase, fetch.ReleasesAPI, version.Version, release.PublicKey = base, api, v, k })
+	fetch.DownloadBase, fetch.ReleasesAPI = srv.URL+"/dl/", srv.URL+"/releases"
+	version.Version, release.PublicKey = plane, base64.StdEncoding.EncodeToString(pub)
+	return f
+}
 
-	assets := t.TempDir()
-	asset := release.AssetName("fleet-node", "linux", "arm64")
-	os.WriteFile(filepath.Join(assets, asset), []byte("released node"), 0o755)
-	manifest, _, _ := release.Build(assets, "v0.3.0", []string{asset})
-	os.WriteFile(filepath.Join(assets, release.ManifestName), manifest, 0o644)
-	os.WriteFile(filepath.Join(assets, release.SigName), release.Sign(key, manifest), 0o644)
-	srv := httptest.NewServer(http.StripPrefix("/v0.3.0", http.FileServer(http.Dir(assets))))
-	defer srv.Close()
-	fetch.DownloadBase = srv.URL + "/"
-
-	b := Binaries{Cache: filepath.Join(t.TempDir(), "bin")}
-	ctx := context.Background()
-	if err := b.fetchRelease(ctx, "linux", "arm64"); err != errNoFetch {
-		t.Fatalf("dev build fetched: %v", err)
+// publish writes release v with linux/arm64 binaries of cmds, signed with
+// compat (nil for a manifest from before compat).
+func (f *fakeReleases) publish(v string, compat *release.Compat, cmds ...string) {
+	dir := filepath.Join(f.dir, v)
+	os.MkdirAll(dir, 0o755)
+	var names []string
+	for _, c := range cmds {
+		n := release.AssetName(c, "linux", "arm64")
+		os.WriteFile(filepath.Join(dir, n), []byte(c+" "+v), 0o755)
+		names = append(names, n)
 	}
-	version.Version = "v0.3.0"
-	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
-	if err := b.fetchRelease(ctx, "linux", "arm64"); err != nil {
+	manifest, _, err := release.Build(dir, v, names, compat)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
+	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(f.key, manifest), 0o644)
+}
+
+func compatFrom(minPlane string) *release.Compat {
+	return &release.Compat{Proto: [2]uint16{1, 1}, MinPlane: minPlane}
+}
+
+func TestNodeTarget(t *testing.T) {
+	f := newFakeReleases(t, "v0.2.0")
+	f.publish("v0.2.0", compatFrom("v0.2.0"), "fleet-node", "fleet-plane")
+	f.publish("v0.2.1", compatFrom("v0.2.0"), "fleet-node")  // a node fix for v0.2.0 planes
+	f.publish("v0.2.2", compatFrom("v0.2.2"), "fleet-plane") // plane-only
+	f.publish("v0.3.0", compatFrom("v0.3.0"), "fleet-node")  // needs a newer plane
+	ctx := context.Background()
+	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
+
+	// Nothing known yet: the plane's own release, as before.
+	if v, _ := p.nodeTarget(ctx, "linux", "arm64", lookupCached); v != "v0.2.0" {
+		t.Errorf("before any lookup: %q", v)
+	}
+	if v, err := p.nodeTarget(ctx, "linux", "arm64", lookupNetwork); err != nil || v != "v0.2.1" {
+		t.Errorf("newest compatible: %q, %v", v, err)
+	}
+	if p.UpdateTarget("linux", "arm64") != "v0.2.1" || p.UpdateTarget("darwin", "arm64") != "v0.2.0" {
+		t.Errorf("targets: linux %q darwin %q", p.UpdateTarget("linux", "arm64"), p.UpdateTarget("darwin", "arm64"))
+	}
+	// A node-only release flags nodes; nodes on it, or newer, are not.
+	for sw, want := range map[string]bool{"v0.2.0": true, "v0.1.0": true, "v0.2.1": false, "v0.3.0": false, "": false} {
+		if got := p.UpdateAvailable("linux", "arm64", sw); got != want {
+			t.Errorf("UpdateAvailable(%s) = %v", sw, got)
+		}
+	}
+	// Cached for a while: GitHub is asked once.
+	p.nodeTarget(ctx, "linux", "arm64", lookupNetwork)
+	if n := f.lists.Load(); n != 1 {
+		t.Errorf("listed releases %d times", n)
+	}
+
+	// The binary handed out comes from that release, into its own cache
+	// directory.
+	nb, target, err := p.nodeBinary(ctx, "linux", "arm64", true)
+	if err != nil || nb.Version != "v0.2.1" || target != "v0.2.1" ||
+		filepath.Dir(nb.Path) != filepath.Join(p.binaries.Cache, "v0.2.1") || len(nb.ManifestSig) == 0 {
+		t.Fatalf("node binary: %+v, %q, %v", nb, target, err)
+	}
+
+	// Offline: what was found stands, even after a restart (the cache).
+	f.offline.Store(true)
+	if v, err := p.nodeTarget(ctx, "linux", "arm64", lookupRefresh); v != "v0.2.1" || err == nil {
+		t.Errorf("offline: %q, %v", v, err)
+	}
+	p2, _ := newTestPlane(t, Config{Binaries: p.binaries})
+	if v, _ := p2.nodeTarget(ctx, "linux", "arm64", lookupNetwork); v != "v0.2.1" {
+		t.Errorf("offline after a restart: %q", v)
+	}
+	p3, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
+	if v, _ := p3.nodeTarget(ctx, "linux", "arm64", lookupNetwork); v != "v0.2.0" {
+		t.Errorf("offline with nothing cached: %q", v)
+	}
+	// The release list is down but downloads work: the plane's own.
+	if nb, _, err := p3.nodeBinary(ctx, "linux", "arm64", true); err != nil || nb.Version != "v0.2.0" {
+		t.Errorf("list down, nothing cached: %+v, %v", nb, err)
+	}
+	f.offline.Store(false)
+
+	// Pinned.
+	p.nodeRelease = NodeReleaseOwn
+	if v, _ := p.nodeTarget(ctx, "linux", "arm64", lookupNetwork); v != "v0.2.0" {
+		t.Errorf("own: %q", v)
+	}
+	p.nodeRelease = "v0.3.0"
+	if v, _ := p.nodeTarget(ctx, "linux", "arm64", lookupNetwork); v != "v0.3.0" {
+		t.Errorf("pinned: %q", v)
+	}
+	p.nodeRelease = ""
+
+	// A plane-only release of the plane: its nodes still get v0.2.1, and
+	// nodes on it are not flagged.
+	version.Version = "v0.2.2"
+	pp, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
+	st := pp.nodeReleaseStatus(ctx, true)
+	if st.Policy != "latest" || st.Targets["linux/arm64"] != "v0.2.1" || st.Error != "" {
+		t.Errorf("plane-only plane: %+v", st)
+	}
+	if pp.UpdateAvailable("linux", "arm64", "v0.2.1") || !pp.UpdateAvailable("linux", "arm64", "v0.2.0") {
+		t.Error("plane-only plane flags the wrong nodes")
+	}
+
+	// --node-binaries: those, compared with the plane's version.
+	pb, _ := newTestPlane(t, Config{Binaries: Binaries{Dirs: []string{t.TempDir()}}})
+	if pb.UpdateTarget("linux", "arm64") != "v0.2.2" || pb.nodeReleaseStatus(ctx, false).Policy != "binaries" {
+		t.Error("--node-binaries")
+	}
+}
+
+func TestNodeTargetCompat(t *testing.T) {
+	f := newFakeReleases(t, "v0.2.0")
+	f.publish("v0.2.0", nil, "fleet-node", "fleet-plane")
+	f.publish("v0.2.1", nil, "fleet-node")                                                         // no compat: its own plane only
+	f.publish("v0.2.2", &release.Compat{Proto: [2]uint16{2, 3}, MinPlane: "v0.1.0"}, "fleet-node") // another protocol
+	f.publish("v0.2.3", compatFrom("v0.2.1"), "fleet-node")                                        // needs a newer plane
+	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
+	if v, _ := p.nodeTarget(context.Background(), "linux", "arm64", lookupNetwork); v != "v0.2.0" {
+		t.Errorf("only incompatible node releases: %q", v)
+	}
+	// A development build resolves nothing: local binaries only.
+	version.Version = "dev"
+	if v, _ := p.nodeTarget(context.Background(), "linux", "arm64", lookupNetwork); v != "" {
+		t.Errorf("development build: %q", v)
+	}
+}
+
+func TestFetchRelease(t *testing.T) {
+	f := newFakeReleases(t, "v0.3.0")
+	f.publish("v0.3.0", compatFrom("v0.3.0"), "fleet-node")
+	f.publish("v0.4.0", compatFrom("v0.4.0"), "fleet-plane")
+	ctx := context.Background()
+	b := Binaries{Cache: filepath.Join(t.TempDir(), "bin")}
+	if err := b.fetchRelease(ctx, "v0.3.0", "linux", "arm64"); err != nil {
 		t.Fatal(err)
 	}
-	nb, err := b.Binary("linux", "arm64")
-	if err != nil || nb.Version != "v0.3.0" || !strings.HasPrefix(nb.Path, b.Cache) {
-		t.Fatalf("cached binary: %+v, %v", nb, err)
+	if nb := b.cached("v0.3.0", "linux", "arm64"); nb == nil || !strings.HasPrefix(nb.Path, b.cacheDir("v0.3.0")) {
+		t.Fatalf("cached binary: %+v", nb)
 	}
-
-	// Once the plane runs a newer release, the cached binaries of the old
-	// one are not handed out.
-	version.Version = "v0.4.0"
-	if _, err := b.Find("linux", "arm64"); err == nil {
-		t.Fatal("found the previous release's cached binary")
+	if err := b.fetchRelease(ctx, "v0.4.0", "linux", "arm64"); err == nil || !strings.Contains(err.Error(), "no fleet-node") {
+		t.Errorf("fetched a node from a plane-only release: %v", err)
 	}
-	version.Version = "v0.3.0"
 
 	// Signed by another key: nothing is kept.
 	other, _, _ := ed25519.GenerateKey(rand.Reader)
 	release.PublicKey = base64.StdEncoding.EncodeToString(other)
 	b2 := Binaries{Cache: filepath.Join(t.TempDir(), "bin")}
-	if err := b2.fetchRelease(ctx, "linux", "arm64"); err == nil {
+	if err := b2.fetchRelease(ctx, "v0.3.0", "linux", "arm64"); err == nil {
 		t.Fatal("fetched a release signed by another key")
 	}
-	if _, err := b2.Find("linux", "arm64"); err == nil {
+	if b2.cached("v0.3.0", "linux", "arm64") != nil {
 		t.Fatal("kept an unverified binary")
+	}
+	// A development build fetches nothing.
+	release.PublicKey = ""
+	if err := b2.fetchRelease(ctx, "v0.3.0", "linux", "arm64"); err != errNoFetch {
+		t.Fatalf("development build fetched: %v", err)
+	}
+}
+
+// The cache's top directory as planes before per-version directories left
+// it: another release's binaries there are not handed out.
+func TestLegacyCache(t *testing.T) {
+	newFakeReleases(t, "v0.4.0")
+	cache := filepath.Join(t.TempDir(), "bin")
+	os.MkdirAll(cache, 0o755)
+	asset := release.AssetName("fleet-node", "linux", "arm64")
+	os.WriteFile(filepath.Join(cache, asset), []byte("old node"), 0o755)
+	manifest, _, _ := release.Build(cache, "v0.3.0", []string{asset}, nil)
+	os.WriteFile(filepath.Join(cache, release.ManifestName), manifest, 0o644)
+	b := Binaries{Defaults: []string{cache}, Cache: cache}
+	if _, err := b.Find("linux", "arm64"); err == nil {
+		t.Fatal("found the previous release's cached binary")
+	}
+	version.Version = "v0.3.0"
+	if _, err := b.Find("linux", "arm64"); err != nil {
+		t.Fatalf("the plane's own release in the old cache: %v", err)
+	}
+}
+
+func TestDownloadRedirect(t *testing.T) {
+	f := newFakeReleases(t, "v0.2.0")
+	f.publish("v0.2.0", compatFrom("v0.2.0"), "fleet-node", "fleet-plane")
+	f.publish("v0.2.1", compatFrom("v0.2.0"), "fleet-node")
+	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
+	get := func() *http.Response {
+		req := httptest.NewRequest(http.MethodGet, DownloadPath+"linux/arm64", nil)
+		w := httptest.NewRecorder()
+		p.Handler().ServeHTTP(w, req)
+		return w.Result()
+	}
+	// Not cached: the installer is sent to the release it would get.
+	res := get()
+	if res.StatusCode != http.StatusFound || !strings.Contains(res.Header.Get("Location"), "/download/v0.2.1/fleet-node_linux_arm64") {
+		t.Fatalf("redirect: %d %s", res.StatusCode, res.Header.Get("Location"))
+	}
+	// Cached: served from the plane.
+	if _, _, err := p.nodeBinary(context.Background(), "linux", "arm64", true); err != nil {
+		t.Fatal(err)
+	}
+	if res = get(); res.StatusCode != http.StatusOK {
+		t.Fatalf("cached: %d", res.StatusCode)
+	}
+}
+
+func TestUpdateAvailable(t *testing.T) {
+	for _, c := range []struct {
+		sw, target string
+		want       bool
+	}{
+		{"v0.1.0", "v0.2.0", true},
+		{"v0.2.0", "v0.2.0", false},
+		{"v0.3.0", "v0.2.0", false}, // newer than the target
+		{"", "v0.2.0", false},
+		{"dev", "v0.2.0", true},
+		{"v0.2.0", "dev", true},
+		{"dev", "dev", false},
+	} {
+		if got := updateAvailable(c.sw, c.target); got != c.want {
+			t.Errorf("updateAvailable(%q, %q) = %v", c.sw, c.target, got)
+		}
+	}
+	for _, s := range []string{"", "latest", "own", "v0.2.1", "v1.0.0-beta.1"} {
+		if CheckNodeRelease(s) != nil {
+			t.Errorf("CheckNodeRelease(%q) refused", s)
+		}
+	}
+	for _, s := range []string{"newest", "0.2.1", "v0.2"} {
+		if CheckNodeRelease(s) == nil {
+			t.Errorf("CheckNodeRelease(%q) accepted", s)
+		}
 	}
 }

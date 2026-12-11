@@ -25,7 +25,7 @@ func TestUpdateNode(t *testing.T) {
 	asset := release.AssetName("fleet-node", runtime.GOOS, runtime.GOARCH)
 	binary := []byte(strings.Repeat("new node binary ", 50000)) // several input chunks
 	os.WriteFile(filepath.Join(bins, asset), binary, 0o755)
-	manifest, _, err := release.Build(bins, "v0.2.0", []string{asset})
+	manifest, _, err := release.Build(bins, "v0.2.0", []string{asset}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestBinaryRelease(t *testing.T) {
 	if err != nil || nb.Version != "" || nb.Manifest != nil {
 		t.Fatalf("unsigned: %+v, %v", nb, err)
 	}
-	manifest, _, _ := release.Build(dir, "v1.0.0", []string{asset})
+	manifest, _, _ := release.Build(dir, "v1.0.0", []string{asset}, nil)
 	_, key, _ := ed25519.GenerateKey(rand.Reader)
 	os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
 	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(key, manifest), 0o644)
@@ -124,5 +124,44 @@ func TestBinaryRelease(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, asset), []byte("rebuilt"), 0o755)
 	if nb, err = b.Binary("linux", "amd64"); err != nil || nb.Version != "" {
 		t.Fatalf("stale manifest attached: %+v, %v", nb, err)
+	}
+}
+
+// A node newer than the release the plane hands out (after a node-only
+// release, say) is left alone rather than refused a downgrade.
+func TestUpdateNodeNewer(t *testing.T) {
+	bins := t.TempDir()
+	asset := release.AssetName("fleet-node", runtime.GOOS, runtime.GOARCH)
+	os.WriteFile(filepath.Join(bins, asset), []byte("node v0.2.0"), 0o755)
+	manifest, _, _ := release.Build(bins, "v0.2.0", []string{asset}, nil)
+	_, relKey, _ := ed25519.GenerateKey(rand.Reader)
+	os.WriteFile(filepath.Join(bins, release.ManifestName), manifest, 0o644)
+	os.WriteFile(filepath.Join(bins, release.SigName), release.Sign(relKey, manifest), 0o644)
+
+	h := newHarnessWith(t, plane.Config{Binaries: plane.Binaries{Dirs: []string{bins}}})
+	st, _ := h.pair()
+	c := h.client(st)
+	c.Profile = func() gateway.Profile {
+		return gateway.Profile{Hostname: "box", OS: runtime.GOOS, Arch: runtime.GOARCH, Software: "v0.3.0"}
+	}
+	c.Handler = func(context.Context, *node.Call) (any, error) {
+		t.Error("the node was sent an update")
+		return nil, proto.Errorf(proto.CodeUnsupported, "no")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	waitFor(t, "node online", func() bool {
+		ns, _ := h.p.Nodes(context.Background())
+		return len(ns) == 1 && ns[0].Online && ns[0].Hostname == "box"
+	})
+	ns, _ := h.p.Nodes(context.Background())
+	if ns[0].UpdateAvailable {
+		t.Errorf("a newer node flagged: %+v", ns[0])
+	}
+	res, err := h.p.UpdateNode(context.Background(), "box")
+	if err != nil || res.Restarting || res.From != "v0.3.0" || res.To != "v0.2.0" {
+		t.Errorf("update of a newer node: %+v, %v", res, err)
 	}
 }

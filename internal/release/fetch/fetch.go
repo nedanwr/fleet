@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
+	"slices"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/release"
@@ -109,50 +111,107 @@ func FetchManifest(ctx context.Context, version string, key ed25519.PublicKey) (
 	return m, manifest, sig, nil
 }
 
-// ghRelease is the part of a GitHub release Latest reads.
+// Release is the part of a published GitHub release the updaters read.
+type Release struct {
+	Tag        string
+	Draft      bool
+	Prerelease bool
+	// Assets are the names of the release's files.
+	Assets []string
+}
+
+// HasAsset reports whether the release has a file called name.
+func (r Release) HasAsset(name string) bool {
+	return slices.Contains(r.Assets, name)
+}
+
+// ghRelease is a release as the GitHub API lists it.
 type ghRelease struct {
 	Tag        string `json:"tag_name"`
 	Draft      bool   `json:"draft"`
 	Prerelease bool   `json:"prerelease"`
+	Assets     []struct {
+		Name string `json:"name"`
+	} `json:"assets"`
+}
+
+// Releases lists the repository's newest releases.
+func Releases(ctx context.Context) ([]Release, error) {
+	res, err := get(ctx, ReleasesAPI)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	var list []ghRelease
+	if err := json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&list); err != nil {
+		return nil, fmt.Errorf("reading the release list: %w", err)
+	}
+	out := make([]Release, len(list))
+	for i, r := range list {
+		out[i] = Release{Tag: r.Tag, Draft: r.Draft, Prerelease: r.Prerelease}
+		for _, a := range r.Assets {
+			out[i].Assets = append(out[i].Assets, a.Name)
+		}
+	}
+	return out, nil
 }
 
 // Latest returns the newest published release for a binary running
 // current: the highest version, counting pre-releases only while current is
 // one itself (or no full release exists yet).
 func Latest(ctx context.Context, current string) (string, error) {
-	res, err := get(ctx, ReleasesAPI)
+	return LatestWith(ctx, current, "")
+}
+
+// LatestPlane is LatestWith for this platform's fleet-plane binary, so a
+// node-only release is never offered as a plane update.
+func LatestPlane(ctx context.Context, current string) (string, error) {
+	return LatestWith(ctx, current, release.AssetName("fleet-plane", runtime.GOOS, runtime.GOARCH))
+}
+
+// LatestWith is Latest among the releases that have the file asset (any
+// release if asset is empty).
+func LatestWith(ctx context.Context, current, asset string) (string, error) {
+	list, err := Releases(ctx)
 	if err != nil {
 		return "", err
 	}
-	defer res.Body.Close()
-	var list []ghRelease
-	if err := json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&list); err != nil {
-		return "", fmt.Errorf("reading the release list: %w", err)
+	if c := Candidates(list, current, asset); len(c) > 0 {
+		return c[0], nil
 	}
-	if v := pickLatest(list, current); v != "" {
-		return v, nil
+	if asset != "" {
+		return "", fmt.Errorf("no published release has %s", asset)
 	}
 	return "", errors.New("no published release found")
 }
 
-func pickLatest(list []ghRelease, current string) string {
+// Candidates returns the releases in list a binary running current may
+// move to, newest first: published releases with the file asset (if not
+// empty), counting pre-releases only while current is one itself (or none
+// of them is a full release). Whether one is older than current is the
+// caller's to decide.
+func Candidates(list []Release, current, asset string) []string {
 	pre, ok := release.Prerelease(current)
 	pre = pre || !ok
-	best := func(includePre bool) string {
-		v := ""
+	pick := func(includePre bool) []string {
+		var out []string
 		for _, r := range list {
 			isPre, ok := release.Prerelease(r.Tag)
-			if r.Draft || !ok || (!includePre && (r.Prerelease || isPre)) {
+			if r.Draft || !ok || (!includePre && (r.Prerelease || isPre)) || (asset != "" && !r.HasAsset(asset)) {
 				continue
 			}
-			if c, _ := release.Compare(r.Tag, v); v == "" || c > 0 {
-				v = r.Tag
+			if !slices.Contains(out, r.Tag) {
+				out = append(out, r.Tag)
 			}
 		}
-		return v
+		slices.SortFunc(out, func(a, b string) int {
+			c, _ := release.Compare(b, a)
+			return c
+		})
+		return out
 	}
-	if v := best(pre); v != "" {
-		return v
+	if out := pick(pre); len(out) > 0 {
+		return out
 	}
-	return best(true)
+	return pick(true)
 }

@@ -25,6 +25,26 @@ type Hello struct {
 	Features   []string `json:"features,omitempty"` // optional capabilities within the version
 }
 
+// Features a peer may advertise in its Hello. They mark optional
+// capabilities within a protocol version; a peer that does not list one
+// must be assumed not to have it. Nothing depends on them yet.
+const (
+	// FeatureReleaseCompat: the peer reads the compat statement of release
+	// manifests, so a plane with it hands out node releases independent of
+	// its own version, and a node with it is from such a release.
+	FeatureReleaseCompat = "release-compat"
+	// FeatureNodeUpdate: the node accepts node.update orders (it still
+	// refuses them without a supervisor).
+	FeatureNodeUpdate = "node-update"
+)
+
+// PlaneFeatures are the features this build's plane advertises to nodes.
+func PlaneFeatures() []string { return []string{FeatureReleaseCompat} }
+
+// NodeFeatures are the features this build's node worker advertises to the
+// plane.
+func NodeFeatures() []string { return []string{FeatureReleaseCompat, FeatureNodeUpdate} }
+
 // LocalHello returns the Hello this build sends for role.
 func LocalHello(role Role, software string, features ...string) Hello {
 	return Hello{

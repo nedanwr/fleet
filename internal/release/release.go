@@ -7,9 +7,17 @@
 // into them ([PublicKey]), so a binary is only ever installed as an update
 // if the release key signed it, for a version no older than the running one.
 //
-//	manifest.json      {"version": "v0.1.0-beta.1", "files": {"fleet-node_linux_amd64": {...}, ...}}
+//	manifest.json      {"version": "v0.2.0", "compat": {...}, "files": {"fleet-node_linux_amd64": {...}, ...}}
 //	manifest.json.sig  base64 Ed25519 signature over SignedPayload(manifest.json)
 //	SHA256SUMS         the same hashes in sha256sum format, for people
+//
+// One semver tag stream holds every release, but a release need not carry
+// every binary: a node-only release ships just fleet-node_* (a node fix
+// without a plane update), a plane-only one just fleet-plane_*. Compat says
+// which planes may hand a release's node binaries out (see
+// [Manifest.CompatibleWith]); manifests from before it have none, and
+// parsers from before it ignore it, so nodes of any version still verify
+// new manifests.
 //
 // The package uses only the standard library: the supervisor imports it.
 package release
@@ -80,8 +88,62 @@ type File struct {
 
 // Manifest lists a release's binaries.
 type Manifest struct {
-	Version string          `json:"version"`
-	Files   map[string]File `json:"files"`
+	Version string `json:"version"`
+	// Compat says which planes may hand this release's node binaries to
+	// nodes. Nil in manifests made before it existed: such a release's
+	// nodes go only with the plane of the same version.
+	Compat *Compat         `json:"compat,omitempty"`
+	Files  map[string]File `json:"files"`
+}
+
+// Compat is a release's compatibility statement.
+type Compat struct {
+	// Proto is the range of plane-node protocol versions (see package
+	// proto) the release's binaries speak, lowest first.
+	Proto [2]uint16 `json:"proto"`
+	// MinPlane is the oldest plane release that may hand out this
+	// release's node binaries; empty for any plane that speaks Proto.
+	MinPlane string `json:"min_plane,omitempty"`
+}
+
+func (c *Compat) validate() error {
+	if c.Proto[0] == 0 || c.Proto[0] > c.Proto[1] {
+		return fmt.Errorf("invalid protocol range %d..%d", c.Proto[0], c.Proto[1])
+	}
+	if c.MinPlane != "" {
+		if _, ok := Compare(c.MinPlane, c.MinPlane); !ok {
+			return fmt.Errorf("min_plane %q is not a release version", c.MinPlane)
+		}
+	}
+	return nil
+}
+
+// Has reports whether the release has cmd's binary for goos/goarch.
+func (m *Manifest) Has(cmd, goos, goarch string) bool {
+	_, ok := m.Files[AssetName(cmd, goos, goarch)]
+	return ok
+}
+
+// CompatibleWith reports whether a plane running planeVersion, speaking
+// protocol versions protoMin..protoMax, may hand this release's node
+// binaries to its nodes. A plane's own release always may. Otherwise the
+// release must say so: its protocol range overlaps the plane's, and the
+// plane is a release no older than MinPlane. A manifest without Compat is
+// compatible with its own version's plane only, as before Compat existed.
+func (m *Manifest) CompatibleWith(planeVersion string, protoMin, protoMax uint16) bool {
+	if m.Version == planeVersion {
+		return true
+	}
+	c := m.Compat
+	if c == nil || c.Proto[0] > protoMax || protoMin > c.Proto[1] {
+		return false
+	}
+	if c.MinPlane == "" {
+		_, ok := Compare(planeVersion, planeVersion)
+		return ok
+	}
+	cmp, ok := Compare(planeVersion, c.MinPlane)
+	return ok && cmp >= 0
 }
 
 // ctxManifest separates release signatures from every other Fleet signature.
@@ -142,6 +204,11 @@ func Parse(manifest []byte) (*Manifest, error) {
 	if err := ValidVersion(m.Version); err != nil {
 		return nil, fmt.Errorf("release: manifest: %w", err)
 	}
+	if m.Compat != nil {
+		if err := m.Compat.validate(); err != nil {
+			return nil, fmt.Errorf("release: manifest compat: %w", err)
+		}
+	}
 	for name, f := range m.Files {
 		if err := ValidSHA256(f.SHA256); err != nil || f.Size <= 0 {
 			return nil, fmt.Errorf("release: manifest entry %q is malformed", name)
@@ -182,13 +249,19 @@ func HashFile(path string) (File, error) {
 	return Hash(f)
 }
 
-// Build hashes the named files in dir into a manifest for version, and
-// returns its JSON and the matching SHA256SUMS text.
-func Build(dir, version string, names []string) (manifest, sums []byte, err error) {
+// Build hashes the named files in dir into a manifest for version with
+// compat (nil for none), and returns its JSON and the matching SHA256SUMS
+// text.
+func Build(dir, version string, names []string, compat *Compat) (manifest, sums []byte, err error) {
 	if err := ValidVersion(version); err != nil {
 		return nil, nil, err
 	}
-	m := Manifest{Version: version, Files: map[string]File{}}
+	if compat != nil {
+		if err := compat.validate(); err != nil {
+			return nil, nil, err
+		}
+	}
+	m := Manifest{Version: version, Compat: compat, Files: map[string]File{}}
 	names = slices.Sorted(slices.Values(names))
 	var sb bytes.Buffer
 	for _, n := range names {

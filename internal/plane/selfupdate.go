@@ -42,6 +42,10 @@ type PlaneUpdateStatus struct {
 	// why not, and what to do instead.
 	CanUpdate bool   `json:"can_update"`
 	Reason    string `json:"reason,omitempty"`
+	// Node is the node release the plane hands out. Node releases come
+	// apart from the plane's, so nodes may be updated to a newer version
+	// than the plane runs.
+	Node NodeReleaseStatus `json:"node"`
 }
 
 // PlaneUpdateResult answers an update of the plane.
@@ -67,8 +71,9 @@ type selfUpdater struct {
 	checkedAt time.Time
 }
 
-// latestRelease is fetch.Latest; a test hook.
-var latestRelease = fetch.Latest
+// latestRelease is fetch.LatestPlane: node-only releases are not plane
+// updates. A test hook.
+var latestRelease = fetch.LatestPlane
 
 // CheckPlaneUpdate reports whether a newer release is out, asking GitHub at
 // most every few hours unless refresh is set.
@@ -101,6 +106,7 @@ func (p *Plane) CheckPlaneUpdate(ctx context.Context, refresh bool) PlaneUpdateS
 		// A development build: any release is a different build.
 		st.Available = st.Latest != "" && st.Latest != version.Version
 	}
+	st.Node = p.nodeReleaseStatus(ctx, refresh)
 	return st
 }
 
@@ -179,7 +185,7 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 	res.To, res.Trust = s.To, s.Trust
 	if path, err := s.UpdateSibling(ctx); err == nil {
 		res.Node = path
-	} else if !errors.Is(err, selfupdate.ErrNoSibling) {
+	} else if !errors.Is(err, selfupdate.ErrNoSibling) && !errors.Is(err, selfupdate.ErrPlaneOnly) {
 		res.Warning = fmt.Sprintf("%s was not updated: %v", path, err)
 		p.log.Warn("node binary next to the plane not updated", "path", path, "err", err)
 	}

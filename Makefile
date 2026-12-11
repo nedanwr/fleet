@@ -13,6 +13,14 @@ GOFLAGS := -trimpath
 TARGETS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
 CMDS    := fleet-plane fleet-node
 
+# COMPONENTS picks the binaries of a release: all (default), node (a node
+# fix shipped without a plane update) or plane. MIN_PLANE is the oldest
+# plane that may hand out the release's node binaries (default: the release
+# itself); set it for a node-only release meant for planes already out.
+COMPONENTS ?= all
+MIN_PLANE  ?=
+RELEASE_CMDS := $(if $(filter node,$(COMPONENTS)),fleet-node,$(if $(filter plane,$(COMPONENTS)),fleet-plane,$(CMDS)))
+
 export CGO_ENABLED := 0
 
 .PHONY: all build build-all release web test vet fmt-check check clean
@@ -39,18 +47,21 @@ build-all:
 ## the GitHub release assets (fleet-node_linux_amd64, ...), plus
 ## manifest.json, its signature and SHA256SUMS. Needs a release VERSION tag,
 ## RELEASE_PUBKEY, and the private key in RELEASE_KEY (a file) or
-## $$FLEET_RELEASE_KEY. Build the dashboard first ('make web').
+## $$FLEET_RELEASE_KEY. Build the dashboard first ('make web') unless
+## COMPONENTS=node. For COMPONENTS (node|plane|all) and MIN_PLANE see above.
 release:
 	@[ -n "$(RELEASE_PUBKEY)" ] || { echo "RELEASE_PUBKEY is not set"; exit 1; }
+	@case "$(COMPONENTS)" in node|plane|all) ;; *) echo "COMPONENTS must be node, plane or all"; exit 1 ;; esac
 	@rm -rf dist/release && mkdir -p dist/release
 	@for t in $(TARGETS); do \
 	  os=$${t%/*}; arch=$${t#*/}; ext=; [ $$os = windows ] && ext=.exe; \
-	  for c in $(CMDS); do \
+	  for c in $(RELEASE_CMDS); do \
 	    echo "$$os/$$arch $$c"; \
 	    GOOS=$$os GOARCH=$$arch go build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o dist/release/$${c}_$${os}_$${arch}$$ext ./cmd/$$c || exit 1; \
 	  done; \
 	done
-	go run ./cmd/fleet-release sign -dir dist/release -version $(VERSION) $(if $(RELEASE_KEY),-key $(RELEASE_KEY))
+	go run ./cmd/fleet-release sign -dir dist/release -version $(VERSION) -component $(COMPONENTS) \
+	  $(if $(MIN_PLANE),-min-plane $(MIN_PLANE)) $(if $(RELEASE_KEY),-key $(RELEASE_KEY))
 	go run ./cmd/fleet-release verify -dir dist/release -pubkey $(RELEASE_PUBKEY)
 
 ## web: compile the Effect UI dashboard into web/dist (embedded by fleet-plane)

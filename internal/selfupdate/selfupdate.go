@@ -109,7 +109,9 @@ func Prepare(ctx context.Context, o Options) (*Staged, error) {
 			return nil, ErrNoKey
 		}
 		if s.To = o.Version; s.To == "" {
-			if s.To, err = fetch.Latest(ctx, o.Current); err != nil {
+			// Releases without this platform's plane (node-only ones) are
+			// not plane updates.
+			if s.To, err = fetch.LatestPlane(ctx, o.Current); err != nil {
 				return nil, fmt.Errorf("looking up the newest release: %w", err)
 			}
 			// Newer than any release (a pre-release since withdrawn, say):
@@ -162,6 +164,10 @@ func (s *Staged) download(ctx context.Context) error {
 		return err
 	}
 	s.manifest, s.sig = manifest, sig
+	if !m.Has(PlaneCmd, runtime.GOOS, runtime.GOARCH) {
+		return fmt.Errorf("release %s has no %s for %s/%s (it is a node-only release, or not built for this platform)",
+			m.Version, PlaneCmd, runtime.GOOS, runtime.GOARCH)
+	}
 	s.Path, s.Trust = filepath.Join(s.dir, exeName(PlaneCmd)), TrustRelease
 	if s.key == nil {
 		s.Trust = TrustUnverified
@@ -259,6 +265,10 @@ func (s *Staged) Sibling() string {
 // ErrNoSibling means there is no node binary next to the plane.
 var ErrNoSibling = errors.New("no fleet-node next to fleet-plane")
 
+// ErrPlaneOnly means the release has no node binary for this platform (a
+// plane-only release), so the one next to the plane was left as it is.
+var ErrPlaneOnly = errors.New("the release has no fleet-node for this platform; the node binary next to the plane was left as it is")
+
 // UpdateSibling replaces the node binary next to the target with the same
 // release's, so the plane keeps handing out a node that matches it. Only a
 // downloaded release has one to give; a node binary a node service runs
@@ -277,6 +287,9 @@ func (s *Staged) UpdateSibling(ctx context.Context) (string, error) {
 	m, err := release.Parse(s.manifest)
 	if err != nil {
 		return path, err
+	}
+	if !m.Has(NodeCmd, runtime.GOOS, runtime.GOARCH) {
+		return path, ErrPlaneOnly
 	}
 	staged := filepath.Join(s.dir, exeName(NodeCmd))
 	// The plane chose this release, so a node binary newer than it is

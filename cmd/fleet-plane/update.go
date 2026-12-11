@@ -25,8 +25,9 @@ Updates the plane itself: downloads the newest release's fleet-plane (or
 manifest as nodes check theirs, makes sure it runs, replaces the binary
 the plane runs, and restarts the plane on it: the running plane (in the
 background service or a terminal) restarts in place, keeping its flags.
-A fleet-node next to fleet-plane is updated to the same release, since the
-plane hands it out to nodes.
+A fleet-node next to fleet-plane is updated to the same release, if it
+has one. Releases without a fleet-plane for this machine (node-only
+releases) are not plane updates.
 
   fleet plane update                      the newest release
   fleet plane update --version v0.2.0     a given release
@@ -91,7 +92,7 @@ func updatePlane(args []string) error {
 	}
 
 	if *check {
-		latest, err := fetch.Latest(ctx, current)
+		latest, err := fetch.LatestPlane(ctx, current)
 		if err != nil {
 			return fmt.Errorf("looking up the newest release: %w", err)
 		}
@@ -136,12 +137,14 @@ func updatePlane(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "Replaced %s: %s.\n", target, s.Describe())
 	if path, err := s.UpdateSibling(ctx); err == nil {
-		fmt.Fprintf(os.Stderr, "Updated %s to the same release; the plane hands it out to nodes.\n", path)
+		fmt.Fprintf(os.Stderr, "Updated %s to the same release.\n", path)
+	} else if errors.Is(err, selfupdate.ErrPlaneOnly) {
+		fmt.Fprintf(os.Stderr, "%s is a plane-only release; %s was left as it is.\n", s.To, path)
 	} else if !errors.Is(err, selfupdate.ErrNoSibling) {
 		fmt.Fprintf(os.Stderr, "Note: %s was not updated: %v\n", path, err)
 	}
 	if s.To != "" {
-		fmt.Fprintln(os.Stderr, "Nodes update separately: 'fleet node update --all', or from the dashboard.")
+		fmt.Fprintln(os.Stderr, "Nodes update separately, to the newest node release that works with this plane: 'fleet node update --all', or from the dashboard.")
 	}
 
 	switch {
@@ -213,18 +216,21 @@ func updateNodes(args []string) error {
   fleet node update <node>... | --all     update nodes through the plane
   fleet node update --binary <file>       install a node binary on this machine (see 'fleet-node update -h')
 
-Sends each node the node binary this plane serves for its platform (from
---node-binaries, or this plane's own release), signed by the plane. The
-node's supervisor checks the release signature (or that its elevation is
+Sends each node the node binary this plane hands out for its platform,
+in an order signed by the plane: from --node-binaries if set, else the
+newest node release that works with this plane (serve's --node-release
+picks another), which may be newer than the plane itself. The node's
+supervisor checks the release signature (or that its elevation is
 always), installs it and restarts. <node> is a node ID or hostname; --all
-updates every online node that runs a different version. Run it where the
-plane runs. The plane itself updates with 'fleet plane update'.
+updates every online node that runs an older (or, for development builds,
+a different) version. Run it where the plane runs. This machine's own
+node runs inside the plane and updates with it: 'fleet plane update'.
 
 Flags:
 `)
 		fs.PrintDefaults()
 	}
-	all := fs.Bool("all", false, "update every online node that runs a different version")
+	all := fs.Bool("all", false, "update every online node that runs an older version than the plane hands out")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -236,6 +242,11 @@ Flags:
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	targets := fs.Args()
+	// Have the plane look for a newer node release, if it has not lately.
+	// A failure is not fatal: it then hands out what it knows.
+	if st, err := ac.PlaneUpdate(ctx, false); err == nil && st.Node.Error != "" {
+		fmt.Fprintf(os.Stderr, "Note: could not look for newer node releases: %s\n", st.Node.Error)
+	}
 	if *all {
 		list, err := ac.Nodes(ctx)
 		if err != nil {
@@ -247,7 +258,7 @@ Flags:
 			}
 		}
 		if len(targets) == 0 {
-			fmt.Fprintln(os.Stderr, "Every online node already runs this plane's version.")
+			fmt.Fprintln(os.Stderr, "Every online node already runs the node release this plane hands out (or newer).")
 			return nil
 		}
 	}
@@ -258,6 +269,8 @@ Flags:
 		case err != nil:
 			failed++
 			fmt.Fprintf(os.Stderr, "%s: %v\n", t, err)
+		case !res.Restarting && res.To != "" && res.To != res.From:
+			fmt.Fprintf(os.Stderr, "%s: runs %s, newer than %s that this plane hands out; left as it is\n", t, res.From, res.To)
 		case !res.Restarting:
 			fmt.Fprintf(os.Stderr, "%s: already runs %s\n", t, res.From)
 		default:

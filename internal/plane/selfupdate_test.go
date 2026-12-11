@@ -108,7 +108,7 @@ func TestUpdatePlaneFromDashboard(t *testing.T) {
 		os.WriteFile(filepath.Join(rel, n), data, 0o755)
 		names = append(names, n)
 	}
-	manifest, _, _ := release.Build(rel, "v0.2.0", names)
+	manifest, _, _ := release.Build(rel, "v0.2.0", names, nil)
 	os.WriteFile(filepath.Join(rel, release.ManifestName), manifest, 0o644)
 	os.WriteFile(filepath.Join(rel, release.SigName), release.Sign(key, manifest), 0o644)
 	srv := httptest.NewServer(http.FileServer(http.Dir(filepath.Dir(rel))))

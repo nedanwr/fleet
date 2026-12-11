@@ -27,8 +27,12 @@ type session struct {
 	peer     Peer
 	since    time.Time
 	software string
-	done     chan struct{} // closed when serve returns
-	ids      *proto.IDs
+	// hello is the node's hello: its protocol range and the features it
+	// advertises (proto.Feature*); proto is the negotiated version.
+	hello proto.Hello
+	proto uint16
+	done  chan struct{} // closed when serve returns
+	ids   *proto.IDs
 
 	mu      sync.Mutex
 	why     string // why the session ended, if the plane ended it

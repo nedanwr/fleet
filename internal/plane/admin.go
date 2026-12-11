@@ -513,6 +513,19 @@ func (c *AdminClient) SetElevation(ctx context.Context, node, elevation string) 
 	return res, err
 }
 
+// PlaneUpdate reports whether a newer plane release is out and which node
+// release the plane hands out, asking GitHub if what the plane knows is
+// stale (or now, with refresh).
+func (c *AdminClient) PlaneUpdate(ctx context.Context, refresh bool) (PlaneUpdateStatus, error) {
+	var res PlaneUpdateStatus
+	path := "/admin/plane/update"
+	if refresh {
+		path += "?refresh=1"
+	}
+	err := c.do(ctx, http.MethodGet, path, nil, &res)
+	return res, err
+}
+
 // UpdateNode installs the plane's node binary on a node, which restarts on
 // it. The transfer can outlast the client's usual timeout, so only ctx
 // bounds it.

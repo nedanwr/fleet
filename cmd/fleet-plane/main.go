@@ -156,6 +156,7 @@ type serveFlags struct {
 	localNode   *bool
 	logFile     *string
 	bins        stringList
+	nodeRelease *string
 }
 
 func newServeFlags(name, args string) *serveFlags {
@@ -169,7 +170,8 @@ func newServeFlags(name, args string) *serveFlags {
 	f.ui = fs.String("ui", plane.DefaultUIAddr, "loopback `address` for the dashboard; empty to disable")
 	f.localNode = fs.Bool("local-node", true, "run a node for this machine inside the plane")
 	f.logFile = fs.String("log-file", "", "append logs to this `file` instead of stderr")
-	fs.Var(&f.bins, "node-binaries", "`directory` of fleet-node binaries for installers (fleet-node_<os>_<arch>); repeatable")
+	fs.Var(&f.bins, "node-binaries", "`directory` of fleet-node binaries for installers and node updates (fleet-node_<os>_<arch>), used before any release; repeatable")
+	f.nodeRelease = fs.String("node-release", plane.NodeReleaseLatest, "node `release` to hand out: latest (the newest that works with this plane), own (this plane's release), or a version such as v0.2.1")
 	return f
 }
 
@@ -179,6 +181,9 @@ func (f *serveFlags) parse(args []string) error {
 	}
 	if *f.outputLimit < 1024 {
 		return fmt.Errorf("--output-limit must be at least 1024")
+	}
+	if err := plane.CheckNodeRelease(*f.nodeRelease); err != nil {
+		return err
 	}
 	return nil
 }
@@ -217,7 +222,7 @@ func serve(args []string) error {
 	o := plane.ServeOptions{
 		StateDir: *f.state, Hostname: *f.hostname, HTTPS: *f.https, Verbose: *f.verbose, Logger: log,
 		OutputLimit: *f.outputLimit, OutputRetention: *f.retention,
-		UIAddr: *f.ui, LocalNode: *f.localNode, NodeBinaries: f.bins, Executable: exe,
+		UIAddr: *f.ui, LocalNode: *f.localNode, NodeBinaries: f.bins, NodeRelease: *f.nodeRelease, Executable: exe,
 	}
 	if web.Built() {
 		o.UI = web.Dist()
@@ -299,8 +304,11 @@ func nodes(args []string) error {
 			status = "offline, seen " + ago(n.LastSeen) + " ago"
 		}
 		sw := prof.Software
-		if n.UpdateAvailable {
-			sw += " (update available)"
+		switch {
+		case n.UpdateAvailable:
+			sw += " (update to " + n.UpdateTarget + ")"
+		case n.NewerThanPlane:
+			sw += " (newer than the plane)"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s/%s\t%s\t%s\t%s\n", n.ID, n.Hostname, prof.OS, prof.Arch, status, sw, n.Fingerprint)
 	}

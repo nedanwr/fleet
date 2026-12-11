@@ -1,6 +1,7 @@
 package plane
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -8,9 +9,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/nedanwr/fleet/internal/release"
 	"github.com/nedanwr/fleet/internal/version"
@@ -32,20 +33,28 @@ var platforms = map[string]bool{
 }
 
 // releaseURL is where tagged releases publish node binaries; the plane
-// redirects there when it has no local copy for a platform.
+// redirects installers there when it has no local copy for a platform.
 const releaseURL = "https://github.com/nedanwr/fleet/releases/download/%s/fleet-node_%s_%s%s"
 
 var releaseTag = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$`)
 
-// Binaries locates node binaries to hand to installers.
+// Binaries locates node binaries to hand to installers and nodes.
+//
+// Binaries in Dirs (--node-binaries) always win. Otherwise a release build
+// hands out the node release it resolves for the platform (see
+// Plane.nodeTarget), kept in Cache/<version>/, then its own release's, then
+// whatever the Defaults hold.
 type Binaries struct {
-	// Dirs are searched in order for fleet-node_<os>_<arch>[.exe],
+	// Dirs are searched first, in order, for fleet-node_<os>_<arch>[.exe],
 	// <os>_<arch>/fleet-node[.exe] (the layout of 'make build-all'), and,
 	// for this machine's own platform, fleet-node[.exe].
 	Dirs []string
+	// Defaults are searched the same way when no release binary is found
+	// (development builds, or offline).
+	Defaults []string
 	// Cache is where a release build of the plane keeps node binaries it
-	// fetched from its own GitHub release, to update nodes with; searched
-	// after Dirs. Empty disables fetching.
+	// fetched from GitHub releases, one directory per release version.
+	// Empty disables fetching.
 	Cache string
 }
 
@@ -62,11 +71,27 @@ func DefaultBinaryDirs(stateDir string) []string {
 	return append(dirs, filepath.Join(stateDir, "bin"))
 }
 
-// Find returns the path of the node binary for goos/goarch.
+// Find returns the path of the node binary for goos/goarch in Dirs or
+// Defaults, without fetching anything.
 func (b Binaries) Find(goos, goarch string) (string, error) {
 	if !platforms[goos+"/"+goarch] {
 		return "", fmt.Errorf("unsupported platform %s/%s", goos, goarch)
 	}
+	if p, ok := b.find(b.Dirs, goos, goarch); ok {
+		return p, nil
+	}
+	if p, ok := b.find(b.Defaults, goos, goarch); ok {
+		return p, nil
+	}
+	return "", errNoBinary(goos, goarch)
+}
+
+func errNoBinary(goos, goarch string) error {
+	return fmt.Errorf("no fleet-node binary for %s/%s; build it with 'make build-all' and start the plane with --node-binaries <dir>", goos, goarch)
+}
+
+// find searches dirs for the node binary for goos/goarch.
+func (b Binaries) find(dirs []string, goos, goarch string) (string, bool) {
 	ext := ""
 	if goos == "windows" {
 		ext = ".exe"
@@ -78,10 +103,6 @@ func (b Binaries) Find(goos, goarch string) (string, error) {
 	if goos == runtime.GOOS && goarch == runtime.GOARCH {
 		names = append(names, "fleet-node"+ext)
 	}
-	dirs := b.Dirs
-	if b.Cache != "" {
-		dirs = append(slices.Clip(dirs), b.Cache)
-	}
 	for _, d := range dirs {
 		if b.staleCache(d) {
 			continue
@@ -89,17 +110,16 @@ func (b Binaries) Find(goos, goarch string) (string, error) {
 		for _, n := range names {
 			p := filepath.Join(d, n)
 			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
-				return p, nil
+				return p, true
 			}
 		}
 	}
-	return "", fmt.Errorf("no fleet-node binary for %s/%s; build it with 'make build-all' and start the plane with --node-binaries <dir>", goos, goarch)
+	return "", false
 }
 
-// staleCache reports whether dir is the release cache and holds another
-// release than this plane's, as it does after the plane is updated: the
-// plane then fetches its own release's node binaries again rather than
-// hand out old ones.
+// staleCache reports whether dir is the cache's top directory holding
+// another release than this plane's, as planes before per-version cache
+// directories left it: such binaries are not handed out.
 func (b Binaries) staleCache(dir string) bool {
 	if b.Cache == "" || filepath.Clean(dir) != filepath.Clean(b.Cache) || !releaseTag.MatchString(version.Version) {
 		return false
@@ -112,22 +132,62 @@ func (b Binaries) staleCache(dir string) bool {
 	return err == nil && m.Version != version.Version
 }
 
+// cacheDir is where release v's node binaries are cached.
+func (b Binaries) cacheDir(v string) string {
+	return filepath.Join(b.Cache, v)
+}
+
+// cached returns release v's node binary for goos/goarch from the cache,
+// or nil.
+func (b Binaries) cached(v, goos, goarch string) *NodeBinary {
+	if b.Cache == "" || !releaseTag.MatchString(v) {
+		return nil
+	}
+	path, ok := b.find([]string{b.cacheDir(v)}, goos, goarch)
+	if !ok {
+		return nil
+	}
+	nb, err := b.binaryAt(path, goos, goarch)
+	if err != nil || nb.Version != v {
+		return nil
+	}
+	return nb
+}
+
+// localRelease returns a node binary for goos/goarch in Defaults that a
+// signed manifest beside it says is release v's, or nil.
+func (b Binaries) localRelease(v, goos, goarch string) *NodeBinary {
+	path, ok := b.find(b.Defaults, goos, goarch)
+	if !ok {
+		return nil
+	}
+	nb, err := b.binaryAt(path, goos, goarch)
+	if err != nil || nb.Version != v || len(nb.ManifestSig) == 0 {
+		return nil
+	}
+	return nb
+}
+
 func (p *Plane) handleDownload(w http.ResponseWriter, r *http.Request) {
 	goos, goarch := r.PathValue("os"), r.PathValue("arch")
-	path, err := p.binaries.Find(goos, goarch)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	// Installers are not kept waiting for a download: without a local copy
+	// of the release the plane hands out, they are sent to GitHub for it.
+	bin, target, err := p.nodeBinary(ctx, goos, goarch, false)
 	if err != nil {
-		if platforms[goos+"/"+goarch] && releaseTag.MatchString(version.Version) {
+		if platforms[goos+"/"+goarch] && releaseTag.MatchString(target) {
 			ext := ""
 			if goos == "windows" {
 				ext = ".exe"
 			}
-			http.Redirect(w, r, fmt.Sprintf(releaseURL, version.Version, goos, goarch, ext), http.StatusFound)
+			http.Redirect(w, r, fmt.Sprintf(releaseURL, target, goos, goarch, ext), http.StatusFound)
 			return
 		}
 		httpError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(bin.Path)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err.Error())
 		return
