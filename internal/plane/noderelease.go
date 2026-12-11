@@ -64,7 +64,9 @@ const (
 	lookupRefresh               // ask GitHub now
 )
 
-// nodeResolver remembers the release list and verified manifests.
+// nodeResolver remembers the release list and verified manifests. Network
+// calls run without mu, which only guards publishing and reading what they
+// found, so lookupCached readers never wait on GitHub.
 type nodeResolver struct {
 	mu        sync.Mutex
 	list      []fetch.Release
@@ -75,6 +77,9 @@ type nodeResolver struct {
 	resolved map[string]string
 	// local remembers the versions of binaries in --node-binaries.
 	local map[string]localBinary
+	// inflight holds a channel, closed when done, for each network call
+	// under way, so concurrent lookups share it.
+	inflight map[string]chan struct{}
 }
 
 type localBinary struct {
@@ -87,6 +92,34 @@ type manifestEntry struct {
 	m   *release.Manifest
 	err error
 	at  time.Time
+}
+
+// share runs fn, which publishes its result under r.mu, unless a call for
+// key is already under way; then it waits for that one (or ctx) instead.
+// r.mu must not be held.
+func (r *nodeResolver) share(ctx context.Context, key string, fn func()) {
+	r.mu.Lock()
+	if ch, ok := r.inflight[key]; ok {
+		r.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		return
+	}
+	if r.inflight == nil {
+		r.inflight = map[string]chan struct{}{}
+	}
+	ch := make(chan struct{})
+	r.inflight[key] = ch
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.inflight, key)
+		r.mu.Unlock()
+		close(ch)
+	}()
+	fn()
 }
 
 // nodeTarget returns the release whose node binary the plane hands out for
@@ -118,35 +151,53 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 	}
 
 	r := &p.nodes
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	now := p.now()
+	r.mu.Lock()
 	ttl := latestTTL
 	if r.listErr != nil {
 		ttl = latestErrorTTL
 	}
-	if l == lookupRefresh || (l == lookupNetwork && (r.checkedAt.IsZero() || now.Sub(r.checkedAt) > ttl)) {
-		lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		list, err := listReleases(lctx)
-		cancel()
-		r.checkedAt, r.listErr = now, err
-		if err != nil {
-			p.log.Warn("listing node releases", "err", err)
-		} else {
-			r.list = list
-		}
+	stale := r.checkedAt.IsZero() || now.Sub(r.checkedAt) > ttl
+	r.mu.Unlock()
+	if l == lookupRefresh || (l == lookupNetwork && stale) {
+		r.share(ctx, "list", func() {
+			lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			list, err := listReleases(lctx)
+			cancel()
+			if err != nil {
+				p.log.Warn("listing node releases", "err", err)
+			}
+			r.mu.Lock()
+			r.checkedAt, r.listErr = now, err
+			if err == nil {
+				r.list = list
+			}
+			r.mu.Unlock()
+		})
 	}
+
+	r.mu.Lock()
+	list, listErr := r.list, r.listErr
 	if r.resolved == nil {
 		r.resolved = map[string]string{}
 		r.manifests = map[string]manifestEntry{}
 	}
+	r.mu.Unlock()
 	platform := goos + "/" + goarch
 	asset := release.AssetName("fleet-node", goos, goarch)
-	if r.list != nil {
+	resolve := func(v string) (string, error) {
+		r.mu.Lock()
+		r.resolved[platform] = v
+		r.mu.Unlock()
+		return v, listErr
+	}
+	if list != nil {
 		fetched := 0
 	candidates:
-		for _, v := range fetch.Candidates(r.list, own, asset) {
+		for _, v := range fetch.Candidates(list, own, asset) {
+			r.mu.Lock()
 			e, ok := r.manifests[v]
+			r.mu.Unlock()
 			switch {
 			case ok && (e.err == nil || l == lookupCached || now.Sub(e.at) < latestErrorTTL):
 			case l == lookupCached, fetched >= maxManifestFetches:
@@ -154,29 +205,49 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 				break candidates
 			default:
 				fetched++
-				mctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-				e.m, _, _, e.err = fetchManifest(mctx, v, key)
-				cancel()
-				e.at = now
-				r.manifests[v] = e
-				if e.err != nil {
-					p.log.Warn("reading a release manifest", "version", v, "err", e.err)
+				r.share(ctx, "manifest "+v, func() {
+					var e manifestEntry
+					mctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+					e.m, _, _, e.err = fetchManifest(mctx, v, key)
+					cancel()
+					e.at = now
+					if e.err != nil {
+						p.log.Warn("reading a release manifest", "version", v, "err", e.err)
+					}
+					r.mu.Lock()
+					r.manifests[v] = e
+					r.mu.Unlock()
+				})
+				r.mu.Lock()
+				e, ok = r.manifests[v]
+				r.mu.Unlock()
+				if !ok {
+					// Waited on another lookup's fetch and gave up.
+					break candidates
 				}
 			}
 			if e.err == nil && e.m.Has("fleet-node", goos, goarch) && e.m.CompatibleWith(own, proto.MinVersion, proto.Version) {
-				r.resolved[platform] = v
-				return v, r.listErr
+				return resolve(v)
 			}
 		}
 	}
-	if v, ok := r.resolved[platform]; ok {
-		return v, r.listErr
+	r.mu.Lock()
+	v, ok := r.resolved[platform]
+	r.mu.Unlock()
+	if ok {
+		return v, listErr
 	}
 	if v := p.binaries.newestCached(key, own, goos, goarch); v != "" {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		// A lookup that finished meanwhile knows better than the cache.
+		if found, ok := r.resolved[platform]; ok {
+			return found, listErr
+		}
 		r.resolved[platform] = v
-		return v, r.listErr
+		return v, listErr
 	}
-	return own, r.listErr
+	return own, listErr
 }
 
 // newestCached returns the newest release in the cache with a verified
