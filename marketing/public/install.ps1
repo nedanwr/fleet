@@ -28,6 +28,15 @@ function Install-Fleet {
     }
     $base = "https://github.com/$repo/releases/download/$version"
 
+    # Whether to (re)start the plane as a background service; registering
+    # the task needs an elevated PowerShell.
+    $why = $null
+    if ($env:FLEET_NO_SERVICE) {
+        $why = 'FLEET_NO_SERVICE is set'
+    } elseif (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        $why = 'this PowerShell is not elevated'
+    }
+
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fleet-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
@@ -47,9 +56,14 @@ function Install-Fleet {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $bin = Join-Path $dir 'fleet-plane.exe'
         # Windows will not replace a running binary: stop the plane's
-        # service first; it is started again below.
-        if (Test-Path $bin) {
-            & schtasks /End /TN '\Fleet\fleet-plane' 2>&1 | Out-Null
+        # service first, but only when it is started again below.
+        if (-not $why -and (Test-Path $bin)) {
+            # A missing task writes to stderr, which Windows PowerShell 5.1
+            # turns into a terminating error under 'Stop'.
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try { & schtasks /End /TN '\Fleet\fleet-plane' 2>&1 | Out-Null }
+            finally { $ErrorActionPreference = $prevEap }
             for ($i = 0; $i -lt 20; $i++) {
                 if (-not (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $bin })) { break }
                 Start-Sleep -Milliseconds 500
@@ -82,14 +96,7 @@ function Install-Fleet {
 
     # Run the plane as a background service: installed on a first install,
     # restarted on the new binary (keeping its flags) on an upgrade.
-    # Registering the task needs an elevated PowerShell.
     Write-Host ""
-    $why = $null
-    if ($env:FLEET_NO_SERVICE) {
-        $why = 'FLEET_NO_SERVICE is set'
-    } elseif (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        $why = 'this PowerShell is not elevated'
-    }
     if (-not $why) {
         Write-Host "Starting the plane in the background (it joins your tailnet as 'fleet')."
         & $bin service install
