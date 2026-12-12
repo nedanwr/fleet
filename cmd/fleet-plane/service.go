@@ -205,8 +205,12 @@ var (
 	uiLine    = regexp.MustCompile(`dashboard ready: open (\S+?)"?$`)
 	// The error a failed 'serve' logs (--log-file) or prints (stderr).
 	failLine   = regexp.MustCompile(`(?m)(level=ERROR .*|^fleet plane serve: .*)$`)
+	exitLine   = regexp.MustCompile(`(?m)^fleet plane serve: .*$`)
 	errTimeout = errors.New("timed out")
 )
+
+// startMarker is the first line 'serve' logs.
+const startMarker = "starting plane"
 
 // waitReady follows the log from offset until the plane is ready, printing
 // the Tailscale login URL if it needs one. Interrupting it leaves the
@@ -227,12 +231,13 @@ func waitReady(logFile string, offset int64) error {
 			buf.Write(b)
 		}
 		// Only what the new process wrote: the one it replaced may have
-		// logged its own shutdown after offset.
-		cur := buf.String()
-		if i := strings.Index(cur, "joining tailnet"); i >= 0 {
-			cur = cur[i:]
-		} else {
-			cur = ""
+		// logged its own shutdown after offset. A failure before the
+		// marker (bad flags, an unopenable log) still counts: only the
+		// new process prints those.
+		all := buf.String()
+		cur := ""
+		if i := strings.Index(all, startMarker); i >= 0 {
+			cur = all[i:]
 		}
 		lines := strings.Split(cur, "\n")
 		for _, line := range lines {
@@ -259,7 +264,11 @@ func waitReady(logFile string, offset int64) error {
 				return nil
 			}
 		}
-		if m := failLine.FindString(cur); m != "" {
+		m := failLine.FindString(cur)
+		if m == "" {
+			m = exitLine.FindString(all)
+		}
+		if m != "" {
 			return fmt.Errorf("the plane failed to start: %s\nThe service manager keeps retrying; see %s", strings.TrimSpace(m), logFile)
 		}
 		if time.Now().After(deadline) {
@@ -343,7 +352,7 @@ func serviceStatus(args []string) error {
 	// The last start's login URL, if the plane is still waiting on it.
 	if b, err := os.ReadFile(logFile); err == nil && !answers {
 		last := string(b)
-		if i := strings.LastIndex(last, "joining tailnet"); i >= 0 {
+		if i := strings.LastIndex(last, startMarker); i >= 0 {
 			last = last[i:]
 		}
 		if u := loginURL.FindString(last); u != "" && !readyLine.MatchString(last) {

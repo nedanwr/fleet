@@ -210,6 +210,9 @@ func serve(args []string) error {
 		out = lf
 	}
 	log := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
+	// Marks where this process's log begins, for 'service install' to
+	// follow: logged before anything that can fail.
+	log.Info(startMarker, "pid", os.Getpid())
 	// The binary to restart on after the dashboard updates the plane,
 	// resolved now: on Windows the update moves the running file aside.
 	exe, err := selfPath()
