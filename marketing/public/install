@@ -46,6 +46,7 @@ main() {
 $batch"
 			version=$(printf '%s\n' "$releases" | pick_release "$asset" "${FLEET_PRERELEASE:-}" full)
 			[ -z "$version" ] || break
+			# shellcheck disable=SC2020 # both characters become newlines
 			n=$(printf '%s\n' "$batch" | tr ',{' '\n\n' | awk '/"tag_name"[[:space:]]*:/ { n++ } END { print n + 0 }')
 			[ "$n" -ge 100 ] && [ "$page" -lt 10 ] || break
 			page=$((page + 1))
