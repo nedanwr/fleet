@@ -139,6 +139,19 @@ world'`, &out, &out); err != nil || code != 0 {
 	}
 }
 
+// Listing drops sessions idle past the limit, as a run would.
+func TestListSkipsIdleSessions(t *testing.T) {
+	r := newRunner(t)
+	r.sessions["s-old"] = &session{id: "s-old", lastUsed: time.Now().Add(-maxShellIdle - time.Minute)}
+	r.sessions["s-new"] = &session{id: "s-new", lastUsed: time.Now()}
+	if got := r.listSessions(); len(got) != 1 || got[0].ID != "s-new" {
+		t.Fatalf("listed %+v", got)
+	}
+	if _, ok := r.sessions["s-old"]; ok {
+		t.Fatal("idle session still held")
+	}
+}
+
 func TestJobSteps(t *testing.T) {
 	posixOnly(t)
 	r := newRunner(t)
@@ -331,5 +344,26 @@ func TestCloseRacesStart(t *testing.T) {
 		if state != tools.JobCancelled {
 			t.Fatalf("job %d: state %s, want cancelled", i, state)
 		}
+	}
+}
+
+// TestSessionLimitConcurrent opens many sessions at once: the limit must hold
+// even when the opens race each other.
+func TestSessionLimitConcurrent(t *testing.T) {
+	r := newRunner(t)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 4 * maxSessions {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = r.session(tools.ShellRequest{})
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if n := len(r.sessions); n != maxSessions {
+		t.Fatalf("%d sessions open, limit is %d", n, maxSessions)
 	}
 }

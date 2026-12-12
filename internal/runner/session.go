@@ -83,18 +83,12 @@ func (r *Runner) shell(ctx context.Context, call *node.Call, req tools.ShellRequ
 	return res, nil
 }
 
+var errTooManySessions = &proto.Error{Code: proto.CodeUnavailable, Message: "too many open shell sessions; close some first"}
+
 // session returns the named session, or opens a new one.
 func (r *Runner) session(req tools.ShellRequest) (*session, error) {
 	r.mu.Lock()
-	for id, s := range r.sessions {
-		if s.mu.TryLock() {
-			idle := time.Since(s.lastUsed)
-			s.mu.Unlock()
-			if idle > maxShellIdle {
-				delete(r.sessions, id)
-			}
-		}
-	}
+	r.pruneSessionsLocked()
 	if req.Session != "" {
 		s := r.sessions[req.Session]
 		r.mu.Unlock()
@@ -105,10 +99,10 @@ func (r *Runner) session(req tools.ShellRequest) (*session, error) {
 		}
 		return s, nil
 	}
-	n := len(r.sessions)
+	full := len(r.sessions) >= maxSessions
 	r.mu.Unlock()
-	if n >= maxSessions {
-		return nil, &proto.Error{Code: proto.CodeUnavailable, Message: "too many open shell sessions; close some first"}
+	if full {
+		return nil, errTooManySessions
 	}
 	sh, err := findShell(req.Shell)
 	if err != nil {
@@ -120,14 +114,32 @@ func (r *Runner) session(req tools.ShellRequest) (*session, error) {
 	}
 	s := &session{id: newID("s-"), sh: sh, st: state{cwd: cwd, env: slices.Clone(r.env(sh))}, lastUsed: time.Now()}
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.sessions) >= maxSessions { // recheck: opens race while the lock is released
+		return nil, errTooManySessions
+	}
 	r.sessions[s.id] = s
-	r.mu.Unlock()
 	return s, nil
+}
+
+// pruneSessionsLocked closes sessions idle longer than maxShellIdle. The
+// caller holds r.mu.
+func (r *Runner) pruneSessionsLocked() {
+	for id, s := range r.sessions {
+		if s.mu.TryLock() {
+			idle := time.Since(s.lastUsed)
+			s.mu.Unlock()
+			if idle > maxShellIdle {
+				delete(r.sessions, id)
+			}
+		}
+	}
 }
 
 func (r *Runner) listSessions() []tools.ShellInfo {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneSessionsLocked()
 	out := []tools.ShellInfo{}
 	for _, s := range r.sessions {
 		info := tools.ShellInfo{ID: s.id, Shell: s.sh.Name}
