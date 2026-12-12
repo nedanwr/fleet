@@ -219,7 +219,6 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 	s := &Session{
 		cfg: cfg, conn: conn, version: v, log: c.log(),
 		ids:     proto.NewIDs(proto.RoleNode),
-		pending: map[uint64]chan *proto.Frame{},
 		inbound: map[uint64]*inbound{},
 		handler: c.Handler,
 		ctx:     sctx,
@@ -289,8 +288,8 @@ type Session struct {
 	ctx     context.Context // ends with the session; parent of inbound calls
 	cancel  context.CancelFunc
 
+	pending proto.Pending
 	mu      sync.Mutex
-	pending map[uint64]chan *proto.Frame
 	inbound map[uint64]*inbound
 	err     error
 	done    chan struct{}
@@ -317,11 +316,8 @@ func (s *Session) finish(err error) {
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.err = err
-		for id, ch := range s.pending {
-			close(ch)
-			delete(s.pending, id)
-		}
 		s.mu.Unlock()
+		s.pending.Close(fmt.Errorf("session closed: %w", err))
 		s.cancel()
 		s.conn.CloseNow() //nolint:errcheck
 		close(s.done)
@@ -362,13 +358,7 @@ func (s *Session) readLoop(ping time.Duration) {
 		}
 		switch f.Kind {
 		case proto.KindResponse, proto.KindError:
-			s.mu.Lock()
-			ch := s.pending[f.ID]
-			delete(s.pending, f.ID)
-			s.mu.Unlock()
-			if ch != nil {
-				ch <- f
-			}
+			s.pending.Deliver(f, 0)
 		case proto.KindRequest:
 			s.serveCall(s.ctx, f)
 		case proto.KindCancel:
@@ -390,10 +380,16 @@ func (s *Session) readLoop(ping time.Duration) {
 	}
 }
 
-func (s *Session) send(f *proto.Frame) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// write sends f under the session, never a caller's context: cancelling a
+// write midway would close the whole connection.
+func (s *Session) write(f *proto.Frame) error {
+	ctx, cancel := context.WithTimeout(s.ctx, gateway.IdleTimeout)
 	defer cancel()
-	s.conn.Send(ctx, f) //nolint:errcheck // a dead connection ends the read loop
+	return s.conn.Send(ctx, f)
+}
+
+func (s *Session) send(f *proto.Frame) {
+	s.write(f) //nolint:errcheck // a dead connection ends the read loop
 }
 
 // Call sends a request to the plane and waits for the answer.
@@ -403,45 +399,22 @@ func (s *Session) Call(ctx context.Context, method string, params, result any) e
 	if err != nil {
 		return err
 	}
-	ch := make(chan *proto.Frame, 1)
-	s.mu.Lock()
-	if s.err != nil {
-		s.mu.Unlock()
-		return fmt.Errorf("session closed: %w", s.err)
-	}
-	s.pending[id] = ch
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.pending, id)
-		s.mu.Unlock()
-	}()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// Write under the session, not ctx: cancelling mid-write would close the
-	// whole connection.
-	wctx, cancel := context.WithTimeout(s.ctx, gateway.IdleTimeout)
-	err = s.conn.Send(wctx, req)
-	cancel()
+	w, err := s.pending.Open(id, 1, nil)
 	if err != nil {
 		return err
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case f, ok := <-ch:
-		if !ok {
-			return fmt.Errorf("session closed: %w", s.Err())
-		}
-		if f.Kind == proto.KindError {
-			return f.Error
-		}
-		if result != nil {
-			return f.DecodeBody(result)
-		}
-		return nil
+	defer w.Done()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if err := s.write(req); err != nil {
+		return err
+	}
+	f, err := w.Wait(ctx, nil)
+	if err == nil && result != nil {
+		err = f.DecodeBody(result)
+	}
+	return err
 }
 
 // RotateKey replaces the node's key. The new key is written to a pending file

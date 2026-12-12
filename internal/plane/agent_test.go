@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -383,5 +384,29 @@ func TestRunnerBadParams(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(ws); len(ents) != 0 {
 		t.Errorf("workspace touched: %v", ents)
+	}
+}
+
+var update = flag.Bool("update", false, "rewrite golden files")
+
+// TestToolsListGolden pins the tools/list output, schemas included, byte for byte.
+func TestToolsListGolden(t *testing.T) {
+	h := newHarness(t)
+	raw := h.p.MCP().Handle(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	var got bytes.Buffer
+	if err := json.Indent(&got, raw, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	const golden = "testdata/tools_list.golden.json"
+	if *update {
+		os.MkdirAll("testdata", 0o755)
+		os.WriteFile(golden, got.Bytes(), 0o644)
+	}
+	want, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Bytes(), want) {
+		t.Fatalf("tools/list differs from %s (rerun with -update if intended):\n%s", golden, got.String())
 	}
 }

@@ -409,7 +409,7 @@ func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
 	s := &session{
 		plane: p, conn: conn, nodeID: node.ID, peer: peer,
 		since: p.now(), software: hello.Software, hello: hello, proto: pv, done: make(chan struct{}),
-		ids: proto.NewIDs(proto.RolePlane), pending: map[uint64]*pcall{},
+		ids: proto.NewIDs(proto.RolePlane),
 	}
 	if err := p.register(s); err != nil {
 		p.log.Warn("handshake rejected", "node", node.ID, "err", err)

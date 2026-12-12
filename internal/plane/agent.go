@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -75,31 +76,31 @@ func (p *Plane) MCP() *mcp.Server {
 	mutating := mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes, OpenWorldHint: yes}
 	defs := []struct {
 		name   string
-		schema string
+		schema json.RawMessage
 		desc   string
 		ann    mcp.Annotations
 		h      handler
 	}{
-		{tools.Machines, schemaMachines, descMachines, ro, p.toolMachines},
-		{tools.Context, schemaContext, descContext, ro, p.toolContext},
-		{tools.Snapshot, schemaSnapshot, descSnapshot, ro, p.toolSnapshot},
-		{tools.Exec, schemaExec, descExec, mutating, p.toolExec},
-		{tools.ExecMany, schemaExecMany, descExecMany, mutating, p.toolExecMany},
-		{tools.Job, schemaJob, descJob, mutating, p.toolJob},
-		{tools.Output, schemaOutput, descOutput, ro, p.toolOutput},
-		{tools.Shell, schemaShell, descShell, mutating, p.toolShell},
-		{tools.Read, schemaRead, descRead, ro, p.toolRead},
-		{tools.Write, schemaWrite, descWrite, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolWrite},
-		{tools.Ls, schemaLs, descLs, ro, p.toolLs},
-		{tools.Sync, schemaSync, descSync, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolSync},
-		{tools.Download, schemaDownload, descDownload, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolDownload},
-		{tools.SecretsList, schemaSecretsList, descSecretsList, ro, p.toolSecretsList},
+		{tools.Machines, schema(machinesArgs{}), descMachines, ro, p.toolMachines},
+		{tools.Context, schema(nodeArg{}), descContext, ro, p.toolContext},
+		{tools.Snapshot, schema(snapshotArgs{}), descSnapshot, ro, p.toolSnapshot},
+		{tools.Exec, schema(execArgs{}), descExec, mutating, p.toolExec},
+		{tools.ExecMany, schema(execManyArgs{}), descExecMany, mutating, p.toolExecMany},
+		{tools.Job, schema(jobArgs{}), descJob, mutating, p.toolJob},
+		{tools.Output, schema(outputQuery{}), descOutput, ro, p.toolOutput},
+		{tools.Shell, schema(shellArgs{}), descShell, mutating, p.toolShell},
+		{tools.Read, schema(readArgs{}), descRead, ro, p.toolRead},
+		{tools.Write, schema(writeArgs{}), descWrite, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolWrite},
+		{tools.Ls, schema(lsArgs{}), descLs, ro, p.toolLs},
+		{tools.Sync, schema(syncArgs{}), descSync, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolSync},
+		{tools.Download, schema(downloadArgs{}), descDownload, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolDownload},
+		{tools.SecretsList, schema(secretsListArgs{}), descSecretsList, ro, p.toolSecretsList},
 	}
 	var list []mcp.Tool
 	for _, d := range defs {
 		ann := d.ann
 		list = append(list, mcp.Tool{
-			Name: tools.MCPName(d.name), Description: d.desc, InputSchema: json.RawMessage(d.schema),
+			Name: tools.MCPName(d.name), Description: d.desc, InputSchema: d.schema,
 			Annotations: &ann, Handler: p.audited(d.name, d.h),
 		})
 	}
@@ -121,8 +122,9 @@ func (p *Plane) audited(name string, h handler) func(context.Context, json.RawMe
 			res.Text = p.scrubString(ctx, res.Text)
 		}
 		if err != nil {
-			if s := err.Error(); p.scrubString(ctx, s) != s {
-				err = errors.New(p.scrubString(ctx, s))
+			s := err.Error()
+			if clean := p.scrubString(ctx, s); clean != s {
+				err = errors.New(clean)
 			}
 		}
 		a.Command = p.scrubString(ctx, a.Command)
@@ -252,6 +254,68 @@ func decode(args json.RawMessage, v any) error {
 	return nil
 }
 
+// schema derives a tool's JSON Schema from its arguments struct v: the json
+// names in field order (embedded structs inlined), plus the desc, enum
+// (comma-separated) and req (required) tags.
+func schema(v any) json.RawMessage {
+	var props, req []string
+	var walk func(reflect.Type)
+	walk = func(t reflect.Type) {
+		for f := range t.Fields() {
+			if f.Anonymous {
+				walk(f.Type)
+				continue
+			}
+			name := f.Tag.Get("json")
+			prop := `"` + name + `":{"type":` + jsonType(f.Type)
+			if e, ok := f.Tag.Lookup("enum"); ok {
+				prop += `,"enum":` + quote(strings.Split(e, ","))
+			}
+			if d, ok := f.Tag.Lookup("desc"); ok {
+				prop += `,"description":` + quote(d)
+			}
+			props = append(props, prop+"}")
+			if _, ok := f.Tag.Lookup("req"); ok {
+				req = append(req, name)
+			}
+		}
+	}
+	walk(reflect.TypeOf(v))
+	s := `{"type":"object","properties":{` + strings.Join(props, ",") + "}"
+	if req != nil {
+		s += `,"required":` + quote(req)
+	}
+	return json.RawMessage(s + `,"additionalProperties":false}`)
+}
+
+func jsonType(t reflect.Type) string {
+	switch t.Kind() {
+	case reflect.Pointer:
+		return jsonType(t.Elem())
+	case reflect.String:
+		return `"string"`
+	case reflect.Bool:
+		return `"boolean"`
+	case reflect.Float64:
+		return `"number"`
+	case reflect.Slice:
+		return `"array","items":{"type":` + jsonType(t.Elem()) + "}"
+	case reflect.Map:
+		return `"object","additionalProperties":{"type":` + jsonType(t.Elem()) + "}"
+	}
+	return `"integer"`
+}
+
+func quote(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// nodeArg is the node argument of single-node tools.
+type nodeArg struct {
+	Node string `json:"node" req:"" desc:"Node hostname or ID"`
+}
+
 // nodeArgs decodes a single-node tool's arguments into req and resolves the
 // node they name (node points into req), which must be online.
 func (p *Plane) nodeArgs(ctx context.Context, a *audit, args json.RawMessage, req any, node *string) (*target, error) {
@@ -281,16 +345,13 @@ func callErr(t *target, err error) error {
 
 const descMachines = `List the machines (nodes) in the fleet: online status, OS and version, arch, shell, run identity, toolchains, tags and each node's FLEET.md note from the user. Answered from cached profiles, so it is instant. Call this first, and read the notes before acting on a node.`
 
-const schemaMachines = `{"type":"object","properties":{
-"tag":{"type":"string","description":"Only nodes with this tag"},
-"online_only":{"type":"boolean","description":"Only nodes that are connected now"}
-},"additionalProperties":false}`
+type machinesArgs struct {
+	Tag        string `json:"tag" desc:"Only nodes with this tag"`
+	OnlineOnly bool   `json:"online_only" desc:"Only nodes that are connected now"`
+}
 
 func (p *Plane) toolMachines(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Tag        string `json:"tag"`
-		OnlineOnly bool   `json:"online_only"`
-	}
+	var req machinesArgs
 	if err := decode(args, &req); err != nil {
 		return nil, err
 	}
@@ -381,14 +442,8 @@ func indent(s, pre string) string {
 
 const descContext = `Return one node's full profile (OS, kernel, CPUs, shell, workspace, run identity and elevation setting, package managers, toolchains, running services) and its complete FLEET.md note. Answered from the plane's cache.`
 
-const schemaContext = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID"}
-},"required":["node"],"additionalProperties":false}`
-
 func (p *Plane) toolContext(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node string `json:"node"`
-	}
+	var req nodeArg
 	if err := decode(args, &req); err != nil {
 		return nil, err
 	}
@@ -438,16 +493,13 @@ func (p *Plane) toolContext(ctx context.Context, a *audit, args json.RawMessage)
 
 const descSnapshot = `One-call health overview of a node: uptime and load, memory, disk and inodes, top processes, failed services, listening ports, recent OOM kills and the last error log lines. Start here when diagnosing a machine. Some sections (the system journal, other users' processes) need elevate=true to be complete.`
 
-const schemaSnapshot = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID"},
-"elevate":{"type":"boolean","description":"Run the probes as root/SYSTEM for complete results"}
-},"required":["node"],"additionalProperties":false}`
+type snapshotArgs struct {
+	nodeArg
+	Elevate bool `json:"elevate" desc:"Run the probes as root/SYSTEM for complete results"`
+}
 
 func (p *Plane) toolSnapshot(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node    string `json:"node"`
-		Elevate bool   `json:"elevate"`
-	}
+	var req snapshotArgs
 	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
@@ -476,42 +528,30 @@ func (p *Plane) toolSnapshot(ctx context.Context, a *audit, args json.RawMessage
 
 // --- fleet_exec and fleet_exec_many ---
 
-const execArgs = `
-"command":{"type":"string","description":"One command line"},
-"commands":{"type":"array","items":{"type":"string"},"description":"Commands run in order in one shell (cd and export carry over); results per step"},
-"script":{"type":"string","description":"A multi-line script run as one step"},
-"shell":{"type":"string","enum":["bash","zsh","sh","dash","powershell","pwsh"],"description":"Default: bash (else sh) on Unix, pwsh (else Windows PowerShell) on Windows"},
-"cwd":{"type":"string","description":"Working directory; relative paths are under the node's workspace (the default)"},
-"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Extra environment variables"},
-"stop_on_error":{"type":"boolean","description":"Stop a command list at the first failing step (default true)"},
-"background":{"type":"boolean","description":"Return a job ID at once; collect the result later with fleet_job"},
-"wait_seconds":{"type":"number","description":"Foreground only: how long to wait before handing back a job ID (default 50, max 600). The command keeps running either way."},
-"timeout_seconds":{"type":"number","description":"Kill the command after this long (default 1800, max 86400)"},
-"elevate":{"type":"boolean","description":"Run as root/SYSTEM through the node supervisor; no password needed. A step starting with sudo is elevated on its own."},
-"reason":{"type":"string","description":"Why elevation is needed, shown if the node requires approval"}`
-
 const descExec = `Run a command, a list of commands, or a script on one node, and get exit codes and output per step. Batch related commands into one call (commands list or script) instead of calling repeatedly. Steps share a shell, so cd and export carry over; with stop_on_error (default) a failing step skips the rest. Output over 8 KB per stream is trimmed to head and tail with a handle for fleet_output. For builds, tests and anything slow, pass background=true and use fleet_job; a foreground call still running after wait_seconds returns a job ID instead of failing. Runs as the node's unprivileged user in its workspace unless elevate=true.`
 
-const schemaExec = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID"},` + execArgs + `
-},"required":["node"],"additionalProperties":false}`
-
-type execArgsJSON struct {
-	Command     string            `json:"command"`
-	Commands    []string          `json:"commands"`
-	Script      string            `json:"script"`
-	Shell       string            `json:"shell"`
-	Cwd         string            `json:"cwd"`
-	Env         map[string]string `json:"env"`
-	StopOnError *bool             `json:"stop_on_error"`
-	Background  bool              `json:"background"`
-	Wait        float64           `json:"wait_seconds"`
-	Timeout     float64           `json:"timeout_seconds"`
-	Elevate     bool              `json:"elevate"`
-	Reason      string            `json:"reason"`
+// execOpts are the options fleet_exec and fleet_exec_many share.
+type execOpts struct {
+	Command     string            `json:"command" desc:"One command line"`
+	Commands    []string          `json:"commands" desc:"Commands run in order in one shell (cd and export carry over); results per step"`
+	Script      string            `json:"script" desc:"A multi-line script run as one step"`
+	Shell       string            `json:"shell" enum:"bash,zsh,sh,dash,powershell,pwsh" desc:"Default: bash (else sh) on Unix, pwsh (else Windows PowerShell) on Windows"`
+	Cwd         string            `json:"cwd" desc:"Working directory; relative paths are under the node's workspace (the default)"`
+	Env         map[string]string `json:"env" desc:"Extra environment variables"`
+	StopOnError *bool             `json:"stop_on_error" desc:"Stop a command list at the first failing step (default true)"`
+	Background  bool              `json:"background" desc:"Return a job ID at once; collect the result later with fleet_job"`
+	Wait        float64           `json:"wait_seconds" desc:"Foreground only: how long to wait before handing back a job ID (default 50, max 600). The command keeps running either way."`
+	Timeout     float64           `json:"timeout_seconds" desc:"Kill the command after this long (default 1800, max 86400)"`
+	Elevate     bool              `json:"elevate" desc:"Run as root/SYSTEM through the node supervisor; no password needed. A step starting with sudo is elevated on its own."`
+	Reason      string            `json:"reason" desc:"Why elevation is needed, shown if the node requires approval"`
 }
 
-func (e execArgsJSON) request() tools.ExecRequest {
+type execArgs struct {
+	nodeArg
+	execOpts
+}
+
+func (e execOpts) request() tools.ExecRequest {
 	return tools.ExecRequest{
 		Command: e.Command, Commands: e.Commands, Script: e.Script, Shell: e.Shell, Cwd: e.Cwd, Env: e.Env,
 		StopOnError: e.StopOnError, Background: e.Background,
@@ -520,7 +560,7 @@ func (e execArgsJSON) request() tools.ExecRequest {
 	}
 }
 
-func (e execArgsJSON) summary() string {
+func (e execOpts) summary() string {
 	switch {
 	case e.Command != "":
 		return e.Command
@@ -550,10 +590,7 @@ func elevated(res *tools.ExecResult) bool {
 }
 
 func (p *Plane) toolExec(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node string `json:"node"`
-		execArgsJSON
-	}
+	var req execArgs
 	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
@@ -575,15 +612,13 @@ func (p *Plane) toolExec(ctx context.Context, a *audit, args json.RawMessage) (*
 
 const descExecMany = `Run the same command (or command list, or script) on several nodes in parallel and get one combined result, waiting once for all of them. Target nodes by hostname or ID, "all", "tag:<tag>" or "os:<linux|darwin|windows>". Same options as fleet_exec.`
 
-const schemaExecMany = `{"type":"object","properties":{
-"nodes":{"type":"array","items":{"type":"string"},"description":"Hostnames or IDs, \"all\", \"tag:<tag>\" or \"os:<os>\""},` + execArgs + `
-},"required":["nodes"],"additionalProperties":false}`
+type execManyArgs struct {
+	Nodes []string `json:"nodes" req:"" desc:"Hostnames or IDs, \"all\", \"tag:<tag>\" or \"os:<os>\""`
+	execOpts
+}
 
 func (p *Plane) toolExecMany(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Nodes []string `json:"nodes"`
-		execArgsJSON
-	}
+	var req execManyArgs
 	if err := decode(args, &req); err != nil {
 		return nil, err
 	}
@@ -709,22 +744,16 @@ func (p *Plane) selectNodes(ctx context.Context, refs []string) ([]*target, erro
 
 const descJob = `Manage background jobs on a node (from fleet_exec with background=true, or a foreground call that outlived wait_seconds). Actions: "list" running and recent jobs; "status" (output so far, or the full result once finished); "wait" until it finishes or wait_seconds pass; "tail" the last lines of output; "cancel" (kills it). Finished output is trimmed like fleet_exec, with handles for fleet_output.`
 
-const schemaJob = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID"},
-"action":{"type":"string","enum":["list","status","wait","tail","cancel"]},
-"id":{"type":"string","description":"Job ID, e.g. j-1a2b3c4d (all actions but list)"},
-"wait_seconds":{"type":"number","description":"wait: how long to wait (default 50, max 600)"},
-"lines":{"type":"integer","description":"tail: how many lines per stream (default 50)"}
-},"required":["node","action"],"additionalProperties":false}`
+type jobArgs struct {
+	nodeArg
+	Action string  `json:"action" req:"" enum:"list,status,wait,tail,cancel"`
+	ID     string  `json:"id" desc:"Job ID, e.g. j-1a2b3c4d (all actions but list)"`
+	Wait   float64 `json:"wait_seconds" desc:"wait: how long to wait (default 50, max 600)"`
+	Lines  int     `json:"lines" desc:"tail: how many lines per stream (default 50)"`
+}
 
 func (p *Plane) toolJob(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node   string  `json:"node"`
-		Action string  `json:"action"`
-		ID     string  `json:"id"`
-		Wait   float64 `json:"wait_seconds"`
-		Lines  int     `json:"lines"`
-	}
+	var req jobArgs
 	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
@@ -772,17 +801,6 @@ func (p *Plane) toolJob(ctx context.Context, a *audit, args json.RawMessage) (*m
 
 const descOutput = `Fetch more of a trimmed result's full output by its handle (kept for 24 hours): a line range, a byte range, or the lines matching a regular expression with optional context. Use it instead of rerunning a command.`
 
-const schemaOutput = `{"type":"object","properties":{
-"handle":{"type":"string","description":"Handle from a trimmed result, e.g. o-abc123"},
-"start_line":{"type":"integer","description":"First line to return (1-based; negative counts from the end, so -100 is the last 100 lines)"},
-"end_line":{"type":"integer","description":"Last line to return (inclusive)"},
-"offset":{"type":"integer","description":"Byte offset (instead of lines)"},
-"length":{"type":"integer","description":"Bytes to return from offset"},
-"grep":{"type":"string","description":"Regular expression (RE2); returns matching lines with line numbers"},
-"context":{"type":"integer","description":"grep: lines of context around each match (default 0, max 10)"},
-"max_matches":{"type":"integer","description":"grep: stop after this many matches (default 100)"}
-},"required":["handle"],"additionalProperties":false}`
-
 func (p *Plane) toolOutput(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
 	var req outputQuery
 	if err := decode(args, &req); err != nil {
@@ -809,32 +827,21 @@ func (p *Plane) toolOutput(ctx context.Context, a *audit, args json.RawMessage) 
 
 const descShell = `Run a command in a persistent shell session on a node, which keeps its working directory and exported environment between calls (useful for toolchain activation such as a virtualenv). Omit session to open a new one; the result gives its ID. Each command runs in a fresh process, so shell functions, aliases and unexported variables do not carry over, and commands must not wait for input. Actions: run (default), list, close. Default timeout 50 seconds; use fleet_exec with background=true for long tasks.`
 
-const schemaShell = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID"},
-"action":{"type":"string","enum":["run","list","close"],"description":"Default run"},
-"session":{"type":"string","description":"Session ID from an earlier call; omit to open a new session"},
-"command":{"type":"string","description":"Command to run"},
-"cwd":{"type":"string","description":"New sessions: starting directory (default: the workspace)"},
-"shell":{"type":"string","enum":["bash","zsh","sh","dash","powershell","pwsh"],"description":"New sessions: which shell"},
-"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Variables to set in the session before running"},
-"timeout_seconds":{"type":"number","description":"Kill the command after this long (default 50, max 3600)"},
-"elevate":{"type":"boolean","description":"Run this command as root/SYSTEM (it does not change the session's state)"},
-"reason":{"type":"string","description":"Why elevation is needed"}
-},"required":["node"],"additionalProperties":false}`
+type shellArgs struct {
+	nodeArg
+	Action  string            `json:"action" enum:"run,list,close" desc:"Default run"`
+	Session string            `json:"session" desc:"Session ID from an earlier call; omit to open a new session"`
+	Command string            `json:"command" desc:"Command to run"`
+	Cwd     string            `json:"cwd" desc:"New sessions: starting directory (default: the workspace)"`
+	Shell   string            `json:"shell" enum:"bash,zsh,sh,dash,powershell,pwsh" desc:"New sessions: which shell"`
+	Env     map[string]string `json:"env" desc:"Variables to set in the session before running"`
+	Timeout float64           `json:"timeout_seconds" desc:"Kill the command after this long (default 50, max 3600)"`
+	Elevate bool              `json:"elevate" desc:"Run this command as root/SYSTEM (it does not change the session's state)"`
+	Reason  string            `json:"reason" desc:"Why elevation is needed"`
+}
 
 func (p *Plane) toolShell(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node    string            `json:"node"`
-		Action  string            `json:"action"`
-		Session string            `json:"session"`
-		Command string            `json:"command"`
-		Cwd     string            `json:"cwd"`
-		Shell   string            `json:"shell"`
-		Env     map[string]string `json:"env"`
-		Timeout float64           `json:"timeout_seconds"`
-		Elevate bool              `json:"elevate"`
-		Reason  string            `json:"reason"`
-	}
+	var req shellArgs
 	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
@@ -878,22 +885,16 @@ func (p *Plane) toolShell(ctx context.Context, a *audit, args json.RawMessage) (
 
 const descRead = `Read a file on a node (default the first 64 KB; use offset and length for more, up to 4 MB per call). Relative paths are under the node's workspace; ~ is the run identity's home. Binary files are refused unless encoding is "base64".`
 
-const schemaRead = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID"},
-"path":{"type":"string"},
-"offset":{"type":"integer","description":"Byte offset to start at"},
-"length":{"type":"integer","description":"Bytes to read (default 65536, max 4194304)"},
-"encoding":{"type":"string","enum":["text","base64"],"description":"Default text"}
-},"required":["node","path"],"additionalProperties":false}`
+type readArgs struct {
+	nodeArg
+	Path     string `json:"path" req:""`
+	Offset   int64  `json:"offset" desc:"Byte offset to start at"`
+	Length   int64  `json:"length" desc:"Bytes to read (default 65536, max 4194304)"`
+	Encoding string `json:"encoding" enum:"text,base64" desc:"Default text"`
+}
 
 func (p *Plane) toolRead(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node     string `json:"node"`
-		Path     string `json:"path"`
-		Offset   int64  `json:"offset"`
-		Length   int64  `json:"length"`
-		Encoding string `json:"encoding"`
-	}
+	var req readArgs
 	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
@@ -946,26 +947,18 @@ func isBinary(b []byte) bool {
 
 const descWrite = `Write a file on a node: overwrite (atomically, keeping the existing permissions), append, or create (fails if the file exists). Relative paths are under the node's workspace. Content is text, or base64 for binary data.`
 
-const schemaWrite = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID"},
-"path":{"type":"string"},
-"content":{"type":"string"},
-"encoding":{"type":"string","enum":["text","base64"],"description":"Encoding of content (default text)"},
-"mode":{"type":"string","enum":["overwrite","append","create"],"description":"Default overwrite"},
-"mkdirs":{"type":"boolean","description":"Create missing parent directories"},
-"perm":{"type":"string","description":"Octal permissions for a new file, e.g. 0755 (default 0644)"}
-},"required":["node","path","content"],"additionalProperties":false}`
+type writeArgs struct {
+	nodeArg
+	Path     string `json:"path" req:""`
+	Content  string `json:"content" req:""`
+	Encoding string `json:"encoding" enum:"text,base64" desc:"Encoding of content (default text)"`
+	Mode     string `json:"mode" enum:"overwrite,append,create" desc:"Default overwrite"`
+	Mkdirs   bool   `json:"mkdirs" desc:"Create missing parent directories"`
+	Perm     string `json:"perm" desc:"Octal permissions for a new file, e.g. 0755 (default 0644)"`
+}
 
 func (p *Plane) toolWrite(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node     string `json:"node"`
-		Path     string `json:"path"`
-		Content  string `json:"content"`
-		Encoding string `json:"encoding"`
-		Mode     string `json:"mode"`
-		Mkdirs   bool   `json:"mkdirs"`
-		Perm     string `json:"perm"`
-	}
+	var req writeArgs
 	if err := decode(args, &req); err != nil {
 		return nil, err
 	}
@@ -998,22 +991,16 @@ func (p *Plane) toolWrite(ctx context.Context, a *audit, args json.RawMessage) (
 
 const descLs = `List a directory on a node (default the workspace): type, size, modification time and name, optionally recursive. Relative paths are under the node's workspace.`
 
-const schemaLs = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID"},
-"path":{"type":"string","description":"Directory (default: the workspace)"},
-"depth":{"type":"integer","description":"Levels to descend (default 1, max 6)"},
-"all":{"type":"boolean","description":"Include dotfiles"},
-"limit":{"type":"integer","description":"Maximum entries (default 500, max 5000)"}
-},"required":["node"],"additionalProperties":false}`
+type lsArgs struct {
+	nodeArg
+	Path  string `json:"path" desc:"Directory (default: the workspace)"`
+	Depth int    `json:"depth" desc:"Levels to descend (default 1, max 6)"`
+	All   bool   `json:"all" desc:"Include dotfiles"`
+	Limit int    `json:"limit" desc:"Maximum entries (default 500, max 5000)"`
+}
 
 func (p *Plane) toolLs(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node  string `json:"node"`
-		Path  string `json:"path"`
-		Depth int    `json:"depth"`
-		All   bool   `json:"all"`
-		Limit int    `json:"limit"`
-	}
+	var req lsArgs
 	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err

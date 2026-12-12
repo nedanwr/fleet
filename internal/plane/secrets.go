@@ -204,7 +204,7 @@ func inScope(scope []string, n store.Node) bool {
 }
 
 // resolveSecrets answers a worker's gateway.MethodSecrets request.
-func (s *session) resolveSecrets(ctx context.Context, body json.RawMessage) (any, *proto.Error) {
+func (s *session) resolveSecrets(ctx context.Context, body json.RawMessage) (any, error) {
 	var req gateway.SecretsRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, proto.Errorf(proto.CodeBadRequest, "bad request: %v", err)
@@ -317,14 +317,12 @@ func (p *Plane) scrubString(ctx context.Context, s string) string {
 
 const descSecretsList = `List the secrets (names only) a node may use. Values are never shown. Pass one to a command through its environment as a reference, e.g. env {"PGPASSWORD": "secret://prod-db"} on fleet_exec, fleet_exec_many or fleet_shell: the node fills in the value when the command starts, and the value is redacted from any output. Without node, lists every secret and which nodes may use it. The user adds secrets with 'fleet plane secret set'.`
 
-const schemaSecretsList = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID (omit for every secret)"}
-},"additionalProperties":false}`
+type secretsListArgs struct {
+	Node string `json:"node" desc:"Node hostname or ID (omit for every secret)"`
+}
 
 func (p *Plane) toolSecretsList(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node string `json:"node"`
-	}
+	var req secretsListArgs
 	if err := decode(args, &req); err != nil {
 		return nil, err
 	}

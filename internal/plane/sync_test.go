@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/store"
 	"github.com/nedanwr/fleet/internal/tools"
@@ -261,10 +262,9 @@ func TestSecrets(t *testing.T) {
 	}
 }
 
-// A secret lookup stuck on the database must not hold up the node's other
-// replies, which the same socket reader delivers.
-func TestSecretLookupOffReader(t *testing.T) {
-	posixOnly(t)
+// stallSecrets starts a plane whose secret vault blocks every read until the
+// test ends, and returns it with a channel that receives when a read starts.
+func stallSecrets(t *testing.T) (*harness, <-chan struct{}) {
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	// Registration is process-wide and permanent, so each run takes a new name.
 	stall := fmt.Sprintf("test_stall_%d", time.Now().UnixNano())
@@ -276,13 +276,9 @@ func TestSecretLookupOffReader(t *testing.T) {
 		<-release
 		return 1, nil
 	})
-	h := newHarness(t)
+	h := newHarness(t) // after registering, so its connection has the function
 	t.Cleanup(func() { close(release) })
-	h.startNode("node-a")
-	id := mustNodeID(t, h, "node-a")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := h.p.SetSecret(ctx, "api", []byte("hunter2-value"), []string{"*"}); err != nil {
+	if err := h.p.SetSecret(context.Background(), "api", []byte("hunter2-value"), []string{"*"}); err != nil {
 		t.Fatal(err)
 	}
 	db, err := sql.Open("sqlite", filepath.Join(h.dir, "plane.db"))
@@ -293,6 +289,18 @@ func TestSecretLookupOffReader(t *testing.T) {
 	if _, err := db.Exec(`ALTER TABLE secrets RENAME TO vault; CREATE VIEW secrets AS SELECT * FROM vault WHERE ` + stall + `()`); err != nil {
 		t.Fatal(err)
 	}
+	return h, entered
+}
+
+// A secret lookup stuck on the database must not hold up the node's other
+// replies, which the same socket reader delivers.
+func TestSecretLookupOffReader(t *testing.T) {
+	posixOnly(t)
+	h, entered := stallSecrets(t)
+	h.startNode("node-a")
+	id := mustNodeID(t, h, "node-a")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	go h.p.Call(ctx, id, tools.Exec, tools.ExecRequest{Command: "true", Env: map[string]string{"T": "secret://api"}}, nil, nil, nil) //nolint:errcheck
 	select {
 	case <-entered:
@@ -302,6 +310,36 @@ func TestSecretLookupOffReader(t *testing.T) {
 	var res tools.ExecResult
 	if err := h.p.Call(ctx, id, tools.Exec, tools.ExecRequest{Command: "echo hi"}, nil, nil, &res); err != nil || res.ExitCode() != 0 {
 		t.Fatalf("unrelated call blocked behind a secret lookup: %v %+v", err, res)
+	}
+}
+
+// A node's call to the plane ends when its session does, even while the
+// plane is still working on it, and so do the plane's calls to the node.
+func TestNodeCallEndsWithSession(t *testing.T) {
+	h, entered := stallSecrets(t)
+	st, cfg := h.pair()
+	c := h.client(st)
+	c.Handler = muxHandler
+	s, err := dial(t, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := gateway.SecretsRequest{Names: []string{"api"}}
+	errs := make(chan error, 1)
+	go func() { errs <- s.Call(context.Background(), gateway.MethodSecrets, req, nil) }()
+	recv(t, entered)
+	blocked, b := make(chan error, 1), blocking.Load()
+	go func() { blocked <- h.p.Call(context.Background(), cfg.NodeID, "block", nil, nil, nil, nil) }()
+	waitFor(t, "the plane's call to reach the node", func() bool { return blocking.Load() > b })
+	s.Close()
+	if err := recv(t, errs); err == nil || !strings.Contains(err.Error(), "session closed") {
+		t.Fatalf("call on a closed session: %v", err)
+	}
+	if err := recv(t, blocked); !unavailable(err) {
+		t.Fatalf("plane call on a closed session: %v", err)
+	}
+	if err := s.Call(context.Background(), gateway.MethodSecrets, req, nil); err == nil || !strings.Contains(err.Error(), "session closed") {
+		t.Fatalf("new call on a closed session: %v", err)
 	}
 }
 

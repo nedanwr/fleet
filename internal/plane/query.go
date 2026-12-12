@@ -10,14 +10,14 @@ import (
 
 // outputQuery selects part of a stored output for fleet_output.
 type outputQuery struct {
-	Handle     string `json:"handle"`
-	StartLine  int    `json:"start_line"`
-	EndLine    int    `json:"end_line"`
-	Offset     *int64 `json:"offset"`
-	Length     int64  `json:"length"`
-	Grep       string `json:"grep"`
-	Context    int    `json:"context"`
-	MaxMatches int    `json:"max_matches"`
+	Handle     string `json:"handle" req:"" desc:"Handle from a trimmed result, e.g. o-abc123"`
+	StartLine  int    `json:"start_line" desc:"First line to return (1-based; negative counts from the end, so -100 is the last 100 lines)"`
+	EndLine    int    `json:"end_line" desc:"Last line to return (inclusive)"`
+	Offset     *int64 `json:"offset" desc:"Byte offset (instead of lines)"`
+	Length     int64  `json:"length" desc:"Bytes to return from offset"`
+	Grep       string `json:"grep" desc:"Regular expression (RE2); returns matching lines with line numbers"`
+	Context    int    `json:"context" desc:"grep: lines of context around each match (default 0, max 10)"`
+	MaxMatches int    `json:"max_matches" desc:"grep: stop after this many matches (default 100)"`
 }
 
 func splitLines(data []byte) [][]byte {

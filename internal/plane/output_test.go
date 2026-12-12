@@ -2,10 +2,15 @@ package plane
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/nedanwr/fleet/internal/mcp"
+	"github.com/nedanwr/fleet/internal/store"
 )
 
 func TestCutHeadTail(t *testing.T) {
@@ -85,8 +90,33 @@ func TestScrubWithheldWhenVaultUnreadable(t *testing.T) {
 	if err := p.SetSecret(ctx, "api", []byte(value), []string{"*"}); err != nil {
 		t.Fatal(err)
 	}
+	// A tool error carrying the value is redacted, in the reply and in every
+	// audit entry, the per-node ones included.
+	fail := p.audited("t", func(_ context.Context, a *audit, _ json.RawMessage) (*mcp.Result, error) {
+		a.extra = []store.AuditEntry{{Hostname: "n1", Error: "n1: " + value}}
+		return nil, errors.New("token is " + value)
+	})
+	_, err := fail(ctx, nil)
+	if err == nil || strings.Contains(err.Error(), value) || !strings.Contains(err.Error(), "[redacted secret://api]") {
+		t.Fatalf("error not redacted: %v", err)
+	}
+	p.audited("t", func(context.Context, *audit, json.RawMessage) (*mcp.Result, error) {
+		return nil, errors.New("token is " + value)
+	})(ctx, nil)
+	entries, err := st.Audit(ctx, store.AuditQuery{Limit: 10})
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("audit %d entries (%v)", len(entries), err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Error, value) || !strings.Contains(e.Error, "[redacted secret://api]") {
+			t.Fatalf("audit error not redacted: %q", e.Error)
+		}
+	}
 	st.Close() // every read now fails
 	if out := p.scrubString(ctx, "token is "+value); strings.Contains(out, value) {
 		t.Fatalf("value leaked: %q", out)
+	}
+	if _, err := fail(ctx, nil); err == nil || strings.Contains(err.Error(), value) {
+		t.Fatalf("error leaked: %v", err)
 	}
 }
