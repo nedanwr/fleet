@@ -25,19 +25,31 @@ export class UpdateAllNodes extends Command.Service<UpdateAllNodes>()("machines/
     return ({ nodes }) =>
       Effect.forEach(nodes, ({ hostname, id }) =>
         api.updateNode(id).pipe(Effect.match({
-          onSuccess: (res) => ({ hostname, ok: true as const, restarting: res.restarting }),
+          onSuccess: (res) => ({ hostname, ok: true as const, restarting: res.restarting, from: res.from, to: res.to }),
           onFailure: (e) => ({ hostname, ok: false as const, reason: e.message })
         })), { concurrency: 4 }).pipe(Effect.map((results) => {
           const updating = results.filter((r) => r.ok && r.restarting).length
+          // A node left as it is on a release other than the one it was
+          // offered (say, newer than a fallback the plane hands out) was
+          // not updated; say so rather than call it up to date.
+          const skipped = results.flatMap((r) =>
+            r.ok && !r.restarting && r.to !== undefined && r.to !== r.from
+              ? [`${r.hostname} runs ${r.from}, newer than ${r.to}`]
+              : []
+          )
           const failed = results.flatMap((r) => r.ok ? [] : [`${r.hostname}: ${r.reason}`])
-          return MachinesPageMessage.FinishedUpdateAll({
-            notice: updating === 1
+          const notices = [
+            updating === 1
               ? "Updating 1 machine; it restarts and reconnects by itself."
               : updating > 1
               ? `Updating ${updating} machines; they restart and reconnect by themselves.`
-              : failed.length === 0
+              : skipped.length === 0 && failed.length === 0
               ? "Every machine is already up to date."
               : null,
+            skipped.length > 0 ? `Left as they are: ${skipped.join("; ")}.` : null
+          ].filter((n) => n !== null)
+          return MachinesPageMessage.FinishedUpdateAll({
+            notice: notices.length > 0 ? notices.join(" ") : null,
             error: failed.length > 0 ? `Not updated: ${failed.join("; ")}` : null
           })
         }))
