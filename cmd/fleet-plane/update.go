@@ -130,6 +130,8 @@ func updatePlane(args []string) error {
 		} else {
 			fmt.Fprintf(os.Stderr, "Already on %s.\n", s.To)
 		}
+		// A retry finishes an update whose node binary was not replaced.
+		reportSibling(ctx, s)
 		// Installed but not yet running: restart the plane on it.
 		if running && !*noRestart && runningVersion != current {
 			fmt.Fprintf(os.Stderr, "The running plane is still on %s.\n", runningVersion)
@@ -152,13 +154,7 @@ func updatePlane(args []string) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "Replaced %s: %s.\n", target, s.Describe())
-	if path, err := s.UpdateSibling(ctx); err == nil {
-		fmt.Fprintf(os.Stderr, "Updated %s to the same release.\n", path)
-	} else if errors.Is(err, selfupdate.ErrPlaneOnly) {
-		fmt.Fprintf(os.Stderr, "%s is a plane-only release; %s was left as it is.\n", s.To, path)
-	} else if !errors.Is(err, selfupdate.ErrNoSibling) {
-		fmt.Fprintf(os.Stderr, "Note: %s was not updated: %v\n", path, err)
-	}
+	reportSibling(ctx, s)
 	if s.To != "" {
 		fmt.Fprintln(os.Stderr, "Nodes update separately, to the newest node release that works with this plane: 'fleet node update --all', or from the dashboard.")
 	}
@@ -176,6 +172,25 @@ func updatePlane(args []string) error {
 	}
 	fmt.Fprintln(os.Stderr, "No plane is running. Start it with 'fleet plane serve', or in the background with 'fleet plane service install'.")
 	return nil
+}
+
+// reportSibling brings the node binary next to the plane to s's release
+// and says what happened. On an up-to-date plane it stays quiet unless it
+// replaced the binary or failed to.
+func reportSibling(ctx context.Context, s *selfupdate.Staged) {
+	path, err := s.UpdateSibling(ctx)
+	switch {
+	case err == nil:
+		fmt.Fprintf(os.Stderr, "Updated %s to the same release.\n", path)
+	case errors.Is(err, selfupdate.ErrNoSibling), errors.Is(err, selfupdate.ErrSiblingCurrent),
+		s.UpToDate && errors.Is(err, selfupdate.ErrSiblingLeft):
+	case errors.Is(err, selfupdate.ErrPlaneOnly):
+		if !s.UpToDate {
+			fmt.Fprintf(os.Stderr, "%s is a plane-only release; %s was left as it is.\n", s.To, path)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "Note: %s was not updated: %v\n", path, err)
+	}
 }
 
 // restartRunning asks the running plane, which started at started, to

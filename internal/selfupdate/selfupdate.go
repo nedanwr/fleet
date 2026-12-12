@@ -91,6 +91,7 @@ type Staged struct {
 	UpToDate bool
 
 	opts     Options
+	release  bool // To names a published release, whose manifest UpdateSibling may fetch
 	dir      string
 	key      ed25519.PublicKey
 	manifest []byte // the release's, when downloaded
@@ -135,6 +136,7 @@ func Prepare(ctx context.Context, o Options) (*Staged, error) {
 		if err := release.ValidVersion(s.To); err != nil {
 			return nil, err
 		}
+		s.release = true
 		if s.To == o.Current {
 			s.UpToDate = true
 			return s, nil
@@ -276,6 +278,14 @@ func (s *Staged) Sibling() string {
 // ErrNoSibling means there is no node binary next to the plane.
 var ErrNoSibling = errors.New("no fleet-node next to fleet-plane")
 
+// ErrSiblingCurrent means the node binary next to the plane already is the
+// release's, so it was left as it is.
+var ErrSiblingCurrent = errors.New("the node binary next to the plane already matches the release")
+
+// ErrSiblingLeft means the node binary next to the plane is not this
+// update's to replace; the error wrapping it says why.
+var ErrSiblingLeft = errors.New("left as it is")
+
 // ErrPlaneOnly means the release has no node binary for this platform (a
 // plane-only release), so the one next to the plane was left as it is.
 var ErrPlaneOnly = errors.New("the release has no fleet-node for this platform; the node binary next to the plane was left as it is")
@@ -283,17 +293,26 @@ var ErrPlaneOnly = errors.New("the release has no fleet-node for this platform; 
 // UpdateSibling replaces the node binary next to the target with the same
 // release's, so the plane keeps handing out a node that matches it. Only a
 // downloaded release has one to give; a node binary a node service runs
-// (install.SystemBinary) is left to that node's own update.
+// (install.SystemBinary) is left to that node's own update. When the plane
+// is already UpToDate it still checks the sibling against the release, so
+// a retry finishes an update whose sibling step failed; it returns
+// ErrSiblingCurrent when there is nothing to do.
 func (s *Staged) UpdateSibling(ctx context.Context) (string, error) {
 	path := s.Sibling()
 	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
 		return path, ErrNoSibling
 	}
-	if s.manifest == nil {
-		return path, errors.New("only a downloaded release updates it; replace it yourself if it should match")
+	if s.manifest == nil && !(s.UpToDate && s.release) {
+		return path, fmt.Errorf("only a downloaded release updates it; replace it yourself if it should match: %w", ErrSiblingLeft)
 	}
 	if sameFile(path, install.SystemBinary()) {
-		return path, errors.New("this machine's node service runs it; update that node with 'fleet node update'")
+		return path, fmt.Errorf("this machine's node service runs it; update that node with 'fleet node update': %w", ErrSiblingLeft)
+	}
+	if s.manifest == nil {
+		var err error
+		if _, s.manifest, s.sig, err = fetch.FetchManifest(ctx, s.To, s.key); err != nil {
+			return path, err
+		}
 	}
 	m, err := release.Parse(s.manifest)
 	if err != nil {
@@ -301,6 +320,14 @@ func (s *Staged) UpdateSibling(ctx context.Context) (string, error) {
 	}
 	if !m.Has(NodeCmd, runtime.GOOS, runtime.GOARCH) {
 		return path, ErrPlaneOnly
+	}
+	if f, err := release.HashFile(path); err == nil && m.Check(release.AssetName(NodeCmd, runtime.GOOS, runtime.GOARCH), f) == nil {
+		return path, ErrSiblingCurrent
+	}
+	if s.dir == "" {
+		if s.dir, err = os.MkdirTemp(filepath.Dir(s.opts.Target), ".fleet-plane-update-"); err != nil {
+			return path, fmt.Errorf("staging the update next to %s: %w", s.opts.Target, err)
+		}
 	}
 	staged := filepath.Join(s.dir, exeName(NodeCmd))
 	// The plane chose this release, so a node binary newer than it is

@@ -169,6 +169,8 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 		defer s.Close()
 		if s.UpToDate {
 			res.To = s.To
+			// A retry finishes an update whose node binary was not replaced.
+			p.updateSibling(ctx, s, &res)
 			// Installed but not yet running: restart on it.
 			if installed != version.Version {
 				done, res.Restarting = true, true
@@ -199,16 +201,28 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 		return res, err
 	}
 	res.To, res.Trust = s.To, s.Trust
-	if path, err := s.UpdateSibling(ctx); err == nil {
-		res.Node = path
-	} else if !errors.Is(err, selfupdate.ErrNoSibling) && !errors.Is(err, selfupdate.ErrPlaneOnly) {
-		res.Warning = fmt.Sprintf("%s was not updated: %v", path, err)
-		p.log.Warn("node binary next to the plane not updated", "path", path, "err", err)
-	}
+	p.updateSibling(ctx, s, &res)
 	done = true // stays "updating" until the restart
 	res.Restarting = true
 	p.log.Info("plane binary updated", "from", res.From, "to", res.To, "trust", res.Trust, "path", p.exe)
 	return res, nil
+}
+
+// updateSibling brings the node binary next to the plane to s's release,
+// reporting the outcome in res. On an up-to-date plane, a sibling the
+// release does not cover is left alone without a warning.
+func (p *Plane) updateSibling(ctx context.Context, s *selfupdate.Staged, res *PlaneUpdateResult) {
+	path, err := s.UpdateSibling(ctx)
+	switch {
+	case err == nil:
+		res.Node = path
+		p.log.Info("node binary next to the plane updated", "path", path, "to", s.To)
+	case errors.Is(err, selfupdate.ErrNoSibling), errors.Is(err, selfupdate.ErrPlaneOnly),
+		errors.Is(err, selfupdate.ErrSiblingCurrent), s.UpToDate && errors.Is(err, selfupdate.ErrSiblingLeft):
+	default:
+		res.Warning = fmt.Sprintf("%s was not updated: %v", path, err)
+		p.log.Warn("node binary next to the plane not updated", "path", path, "err", err)
+	}
 }
 
 // RestartPlane restarts the plane on its binary a moment from now, after

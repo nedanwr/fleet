@@ -161,6 +161,31 @@ func TestUpdateFromRelease(t *testing.T) {
 			t.Fatalf("up to date at %s: %+v, %v", cur, s, err)
 		}
 	}
+	// A retry on the same version finishes a sibling an earlier update
+	// left behind, without staging the plane again.
+	os.WriteFile(sibling, fakeBinary(NodeCmd, "v0.1.0"), 0o755)
+	s, err = Prepare(ctx, Options{Target: target, Current: "v0.2.0"})
+	if err != nil || !s.UpToDate {
+		t.Fatalf("retry: %+v, %v", s, err)
+	}
+	if path, err := s.UpdateSibling(ctx); err != nil || path != sibling || read(t, sibling) != string(newNode) {
+		t.Errorf("sibling repair %s: %v", path, err)
+	}
+	if _, err := s.UpdateSibling(ctx); !errors.Is(err, ErrSiblingCurrent) {
+		t.Errorf("current sibling: %v", err)
+	}
+	s.Close()
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(target), ".fleet-plane-update-*")); len(left) != 0 {
+		t.Errorf("staging left behind: %v", left)
+	}
+	// Newer than any release: no release to match, so the sibling stays.
+	os.WriteFile(sibling, fakeBinary(NodeCmd, "v0.1.0"), 0o755)
+	s, _ = Prepare(ctx, Options{Target: target, Current: "v0.3.0-beta.1"})
+	if _, err := s.UpdateSibling(ctx); !errors.Is(err, ErrSiblingLeft) || read(t, sibling) != string(fakeBinary(NodeCmd, "v0.1.0")) {
+		t.Errorf("sibling of an unreleased plane: %v", err)
+	}
+	s.Close()
+
 	// No sibling: said so.
 	os.Remove(sibling)
 	s, _ = Prepare(ctx, Options{Target: target, Current: "v0.1.0", Version: "v0.2.0"})
