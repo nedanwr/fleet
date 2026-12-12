@@ -151,6 +151,12 @@ func TestUpdatePlaneFromDashboard(t *testing.T) {
 		json.NewDecoder(res.Body).Decode(&out)
 		return res.StatusCode, out
 	}
+	// Trailing data is refused, not read as a request for the latest.
+	for _, body := range []string{`{}x`, `{"version":"v0.2.0"}{}`} {
+		if code, _ := post("/admin/plane/update", body); code != http.StatusBadRequest {
+			t.Errorf("%s: %d", body, code)
+		}
+	}
 	// Never a downgrade from the dashboard.
 	if code, out := post("/admin/plane/update", `{"version":"v0.0.1"}`); code != http.StatusForbidden ||
 		!strings.Contains(out["error"].(string), "downgrade") {

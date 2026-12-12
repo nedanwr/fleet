@@ -84,7 +84,10 @@ func (p *Plane) AdminHandler() http.Handler {
 			Version string `json:"version"`
 		}
 		if r.ContentLength != 0 {
-			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+			// One object and nothing after it: `{}x` must not pass as an
+			// empty version, which would install the latest release.
+			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+			if err := dec.Decode(&req); err != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
 				httpError(w, http.StatusBadRequest, "bad request body")
 				return
 			}
