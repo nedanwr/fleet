@@ -319,27 +319,43 @@ func (p *Plane) UpdateTarget(goos, goarch string) string {
 }
 
 // localVersion returns the release version of the local node binary at
-// path ("" if unsigned or its signature does not verify), hashing it only
-// when it or the release files beside it changed.
+// path ("" if unsigned or its signature does not verify); see localFile.
 func (r *nodeResolver) localVersion(b Binaries, path, goos, goarch string) string {
+	v, _ := r.localFile(b, path, goos, goarch)
+	return v
+}
+
+// localFile returns the release version of the local node binary at path
+// ("" if unsigned or its signature does not verify) and the hash and size
+// that verification was for, hashing it only when it or the release files
+// beside it changed. The stamps that say so are only size and modification
+// time, so whoever serves the file's bytes checks them against the hash.
+func (r *nodeResolver) localFile(b Binaries, path, goos, goarch string) (string, release.File) {
 	stamps, ok := localStamps(path)
 	if !ok {
-		return ""
+		return "", release.File{}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if c, ok := r.local[path]; ok && c.files == stamps {
-		return c.version
+		return c.version, c.file
 	}
 	nb, err := b.binaryAt(path, goos, goarch)
 	if err != nil {
-		return ""
+		return "", release.File{}
 	}
 	if r.local == nil {
 		r.local = map[string]localBinary{}
 	}
-	r.local[path] = localBinary{files: stamps, version: nb.Version}
-	return nb.Version
+	r.local[path] = localBinary{files: stamps, version: nb.Version, file: nb.File}
+	return nb.Version, nb.File
+}
+
+// forget drops what localFile remembers about path, so it is hashed again.
+func (r *nodeResolver) forget(path string) {
+	r.mu.Lock()
+	delete(r.local, path)
+	r.mu.Unlock()
 }
 
 // UpdateAvailable reports whether the plane would install a different
