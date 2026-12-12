@@ -154,11 +154,13 @@ func TestLatestWith(t *testing.T) {
 func TestLatestWithPages(t *testing.T) {
 	plane := "fleet-plane_linux_amd64"
 	pages := map[string]string{
-		// A page of node-only releases hides the last plane release.
+		// Releases come newest-created first: a patch to an older line on
+		// page 1 must not hide the higher release on page 2.
 		"1": `[{"tag_name": "v0.3.2", "assets": [{"name": "fleet-node_linux_amd64"}]},
+		       {"tag_name": "v0.2.1", "assets": [{"name": "fleet-plane_linux_amd64"}]},
 		       {"tag_name": "v0.4.0-beta.1", "prerelease": true, "assets": [{"name": "fleet-plane_linux_amd64"}]}]`,
-		"2": `[{"tag_name": "v0.3.1", "assets": [{"name": "fleet-node_linux_amd64"}]}]`,
-		"3": `[{"tag_name": "v0.3.0", "assets": [{"name": "fleet-plane_linux_amd64"}]}]`,
+		"2": `[{"tag_name": "v0.3.0", "assets": [{"name": "fleet-plane_linux_amd64"}]}]`,
+		"3": `[{"tag_name": "v0.3.1", "assets": [{"name": "fleet-node_linux_amd64"}]}]`,
 		"4": `[{"tag_name": "v0.2.0", "assets": [{"name": "fleet-plane_linux_amd64"}]}]`,
 	}
 	var served []string
@@ -179,19 +181,21 @@ func TestLatestWithPages(t *testing.T) {
 	ReleasesAPI = srv.URL + "/"
 	ctx := context.Background()
 
-	// A full release reads past the pre-release on page 1 to v0.3.0, and no further.
+	all := []string{"1", "2", "3", "4"}
+	// A full release reads every page and picks v0.3.0 over the older
+	// v0.2.1 patch and the pre-release on page 1.
 	if v, err := LatestWith(ctx, "v0.2.0", plane); err != nil || v != "v0.3.0" {
 		t.Errorf("full: %q, %v", v, err)
 	}
-	if !slices.Equal(served, []string{"1", "2", "3"}) {
+	if !slices.Equal(served, all) {
 		t.Errorf("full: read pages %v", served)
 	}
-	// A pre-release settles for the first page.
+	// A pre-release takes the highest release, pre-releases included.
 	served = nil
 	if v, err := LatestWith(ctx, "v0.2.0-beta.1", plane); err != nil || v != "v0.4.0-beta.1" {
 		t.Errorf("pre: %q, %v", v, err)
 	}
-	if !slices.Equal(served, []string{"1"}) {
+	if !slices.Equal(served, all) {
 		t.Errorf("pre: read pages %v", served)
 	}
 	// No page has the asset: every page is read.
@@ -199,7 +203,7 @@ func TestLatestWithPages(t *testing.T) {
 	if _, err := LatestWith(ctx, "v0.2.0", "fleet-plane_darwin_arm64"); err == nil {
 		t.Error("found a release without the asset")
 	}
-	if len(served) != 4 {
+	if !slices.Equal(served, all) {
 		t.Errorf("missing: read pages %v", served)
 	}
 }

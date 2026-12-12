@@ -205,9 +205,10 @@ func LatestPlane(ctx context.Context, current string) (string, error) {
 // LatestWith is Latest among the releases that have the file asset (any
 // release if asset is empty).
 func LatestWith(ctx context.Context, current, asset string) (string, error) {
-	// A run of releases without the asset (node-only releases, say) can
-	// fill the first page, so read on until a release this binary would
-	// settle for turns up.
+	// The API orders releases by creation, not version: a patch to an older
+	// line can come before a higher release, and node-only releases can fill
+	// whole pages. So read every page (up to MaxReleasePages) and pick the
+	// newest across them all.
 	var list []Release
 	url := ReleasesAPI
 	for range MaxReleasePages {
@@ -216,7 +217,7 @@ func LatestWith(ctx context.Context, current, asset string) (string, error) {
 			return "", err
 		}
 		list = append(list, page...)
-		if next == "" || settled(list, current, asset) {
+		if next == "" {
 			break
 		}
 		url = next
@@ -228,26 +229,6 @@ func LatestWith(ctx context.Context, current, asset string) (string, error) {
 		return "", fmt.Errorf("no published release has %s", asset)
 	}
 	return "", errors.New("no published release found")
-}
-
-// settled reports whether list already holds the release Candidates would
-// pick for current: any candidate if current is a pre-release, otherwise a
-// full release, since a later page could still hold one that outranks a
-// pre-release fallback.
-func settled(list []Release, current, asset string) bool {
-	c := Candidates(list, current, asset)
-	if len(c) == 0 {
-		return false
-	}
-	if pre, ok := release.Prerelease(current); pre || !ok {
-		return true
-	}
-	for _, r := range list {
-		if isPre, _ := release.Prerelease(r.Tag); r.Tag == c[0] && !r.Prerelease && !isPre {
-			return true
-		}
-	}
-	return false
 }
 
 // Candidates returns the releases in list a binary running current may
