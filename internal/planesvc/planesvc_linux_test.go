@@ -6,11 +6,12 @@ import (
 )
 
 func TestUnit(t *testing.T) {
-	s := Spec{Exe: "/usr/local/bin/fleet-plane", Args: []string{"serve", "--state", "/home/a b/100%"}, Log: "/home/a/plane.log"}
+	s := Spec{Exe: "/usr/local/bin/fleet-plane", Args: []string{"serve", "--state", "/home/a b/100%"}, Log: "/home/a b/100%/plane.log"}
 	user := Unit(s, false)
 	for _, want := range []string{
 		`ExecStart="/usr/local/bin/fleet-plane" "serve" "--state" "/home/a b/100%%"`,
-		"StandardError=append:/home/a/plane.log",
+		"StandardOutput=append:/home/a b/100%%/plane.log",
+		"StandardError=append:/home/a b/100%%/plane.log",
 		"WantedBy=default.target",
 	} {
 		if !strings.Contains(user, want) {

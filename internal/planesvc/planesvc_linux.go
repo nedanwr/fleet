@@ -52,6 +52,8 @@ func Unit(s Spec, system bool) string {
 		// network-online.target; tsnet retries until the network is up.
 		after, wantedBy = "", "default.target"
 	}
+	// systemd expands % specifiers in the append: paths too.
+	log := strings.ReplaceAll(s.Log, "%", "%%")
 	return fmt.Sprintf(`[Unit]
 Description=Fleet control plane
 Documentation=https://github.com/nedanwr/fleet
@@ -65,7 +67,7 @@ StandardError=append:%s
 
 [Install]
 WantedBy=%s
-`, after, strings.Join(quoted, " "), s.Log, s.Log, wantedBy)
+`, after, strings.Join(quoted, " "), log, log, wantedBy)
 }
 
 func install(s Spec) ([]string, error) {
