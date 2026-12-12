@@ -353,7 +353,7 @@ func (p *Plane) pushInstall(ctx context.Context, j *installJob, req InstallReque
 	j.mu.Unlock()
 	fmt.Fprintf(j, "    %s/%s\n", goos, goarch)
 
-	nb, _, err := p.nodeBinary(ctx, goos, goarch, true)
+	nb, _, err := p.nodeBinary(ctx, goos, goarch)
 	if err != nil {
 		return "", err
 	}

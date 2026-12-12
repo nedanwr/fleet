@@ -122,9 +122,9 @@ func (b Binaries) fetchRelease(ctx context.Context, v, goos, goarch string) erro
 // nodeBinary returns the node binary the plane hands out for goos/goarch,
 // and the release it resolved for the platform (empty for a development
 // build): one in Dirs; else that release's, from the cache, from Defaults
-// or, if fetch is set, downloaded; else, unless that release is pinned, the
-// plane's own release's the same way, or any in Defaults.
-func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string, fetch bool) (*NodeBinary, string, error) {
+// or downloaded; else, unless that release is pinned, the plane's own
+// release's the same way, or any in Defaults.
+func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string) (*NodeBinary, string, error) {
 	b := p.binaries
 	if !platforms[goos+"/"+goarch] {
 		return nil, "", fmt.Errorf("unsupported platform %s/%s", goos, goarch)
@@ -133,17 +133,7 @@ func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string, fetch bool)
 		nb, err := b.binaryAt(path, goos, goarch)
 		return nb, "", err
 	}
-	target, _ := p.nodeTarget(ctx, goos, goarch, lookupNetwork)
-	versions := []string{}
-	if target != "" {
-		versions = append(versions, target)
-	}
-	// A pinned release is the only one handed out; the fallbacks below are
-	// for the automatic policy.
-	pinned := p.nodeRelease != "" && p.nodeRelease != NodeReleaseLatest && p.nodeRelease != NodeReleaseOwn
-	if own := version.Version; !pinned && releaseTag.MatchString(own) && own != target {
-		versions = append(versions, own)
-	}
+	target, versions, pinned := p.nodeVersions(ctx, goos, goarch)
 	var errs []error
 	for _, v := range versions {
 		if nb := b.cached(v, goos, goarch); nb != nil {
@@ -151,9 +141,6 @@ func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string, fetch bool)
 		}
 		if nb := b.localRelease(v, goos, goarch); nb != nil {
 			return nb, target, nil
-		}
-		if !fetch {
-			continue
 		}
 		err := b.fetchRelease(ctx, v, goos, goarch)
 		if err == nil {
@@ -186,6 +173,23 @@ func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string, fetch bool)
 	return nil, target, err
 }
 
+// nodeVersions returns the release the plane resolved for goos/goarch
+// (see nodeTarget), the releases whose node binaries it may hand out for
+// the platform, best first, and whether that release is pinned.
+func (p *Plane) nodeVersions(ctx context.Context, goos, goarch string) (target string, versions []string, pinned bool) {
+	target, _ = p.nodeTarget(ctx, goos, goarch, lookupNetwork)
+	if target != "" {
+		versions = append(versions, target)
+	}
+	// A pinned release is the only one handed out; the plane's own is a
+	// fallback for the automatic policy.
+	pinned = p.nodeRelease != "" && p.nodeRelease != NodeReleaseLatest && p.nodeRelease != NodeReleaseOwn
+	if own := version.Version; !pinned && releaseTag.MatchString(own) && own != target {
+		versions = append(versions, own)
+	}
+	return target, versions, pinned
+}
+
 // UpdateNode installs the node binary the plane serves for a node's
 // platform on that node, which then restarts on it. The order is signed with
 // the plane's key; the node's supervisor checks it, the release signature
@@ -207,7 +211,7 @@ func (p *Plane) UpdateNode(ctx context.Context, ref string) (gateway.UpdateResul
 	if t.Profile.OS == "" || t.Profile.Arch == "" {
 		return res, proto.Errorf(proto.CodeUnavailable, "%s has not reported its platform yet", t.Hostname)
 	}
-	bin, _, err := p.nodeBinary(ctx, t.Profile.OS, t.Profile.Arch, true)
+	bin, _, err := p.nodeBinary(ctx, t.Profile.OS, t.Profile.Arch)
 	if err != nil {
 		return res, &proto.Error{Code: proto.CodeNotFound, Message: err.Error()}
 	}
@@ -295,15 +299,16 @@ func (p *Plane) UpdateTarget(goos, goarch string) string {
 }
 
 // localVersion returns the release version of the local node binary at
-// path ("" if unsigned), hashing it only when it changed.
+// path ("" if unsigned or its signature does not verify), hashing it only
+// when it or the release files beside it changed.
 func (r *nodeResolver) localVersion(b Binaries, path, goos, goarch string) string {
-	fi, err := os.Stat(path)
-	if err != nil {
+	stamps, ok := localStamps(path)
+	if !ok {
 		return ""
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c, ok := r.local[path]; ok && c.size == fi.Size() && c.mod.Equal(fi.ModTime()) {
+	if c, ok := r.local[path]; ok && c.files == stamps {
 		return c.version
 	}
 	nb, err := b.binaryAt(path, goos, goarch)
@@ -313,7 +318,7 @@ func (r *nodeResolver) localVersion(b Binaries, path, goos, goarch string) strin
 	if r.local == nil {
 		r.local = map[string]localBinary{}
 	}
-	r.local[path] = localBinary{size: fi.Size(), mod: fi.ModTime(), version: nb.Version}
+	r.local[path] = localBinary{files: stamps, version: nb.Version}
 	return nb.Version
 }
 

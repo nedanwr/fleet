@@ -123,7 +123,7 @@ func TestNodeTarget(t *testing.T) {
 
 	// The binary handed out comes from that release, into its own cache
 	// directory.
-	nb, target, err := p.nodeBinary(ctx, "linux", "arm64", true)
+	nb, target, err := p.nodeBinary(ctx, "linux", "arm64")
 	if err != nil || nb.Version != "v0.2.1" || target != "v0.2.1" ||
 		filepath.Dir(nb.Path) != filepath.Join(p.binaries.Cache, "v0.2.1") || len(nb.ManifestSig) == 0 {
 		t.Fatalf("node binary: %+v, %q, %v", nb, target, err)
@@ -143,7 +143,7 @@ func TestNodeTarget(t *testing.T) {
 		t.Errorf("offline with nothing cached: %q", v)
 	}
 	// The release list is down but downloads work: the plane's own.
-	if nb, _, err := p3.nodeBinary(ctx, "linux", "arm64", true); err != nil || nb.Version != "v0.2.0" {
+	if nb, _, err := p3.nodeBinary(ctx, "linux", "arm64"); err != nil || nb.Version != "v0.2.0" {
 		t.Errorf("list down, nothing cached: %+v, %v", nb, err)
 	}
 	f.offline.Store(false)
@@ -160,7 +160,7 @@ func TestNodeTarget(t *testing.T) {
 	// A pinned release without a binary for the platform fails rather than
 	// handing out another release's.
 	p.nodeRelease = "v0.2.2"
-	if nb, target, err := p.nodeBinary(ctx, "linux", "arm64", true); err == nil || target != "v0.2.2" {
+	if nb, target, err := p.nodeBinary(ctx, "linux", "arm64"); err == nil || target != "v0.2.2" {
 		t.Errorf("pinned, no binary: %+v, %q, %v", nb, target, err)
 	}
 	p.nodeRelease = ""
@@ -267,23 +267,34 @@ func TestDownloadRedirect(t *testing.T) {
 	f.publish("v0.2.0", compatFrom("v0.2.0"), "fleet-node", "fleet-plane")
 	f.publish("v0.2.1", compatFrom("v0.2.0"), "fleet-node")
 	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
-	get := func() *http.Response {
-		req := httptest.NewRequest(http.MethodGet, DownloadPath+"linux/arm64", nil)
+	do := func(method string) *http.Response {
+		req := httptest.NewRequest(method, DownloadPath+"linux/arm64", nil)
 		w := httptest.NewRecorder()
 		p.Handler().ServeHTTP(w, req)
 		return w.Result()
 	}
-	// Not cached: the installer is sent to the release it would get.
-	res := get()
-	if res.StatusCode != http.StatusFound || !strings.Contains(res.Header.Get("Location"), "/download/v0.2.1/fleet-node_linux_arm64") {
-		t.Fatalf("redirect: %d %s", res.StatusCode, res.Header.Get("Location"))
+	redirected := func(what string) {
+		t.Helper()
+		res := do(http.MethodGet)
+		if res.StatusCode != http.StatusFound || !strings.Contains(res.Header.Get("Location"), "/download/v0.2.1/fleet-node_linux_arm64") {
+			t.Fatalf("%s: %d %s", what, res.StatusCode, res.Header.Get("Location"))
+		}
 	}
-	// Cached: served from the plane.
-	if _, _, err := p.nodeBinary(context.Background(), "linux", "arm64", true); err != nil {
+	// Not cached: the installer is sent to the release it would get.
+	redirected("redirect")
+	// Only the plane's own, older release cached: still sent to v0.2.1.
+	if err := p.binaries.fetchRelease(context.Background(), "v0.2.0", "linux", "arm64"); err != nil {
 		t.Fatal(err)
 	}
-	if res = get(); res.StatusCode != http.StatusOK {
-		t.Fatalf("cached: %d", res.StatusCode)
+	redirected("older release cached")
+	// Cached: served from the plane.
+	if _, _, err := p.nodeBinary(context.Background(), "linux", "arm64"); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []string{http.MethodGet, http.MethodHead} {
+		if res := do(m); res.StatusCode != http.StatusOK {
+			t.Fatalf("cached %s: %d", m, res.StatusCode)
+		}
 	}
 }
 
@@ -345,5 +356,35 @@ func TestLocalReleaseVerifies(t *testing.T) {
 	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
 	if nb := b.localRelease("v0.3.0", "linux", "arm64"); nb == nil || nb.Version != "v0.3.0" {
 		t.Fatalf("verified copy: %+v", nb)
+	}
+}
+
+// A local binary's cached version follows its release files: adding a
+// manifest and signature beside an unchanged binary is noticed.
+func TestLocalVersionSidecars(t *testing.T) {
+	defer func(k string) { release.PublicKey = k }(release.PublicKey)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
+	dir := t.TempDir()
+	asset := release.AssetName("fleet-node", "linux", "arm64")
+	path := filepath.Join(dir, asset)
+	os.WriteFile(path, []byte("node"), 0o755)
+	b := Binaries{Dirs: []string{dir}}
+	var r nodeResolver
+	if v := r.localVersion(b, path, "linux", "arm64"); v != "" {
+		t.Fatalf("unsigned: %q", v)
+	}
+	manifest, _, err := release.Build(dir, "v0.2.1", []string{asset}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
+	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(priv, manifest), 0o644)
+	if v := r.localVersion(b, path, "linux", "arm64"); v != "v0.2.1" {
+		t.Errorf("signed later: %q", v)
+	}
+	os.Remove(filepath.Join(dir, release.SigName))
+	if v := r.localVersion(b, path, "linux", "arm64"); v != "" {
+		t.Errorf("signature removed: %q", v)
 	}
 }

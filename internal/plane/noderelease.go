@@ -75,17 +75,47 @@ type nodeResolver struct {
 	manifests map[string]manifestEntry
 	// resolved is the last release found for each platform (os/arch).
 	resolved map[string]string
-	// local remembers the versions of binaries in --node-binaries.
+	// local remembers the versions of local node binaries, by path.
 	local map[string]localBinary
 	// inflight holds a channel, closed when done, for each network call
 	// under way, so concurrent lookups share it.
 	inflight map[string]chan struct{}
 }
 
+// localBinary is the version of a local node binary, valid while the
+// binary and the release files beside it (see binaryAt) are unchanged.
 type localBinary struct {
-	size    int64
-	mod     time.Time
+	files   [5]fileStamp
 	version string
+}
+
+// fileStamp identifies a file's contents by size and modification time;
+// the zero value means the file is missing.
+type fileStamp struct {
+	ok   bool
+	size int64
+	mod  int64 // UnixNano
+}
+
+func stampOf(path string) fileStamp {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}
+	}
+	return fileStamp{ok: true, size: fi.Size(), mod: fi.ModTime().UnixNano()}
+}
+
+// localStamps stamps the node binary at path and the release manifests and
+// signatures binaryAt may read for it; ok is false if the binary is missing.
+func localStamps(path string) (s [5]fileStamp, ok bool) {
+	s[0] = stampOf(path)
+	i := 1
+	for _, dir := range []string{filepath.Dir(path), filepath.Dir(filepath.Dir(path))} {
+		s[i] = stampOf(filepath.Join(dir, release.ManifestName))
+		s[i+1] = stampOf(filepath.Join(dir, release.SigName))
+		i += 2
+	}
+	return s, s[0].ok
 }
 
 type manifestEntry struct {
