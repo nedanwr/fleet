@@ -35,9 +35,22 @@ main() {
 
 	version=${FLEET_VERSION:-}
 	if [ -z "$version" ]; then
-		releases=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=30") ||
-			fail "could not look up the newest release"
-		version=$(printf '%s\n' "$releases" | pick_release "$asset" "${FLEET_PRERELEASE:-}")
+		# Page through the releases (newest first) until one has the
+		# plane, falling back to a pre-release only after the last page.
+		releases=
+		page=1
+		while :; do
+			batch=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=100&page=$page") ||
+				fail "could not look up the newest release"
+			releases="$releases
+$batch"
+			version=$(printf '%s\n' "$releases" | pick_release "$asset" "${FLEET_PRERELEASE:-}" full)
+			[ -z "$version" ] || break
+			n=$(printf '%s\n' "$batch" | tr ',{' '\n\n' | awk '/"tag_name"[[:space:]]*:/ { n++ } END { print n + 0 }')
+			[ "$n" -ge 100 ] && [ "$page" -lt 10 ] || break
+			page=$((page + 1))
+		done
+		[ -n "$version" ] || version=$(printf '%s\n' "$releases" | pick_release "$asset" "${FLEET_PRERELEASE:-}")
 		[ -n "$version" ] || fail "no release with $asset found at https://github.com/$REPO/releases"
 	fi
 	base=https://github.com/$REPO/releases/download/$version
@@ -73,11 +86,11 @@ main() {
 # pick_release reads GitHub's release list (JSON, newest first) and prints
 # the newest release that has the asset $1: releases may carry only node
 # binaries. Pre-releases count only if $2 is set (FLEET_PRERELEASE=1), or
-# while no full release has the asset.
+# while no full release has the asset, unless $3 is set.
 pick_release() {
 	# Each listed character becomes a newline; the repeats are deliberate.
 	# shellcheck disable=SC2020
-	tr ',{}[]''\n\n\n\n\n' | awk -v want="$1" -v pre="$2" '
+	tr ',{}[]' '\n\n\n\n\n' | awk -v want="$1" -v pre="$2" -v fullonly="${3:-}" '
 		/"tag_name"[[:space:]]*:/ {
 			tag = $0; sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", tag); sub(/".*/, "", tag)
 			ispre = (tag ~ /-/); done = 0; next
@@ -90,7 +103,7 @@ pick_release() {
 			if (!ispre || pre != "") { if (full == "") full = tag }
 			else if (anypre == "") anypre = tag
 		}
-		END { if (full != "") print full; else if (anypre != "") print anypre }
+		END { if (full != "") print full; else if (anypre != "" && fullonly == "") print anypre }
 	'
 }
 
