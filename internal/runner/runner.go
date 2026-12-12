@@ -73,8 +73,9 @@ type Runner struct {
 	mu       sync.Mutex
 	jobs     map[string]*job
 	sessions map[string]*session
-	closed   bool           // Close was called
-	running  sync.WaitGroup // background job goroutines
+	inline   map[*job]struct{} // shell and snapshot commands, run in their handlers
+	closed   bool              // Close was called
+	running  sync.WaitGroup    // background job goroutines and inline commands
 }
 
 // New returns a Runner, creating the workspace if needed.
@@ -82,7 +83,7 @@ func New(o Options) *Runner {
 	r := &Runner{
 		workspace: o.Workspace, self: o.Self, elevator: o.Elevator, log: o.Logger,
 		headCap: o.HeadCap, tailCap: o.TailCap,
-		jobs: map[string]*job{}, sessions: map[string]*session{},
+		jobs: map[string]*job{}, sessions: map[string]*session{}, inline: map[*job]struct{}{},
 	}
 	if r.log == nil {
 		r.log = slog.Default()

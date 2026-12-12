@@ -235,13 +235,38 @@ func (r *Runner) startJob(sh shell, steps []*step, st *state, timeout time.Durat
 	return j
 }
 
-// Close cancels the running jobs and waits until they and their commands
-// have ended. Jobs started afterwards are cancelled before they run.
+// track admits a job that its handler runs itself (shell and snapshot), so
+// Close can cancel it and wait for the handler. The handler defers release.
+// After Close the job is stopped at once, so it ends cancelled without running.
+func (r *Runner) track(j *job) (release func()) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		j.stop()
+		return func() {}
+	}
+	r.running.Add(1)
+	r.inline[j] = struct{}{}
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		delete(r.inline, j)
+		r.mu.Unlock()
+		r.running.Done()
+	}
+}
+
+// Close cancels the running jobs and inline commands and waits until they,
+// their commands and their handlers have ended. Jobs started afterwards are
+// cancelled before they run.
 func (r *Runner) Close() {
 	r.mu.Lock()
 	r.closed = true
-	jobs := make([]*job, 0, len(r.jobs))
+	jobs := make([]*job, 0, len(r.jobs)+len(r.inline))
 	for _, j := range r.jobs {
+		jobs = append(jobs, j)
+	}
+	for j := range r.inline {
 		jobs = append(jobs, j)
 	}
 	r.mu.Unlock()

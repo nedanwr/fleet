@@ -73,6 +73,7 @@ func (r *Runner) shell(ctx context.Context, call *node.Call, req tools.ShellRequ
 		defer cancel()
 		j := &job{sh: sess.sh, started: time.Now(), cancel: cancel, done: make(chan struct{}),
 			steps: []*step{s}, state: tools.JobRunning}
+		defer r.track(j)()
 		r.runJob(rctx, j, &sess.st, true, env, req.Reason)
 		if res.Result, err = r.result(ctx, call, j, 0); err != nil {
 			return nil, err

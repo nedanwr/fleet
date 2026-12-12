@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -222,6 +223,60 @@ func TestClose(t *testing.T) {
 	j = r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "")
 	if !j.finished() || j.state != tools.JobCancelled || !steps[0].skipped {
 		t.Fatalf("job after Close: state %s skipped %v", j.state, steps[0].skipped)
+	}
+}
+
+// TestCloseInline checks that Close cancels commands the shell and snapshot
+// handlers run inline, and waits for those handlers to return.
+func TestCloseInline(t *testing.T) {
+	posixOnly(t)
+	r := newRunner(t)
+	sh, _ := findShell("")
+	// handler mimics shell and snapshot: track the job, run it, then do some
+	// work (streaming the result) before returning.
+	handler := func(command string, after func()) *job {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		j := &job{sh: sh, started: time.Now(), cancel: cancel, done: make(chan struct{}),
+			steps: []*step{r.newStep(command, command, false)}, state: tools.JobRunning}
+		defer r.track(j)()
+		r.runJob(ctx, j, &state{cwd: r.workspace, env: os.Environ()}, true, nil, "")
+		after()
+		return j
+	}
+
+	var returned atomic.Bool
+	jc := make(chan *job, 1)
+	go func() {
+		jc <- handler("sleep 30", func() {
+			time.Sleep(200 * time.Millisecond)
+			returned.Store(true)
+		})
+	}()
+	for {
+		r.mu.Lock()
+		n := len(r.inline)
+		r.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	start := time.Now()
+	r.Close()
+	if time.Since(start) > 10*time.Second {
+		t.Fatal("Close took too long")
+	}
+	if !returned.Load() {
+		t.Fatal("Close returned before the handler did")
+	}
+	if j := <-jc; j.state != tools.JobCancelled {
+		t.Fatalf("after Close: state %s", j.state)
+	}
+
+	j := handler("echo ran", func() {})
+	if j.state != tools.JobCancelled || !j.steps[0].skipped {
+		t.Fatalf("inline after Close: state %s skipped %v", j.state, j.steps[0].skipped)
 	}
 }
 
