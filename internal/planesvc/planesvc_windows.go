@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/csv"
-	"encoding/xml"
 	"fmt"
 	"os"
 	"os/user"
@@ -17,7 +16,7 @@ import (
 // taskName is the Scheduled Task for the account with SID sid, in a Fleet
 // folder of the task library. Tasks are machine-wide, so the SID keeps each
 // account's task apart.
-func taskName(sid string) string { return `\Fleet\` + sid + `\` + Name }
+func taskName(s Spec, sid string) string { return `\Fleet\` + sid + `\` + s.Name }
 
 // taskMissing reports whether a failed schtasks /Query, which printed out,
 // failed because the task does not exist. schtasks exits 1 for every error,
@@ -25,12 +24,6 @@ func taskName(sid string) string { return `\Fleet\` + sid + `\` + Name }
 func taskMissing(out string) bool {
 	return strings.Contains(out, windows.ERROR_FILE_NOT_FOUND.Error()) ||
 		strings.Contains(out, windows.ERROR_PATH_NOT_FOUND.Error())
-}
-
-func xmlEscape(s string) string {
-	var b bytes.Buffer
-	xml.EscapeText(&b, []byte(s)) //nolint:errcheck // bytes.Buffer never fails
-	return b.String()
 }
 
 // TaskXML is the Scheduled Task for s, run as account. It starts at boot and
@@ -104,7 +97,7 @@ func install(s Spec) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	tn := taskName(u.Uid)
+	tn := taskName(s, u.Uid)
 	run("schtasks", "/End", "/TN", tn) //nolint:errcheck // may not exist or run
 	if _, err := run("schtasks", "/Create", "/TN", tn, "/XML", f.Name(), "/F"); err != nil {
 		return nil, fmt.Errorf("%w\n(a task that runs without a stored password needs an elevated PowerShell to register; run this again as administrator)", err)
@@ -115,12 +108,12 @@ func install(s Spec) ([]string, error) {
 	return nil, nil
 }
 
-func uninstall() error {
+func uninstall(s Spec) error {
 	u, err := user.Current()
 	if err != nil {
 		return err
 	}
-	tn := taskName(u.Uid)
+	tn := taskName(s, u.Uid)
 	if out, err := run("schtasks", "/Query", "/TN", tn); err != nil {
 		if taskMissing(out) {
 			return nil // not installed
@@ -132,12 +125,12 @@ func uninstall() error {
 	return err
 }
 
-func query() (Status, error) {
+func query(s Spec) (Status, error) {
 	u, err := user.Current()
 	if err != nil {
 		return Status{}, err
 	}
-	tn := taskName(u.Uid)
+	tn := taskName(s, u.Uid)
 	st := Status{Path: "Task Scheduler " + tn}
 	out, err := run("schtasks", "/Query", "/TN", tn, "/FO", "CSV", "/NH", "/V")
 	if err != nil {

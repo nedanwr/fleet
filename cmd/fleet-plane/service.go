@@ -21,6 +21,9 @@ import (
 	"github.com/nedanwr/fleet/internal/planesvc"
 )
 
+// planeSvc is the plane's service; install fills in what it runs.
+var planeSvc = planesvc.Spec{Name: "fleet-plane", Description: "Fleet control plane"}
+
 const serviceUsage = `Usage:
   fleet plane service install [serve flags]   run 'fleet plane serve' in the background, at login or boot
   fleet plane service uninstall               stop the service and remove it
@@ -46,7 +49,7 @@ func service(args []string) error {
 		if len(args) > 1 {
 			return fmt.Errorf("uninstall takes no arguments")
 		}
-		if err := planesvc.Uninstall(); err != nil {
+		if err := planesvc.Uninstall(planeSvc); err != nil {
 			return err
 		}
 		os.Remove(recordPath()) //nolint:errcheck // may not exist
@@ -122,7 +125,7 @@ func serviceInstall(args []string) error {
 
 	// A plane already serving this state directory in a terminal would keep
 	// the service from starting.
-	if st, _ := planesvc.Query(); !st.Running && planeAnswers(state) {
+	if st, _ := planesvc.Query(planeSvc); !st.Running && planeAnswers(state) {
 		return fmt.Errorf("a plane is already running for %s (in a terminal?); stop it, then run this again", state)
 	}
 
@@ -138,14 +141,16 @@ func serviceInstall(args []string) error {
 	if fi, err := os.Stat(logFile); err == nil {
 		offset = fi.Size()
 	}
-	warnings, err := planesvc.Install(planesvc.Spec{Exe: exe, Args: rec.Args, Log: logFile})
+	s := planeSvc
+	s.Exe, s.Args, s.Log = exe, rec.Args, logFile
+	warnings, err := planesvc.Install(s)
 	if err != nil {
 		return err
 	}
 	if err := saveRecord(rec); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not save the service's settings: %v\n", err)
 	}
-	st, _ := planesvc.Query()
+	st, _ := planesvc.Query(planeSvc)
 	fmt.Fprintf(os.Stderr, "Service installed (%s) and started.\nLog: %s\n", st.Path, logFile)
 	for _, w := range warnings {
 		fmt.Fprintf(os.Stderr, "\nNote: %s\n", w)
@@ -158,7 +163,7 @@ func serviceInstall(args []string) error {
 // none, the ones an installed service already has.
 func installRecord(f *serveFlags) (serviceRecord, error) {
 	if f.fs.NFlag() == 0 {
-		if st, _ := planesvc.Query(); st.Installed {
+		if st, _ := planesvc.Query(planeSvc); st.Installed {
 			if rec, ok := loadRecord(); ok {
 				if len(rec.Args) > 3 {
 					fmt.Fprintf(os.Stderr, "Keeping the flags the service was installed with: %s\n", strings.Join(rec.Args[3:], " "))
@@ -312,7 +317,7 @@ func serviceStatus(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	st, err := planesvc.Query()
+	st, err := planesvc.Query(planeSvc)
 	if err != nil {
 		return err
 	}
