@@ -41,10 +41,11 @@ export class CheckPlaneUpdate extends Command.Service<CheckPlaneUpdate>()("plane
 }
 
 // How long the dashboard waits for the plane to come back after an update.
-const restartPolls = 180
+const restartDeadline = "3 minutes"
 
-// Updates the plane, then waits for the new process to answer: it restarts
-// on the new binary, and its start time changes.
+// Updates the plane, then waits for the new process to answer: it runs the
+// new version, and its start time differs from the process that took the
+// update.
 export class UpdatePlane extends Command.Service<UpdatePlane>()("plane/UpdatePlane", {
   args: { startedAt: Schema.String },
   success: PlanePageMessage,
@@ -52,14 +53,14 @@ export class UpdatePlane extends Command.Service<UpdatePlane>()("plane/UpdatePla
 }) {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
-    const restarted = (startedAt: string) =>
+    const restarted = (startedAt: string, to: string | undefined) =>
       api.plane.pipe(
         Effect.flatMap((info) =>
-          info.started_at !== undefined && info.started_at !== startedAt
+          info.started_at !== undefined && info.started_at !== startedAt && (to === undefined || info.version === to)
             ? Effect.succeed(info)
             : Effect.fail(new ApiError({ message: "The plane has not restarted yet." }))
         ),
-        Effect.retry({ schedule: Schedule.spaced("1 second"), times: restartPolls })
+        Effect.retry({ schedule: Schedule.spaced("1 second") })
       )
     return ({ startedAt }) =>
       api.updatePlane.pipe(
@@ -67,7 +68,11 @@ export class UpdatePlane extends Command.Service<UpdatePlane>()("plane/UpdatePla
           !res.restarting
             ? Effect.succeed(`Already on ${res.to ?? res.from}.`)
             : Effect.sleep("1 second").pipe(
-              Effect.andThen(restarted(startedAt)),
+              Effect.andThen(restarted(res.started_at ?? startedAt, res.to)),
+              Effect.timeoutOrElse({
+                duration: restartDeadline,
+                orElse: () => Effect.fail(new ApiError({ message: `no answer within ${restartDeadline}` }))
+              }),
               Effect.map((info) =>
                 [
                   `The plane restarted on ${info.version} (was ${res.from}).`,
@@ -148,7 +153,10 @@ const softwareCard = PlanePageDef.fragment((
               checkButton
             )
           ]
-          : h.p.class("notice").children(status.reason ?? "This plane cannot update itself from the dashboard.")
+          : [
+            h.p.class("notice").children(status.reason ?? "This plane cannot update itself from the dashboard."),
+            h.div.class("actions").children(checkButton)
+          ]
       )
       : h.div.class("stack").children(
         status.error !== undefined

@@ -224,7 +224,7 @@ func TestUpdatePlaneAlreadyInstalled(t *testing.T) {
 	os.WriteFile(exe, []byte("#!/bin/sh\necho 'fleet-plane v0.2.0'\n"), 0o755)
 	p, _ := newTestPlane(t, Config{Executable: exe, Restart: func() {}})
 	res, err := p.UpdatePlane(context.Background(), "v0.2.0")
-	if err != nil || res.From != "v0.1.0" || res.To != "v0.2.0" || !res.Restarting {
+	if err != nil || res.From != "v0.1.0" || res.To != "v0.2.0" || !res.Restarting || !res.StartedAt.Equal(p.Info().StartedAt) {
 		t.Fatalf("update: %+v %v", res, err)
 	}
 	// Downgrades are judged against the installed binary too.

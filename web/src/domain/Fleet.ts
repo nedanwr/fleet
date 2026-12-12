@@ -100,7 +100,8 @@ export const PlaneUpdateResult = Schema.Struct({
   trust: Schema.optionalKey(Schema.String),
   restarting: Schema.Boolean,
   node: Schema.optionalKey(Schema.String),
-  warning: Schema.optionalKey(Schema.String)
+  warning: Schema.optionalKey(Schema.String),
+  started_at: Schema.optionalKey(Schema.String)
 })
 export type PlaneUpdateResult = typeof PlaneUpdateResult.Type
 

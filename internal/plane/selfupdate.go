@@ -58,6 +58,9 @@ type PlaneUpdateResult struct {
 	Node string `json:"node,omitempty"`
 	// Warning is something that went wrong without stopping the update.
 	Warning string `json:"warning,omitempty"`
+	// StartedAt is when the process that took the update started, so a
+	// caller can tell its restart from any other.
+	StartedAt time.Time `json:"started_at"`
 }
 
 // selfUpdater is the plane's own update state.
@@ -137,7 +140,7 @@ func (p *Plane) canUpdate() (bool, string) {
 // accepted, never a downgrade; anything else is for 'fleet plane update'
 // in a terminal.
 func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, error) {
-	res := PlaneUpdateResult{From: version.Version}
+	res := PlaneUpdateResult{From: version.Version, StartedAt: p.started}
 	if ok, why := p.canUpdate(); !ok {
 		return res, &proto.Error{Code: proto.CodeUnsupported, Message: why}
 	}
