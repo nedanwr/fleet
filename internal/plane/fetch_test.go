@@ -6,14 +6,18 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nedanwr/fleet/internal/release"
 	"github.com/nedanwr/fleet/internal/release/fetch"
@@ -28,6 +32,10 @@ type fakeReleases struct {
 	key     ed25519.PrivateKey
 	offline atomic.Bool
 	lists   atomic.Int32
+	// perPage, if set, splits the list into pages linked as GitHub does;
+	// pages past the first fail while laterDown is set.
+	perPage   int
+	laterDown atomic.Bool
 }
 
 // newFakeReleases points the fetch package at a fake GitHub and makes this
@@ -38,9 +46,11 @@ func newFakeReleases(t *testing.T, plane string) *fakeReleases {
 	f := &fakeReleases{t: t, dir: t.TempDir(), key: key}
 	mux := http.NewServeMux()
 	mux.Handle("/dl/", http.StripPrefix("/dl/", http.FileServer(http.Dir(f.dir))))
-	mux.HandleFunc("/releases", func(w http.ResponseWriter, _ *http.Request) {
+	var srv *httptest.Server
+	mux.HandleFunc("/releases", func(w http.ResponseWriter, r *http.Request) {
 		f.lists.Add(1)
-		if f.offline.Load() {
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		if f.offline.Load() || (page > 1 && f.laterDown.Load()) {
 			http.Error(w, "offline", http.StatusServiceUnavailable)
 			return
 		}
@@ -57,9 +67,18 @@ func newFakeReleases(t *testing.T, plane string) *fakeReleases {
 			}
 			list = append(list, map[string]any{"tag_name": e.Name(), "assets": assets})
 		}
+		slices.Reverse(list) // newest first
+		if f.perPage > 0 {
+			page = max(page, 1)
+			lo, hi := min((page-1)*f.perPage, len(list)), min(page*f.perPage, len(list))
+			if hi < len(list) {
+				w.Header().Set("Link", fmt.Sprintf(`<%s/releases?page=%d>; rel="next"`, srv.URL, page+1))
+			}
+			list = list[lo:hi]
+		}
 		json.NewEncoder(w).Encode(list)
 	})
-	srv := httptest.NewServer(mux)
+	srv = httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	base, api, v, k := fetch.DownloadBase, fetch.ReleasesAPI, version.Version, release.PublicKey
 	t.Cleanup(func() { fetch.DownloadBase, fetch.ReleasesAPI, version.Version, release.PublicKey = base, api, v, k })
@@ -295,6 +314,22 @@ func TestDownloadVerified(t *testing.T) {
 	if res := do(p, http.MethodHead); res.StatusCode != http.StatusOK {
 		t.Fatalf("cached HEAD: %d", res.StatusCode)
 	}
+	// Swapped for other bytes of the same size and modification time,
+	// which the remembered verification cannot tell apart: not served.
+	bin := filepath.Join(p.binaries.cacheDir("v0.2.1"), release.AssetName("fleet-node", "linux", "arm64"))
+	fi, err := os.Stat(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(bin, []byte("fleet-node v6.6.6"), 0o755)
+	os.Chtimes(bin, fi.ModTime(), fi.ModTime())
+	res := do(p, http.MethodGet)
+	if body, _ := io.ReadAll(res.Body); res.StatusCode == http.StatusOK || strings.Contains(string(body), "v6.6.6") {
+		t.Fatalf("swapped binary: %d %q", res.StatusCode, body)
+	}
+	os.WriteFile(bin, []byte("fleet-node v0.2.1"), 0o755)
+	os.Chtimes(bin, fi.ModTime(), fi.ModTime())
+	served("restored")
 
 	// A development build cannot verify a pinned release: it serves none
 	// rather than send the installer to GitHub.
@@ -388,14 +423,14 @@ func TestCachedVerifies(t *testing.T) {
 	if nb := p.binaries.cached("v0.3.0", "linux", "arm64"); nb != nil {
 		t.Fatal("development build trusted an unverified cached release")
 	}
-	if _, ok := p.releasePath("v0.3.0", "linux", "arm64"); ok {
+	if _, _, ok := p.releasePath("v0.3.0", "linux", "arm64"); ok {
 		t.Fatal("development build served an unverified cached release")
 	}
 	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
 	if nb := p.binaries.cached("v0.3.0", "linux", "arm64"); nb == nil || nb.Version != "v0.3.0" {
 		t.Fatalf("verified cached release: %+v", nb)
 	}
-	if _, ok := p.releasePath("v0.3.0", "linux", "arm64"); !ok {
+	if _, _, ok := p.releasePath("v0.3.0", "linux", "arm64"); !ok {
 		t.Fatal("verified cached release not served")
 	}
 }
@@ -467,8 +502,10 @@ func TestNodeTargetCanceled(t *testing.T) {
 		t.Fatalf("canceled listing recorded: %v, %v", p.nodes.checkedAt, p.nodes.listErr)
 	}
 	// The list is read; the manifests are fetched with a canceled request.
-	listReleases = func(ctx context.Context) ([]fetch.Release, error) { return fetch.Releases(context.Background()) }
-	t.Cleanup(func() { listReleases = fetch.Releases })
+	listPage = func(_ context.Context, url string) ([]fetch.Release, string, error) {
+		return fetch.ReleasesPage(context.Background(), url)
+	}
+	t.Cleanup(func() { listPage = fetch.ReleasesPage })
 	p.nodeTarget(canceled, "linux", "arm64", lookupNetwork)
 	if p.nodes.listErr != nil || len(p.nodes.manifests) != 0 {
 		t.Fatalf("canceled manifest fetches recorded: %v", p.nodes.manifests)
@@ -499,6 +536,97 @@ func TestNodeTargetWithdrawn(t *testing.T) {
 	f.offline.Store(true)
 	if v, _ := p.nodeTarget(ctx, "linux", "arm64", lookupRefresh); v != "v0.2.0" {
 		t.Errorf("withdrawn, then offline: %q", v)
+	}
+
+	// Nor after a restart on the same cache, offline: installers are not
+	// handed the withdrawn binary still in it.
+	p2, _ := newTestPlane(t, Config{Binaries: p.binaries})
+	if v, _ := p2.nodeTarget(ctx, "linux", "arm64", lookupNetwork); v != "v0.2.0" {
+		t.Errorf("withdrawn, restarted offline: %q", v)
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", DownloadPath+"linux/arm64", nil)
+	req.SetPathValue("os", "linux")
+	req.SetPathValue("arch", "arm64")
+	p2.handleDownload(w, req)
+	if w.Code == http.StatusOK {
+		t.Errorf("withdrawn, restarted offline: served %q", w.Body.String())
+	}
+
+	// Published again: handed out, and cached for restarts, once more.
+	f.offline.Store(false)
+	f.publish("v0.2.1", compatFrom("v0.2.0"), "fleet-node")
+	if v, _ := p2.nodeTarget(ctx, "linux", "arm64", lookupRefresh); v != "v0.2.1" {
+		t.Errorf("republished: %q", v)
+	}
+	f.offline.Store(true)
+	p3, _ := newTestPlane(t, Config{Binaries: p.binaries})
+	if v, _ := p3.nodeTarget(ctx, "linux", "arm64", lookupNetwork); v != "v0.2.1" {
+		t.Errorf("republished, restarted offline: %q", v)
+	}
+}
+
+// A compatible node release past the first page of the list is found; a
+// page that cannot be read keeps what was found before rather than
+// counting the release withdrawn.
+func TestNodeTargetPaged(t *testing.T) {
+	f := newFakeReleases(t, "v0.3.0")
+	f.perPage = 1
+	f.publish("v0.2.9", compatFrom("v0.2.0"), "fleet-node")
+	f.publish("v0.3.0", compatFrom("v0.3.0"), "fleet-plane") // no node of its own
+	f.publish("v0.3.1", compatFrom("v0.3.1"), "fleet-plane")
+	ctx := context.Background()
+	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
+	if v, err := p.nodeTarget(ctx, "linux", "arm64", lookupNetwork); err != nil || v != "v0.2.9" {
+		t.Fatalf("on the third page: %q, %v", v, err)
+	}
+	f.laterDown.Store(true)
+	if v, err := p.nodeTarget(ctx, "linux", "arm64", lookupRefresh); err == nil || v != "v0.2.9" {
+		t.Errorf("later pages down: %q, %v", v, err)
+	}
+}
+
+// A shared lookup whose caller went away without a result is taken over
+// by a waiter, which gets one; a waiter whose own caller goes away stops
+// waiting.
+func TestShareAbandoned(t *testing.T) {
+	var r nodeResolver
+	started, giveUp := make(chan struct{}), make(chan struct{})
+	leader := make(chan bool)
+	go func() {
+		leader <- r.share(context.Background(), "k", func() bool {
+			close(started)
+			<-giveUp
+			return false
+		})
+	}()
+	<-started
+
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if r.share(gone, "k", func() bool { t.Error("canceled waiter ran"); return true }) {
+		t.Error("canceled waiter got a result")
+	}
+
+	var runs atomic.Int32
+	results := make(chan bool, 2)
+	for range 2 {
+		go func() {
+			results <- r.share(context.Background(), "k", func() bool { runs.Add(1); return true })
+		}()
+	}
+	time.Sleep(20 * time.Millisecond) // let both wait on the leader
+	close(giveUp)
+	if <-leader {
+		t.Error("abandoned call reported a result")
+	}
+	for range 2 {
+		if !<-results {
+			t.Error("waiter left without a result")
+		}
+	}
+	if n := runs.Load(); n < 1 || n > 2 {
+		t.Errorf("retried %d times", n)
 	}
 }
 

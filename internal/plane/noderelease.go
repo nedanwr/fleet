@@ -48,7 +48,7 @@ func CheckNodeRelease(s string) error {
 
 // Test hooks.
 var (
-	listReleases  = fetch.Releases
+	listPage      = fetch.ReleasesPage
 	fetchManifest = fetch.FetchManifest
 )
 
@@ -68,23 +68,41 @@ const (
 // calls run without mu, which only guards publishing and reading what they
 // found, so lookupCached readers never wait on GitHub.
 type nodeResolver struct {
-	mu        sync.Mutex
+	mu sync.Mutex
+	// list holds the pages of the release list read so far (pages of
+	// them), newest first; next is the URL of the page after them, or ""
+	// once the whole list is read.
 	list      []fetch.Release
+	next      string
+	pages     int
 	listErr   error
 	checkedAt time.Time
+	// gen counts changes to the list, so a resolution made from an older
+	// one is not published.
+	gen       uint64
 	manifests map[string]manifestEntry
 	// resolved is the last release found for each platform (os/arch).
 	resolved map[string]string
+	// noted is, per platform, 1 + the gen whose resolution was last
+	// recorded in the cache (see noteWithdrawn).
+	noted map[string]uint64
 	// local remembers the versions of local node binaries, by path.
 	local map[string]localBinary
-	// inflight holds a channel, closed when done, for each network call
-	// under way, so concurrent lookups share it.
-	inflight map[string]chan struct{}
+	// inflight holds each network call under way, so concurrent lookups
+	// share it.
+	inflight map[string]*flight
 
 	// cacheMu guards inUse, which counts the callers using each cached
 	// release, and is held while pruning so none is removed under them.
 	cacheMu sync.Mutex
 	inUse   map[string]int
+}
+
+// flight is a network call under way; done is closed when it ends, and ok
+// then says whether it published a result.
+type flight struct {
+	done chan struct{}
+	ok   bool
 }
 
 // hold marks cached release v in use, so pruneNodeCache keeps it, until
@@ -113,6 +131,7 @@ func (r *nodeResolver) hold(v string) func() {
 type localBinary struct {
 	files   [5]fileStamp
 	version string
+	file    release.File // the binary's hash when version was verified
 }
 
 // fileStamp identifies a file's contents by size and modification time;
@@ -150,32 +169,56 @@ type manifestEntry struct {
 	at  time.Time
 }
 
-// share runs fn, which publishes its result under r.mu, unless a call for
-// key is already under way; then it waits for that one (or ctx) instead.
-// r.mu must not be held.
-func (r *nodeResolver) share(ctx context.Context, key string, fn func()) {
-	r.mu.Lock()
-	if ch, ok := r.inflight[key]; ok {
-		r.mu.Unlock()
-		select {
-		case <-ch:
-		case <-ctx.Done():
-		}
-		return
-	}
-	if r.inflight == nil {
-		r.inflight = map[string]chan struct{}{}
-	}
-	ch := make(chan struct{})
-	r.inflight[key] = ch
-	r.mu.Unlock()
-	defer func() {
+// share runs fn, which publishes its result under r.mu and reports whether
+// it did, unless a call for key is already under way; then it waits for
+// that one (or ctx) instead. A call that gives up without a result (its
+// caller went away) is retried by one of its live waiters, with its own fn,
+// while the others wait on that. share reports whether a result was
+// published: false only once ctx is done. r.mu must not be held.
+func (r *nodeResolver) share(ctx context.Context, key string, fn func() bool) bool {
+	for {
 		r.mu.Lock()
-		delete(r.inflight, key)
+		if f, ok := r.inflight[key]; ok {
+			r.mu.Unlock()
+			select {
+			case <-f.done:
+				if f.ok {
+					return true
+				}
+				if ctx.Err() != nil {
+					return false
+				}
+				continue // abandoned: take it over, or wait on who did
+			case <-ctx.Done():
+				return false
+			}
+		}
+		if r.inflight == nil {
+			r.inflight = map[string]*flight{}
+		}
+		f := &flight{done: make(chan struct{})}
+		r.inflight[key] = f
 		r.mu.Unlock()
-		close(ch)
-	}()
-	fn()
+		func() {
+			defer func() {
+				r.mu.Lock()
+				delete(r.inflight, key)
+				r.mu.Unlock()
+				close(f.done)
+			}()
+			f.ok = fn()
+		}()
+		return f.ok
+	}
+}
+
+// listSnapshot is the release list as one resolution saw it.
+type listSnapshot struct {
+	list  []fetch.Release
+	next  string
+	pages int
+	err   error
+	gen   uint64
 }
 
 // nodeTarget returns the release whose node binary the plane hands out for
@@ -183,8 +226,8 @@ func (r *nodeResolver) share(ctx context.Context, key string, fn func()) {
 // build). With --node-release latest that is the newest release with a node
 // binary for the platform whose verified manifest accepts this plane; if
 // GitHub cannot be asked, the one found last, or the newest such release in
-// the cache, or else the plane's own. err is why the release list could not
-// be read, if it could not.
+// the cache not known to be withdrawn, or else the plane's own. err is why
+// the release list could not be read, if it could not.
 func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (string, error) {
 	own := version.Version
 	ownRel := isReleaseTag(own)
@@ -208,6 +251,9 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 
 	r := &p.nodes
 	now := p.now()
+	// lookupErr is why this lookup could not finish: its caller went away
+	// or the list was too long to search.
+	var lookupErr error
 	r.mu.Lock()
 	ttl := latestTTL
 	if r.listErr != nil {
@@ -216,14 +262,14 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 	stale := r.checkedAt.IsZero() || now.Sub(r.checkedAt) > ttl
 	r.mu.Unlock()
 	if l == lookupRefresh || (l == lookupNetwork && stale) {
-		r.share(ctx, "list", func() {
+		ok := r.share(ctx, "list", func() bool {
 			lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			list, err := listReleases(lctx)
+			list, next, err := listPage(lctx, fetch.ReleasesAPI)
 			cancel()
 			if err != nil && ctx.Err() != nil {
 				// The caller went away: that says nothing about GitHub,
 				// so what the plane knew stands.
-				return
+				return false
 			}
 			if err != nil {
 				p.log.Warn("listing node releases", "err", err)
@@ -231,36 +277,38 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 			r.mu.Lock()
 			r.checkedAt, r.listErr = now, err
 			if err == nil {
-				r.list = list
+				r.list, r.next, r.pages = list, next, 1
 			}
+			r.gen++
 			r.mu.Unlock()
+			return true
 		})
+		if !ok {
+			lookupErr = ctx.Err()
+		}
 	}
 
-	r.mu.Lock()
-	list, listErr := r.list, r.listErr
-	if r.resolved == nil {
-		r.resolved = map[string]string{}
-		r.manifests = map[string]manifestEntry{}
-	}
-	r.mu.Unlock()
 	platform := goos + "/" + goarch
 	asset := release.AssetName("fleet-node", goos, goarch)
-	resolve := func(v string) (string, error) {
+	fetched := 0
+	for {
 		r.mu.Lock()
-		r.resolved[platform] = v
+		s := listSnapshot{list: r.list, next: r.next, pages: r.pages, err: r.listErr, gen: r.gen}
+		if r.resolved == nil {
+			r.resolved = map[string]string{}
+			r.manifests = map[string]manifestEntry{}
+			r.noted = map[string]uint64{}
+		}
 		r.mu.Unlock()
-		return v, listErr
-	}
-	// confirmed is set when a good release list was read and every
-	// candidate's manifest checked out without finding one to hand out:
-	// then no published release fits, and one found before was withdrawn.
-	confirmed := false
-	if list != nil {
-		confirmed = listErr == nil
-		fetched := 0
+		if s.pages == 0 {
+			break // nothing listed yet
+		}
+		// clean is false once a candidate's manifest could not be read:
+		// then the search proves nothing about the releases past it.
+		clean, found, known := true, "", true
+		candidates := fetch.Candidates(s.list, own, asset)
 	candidates:
-		for _, v := range fetch.Candidates(list, own, asset) {
+		for _, v := range candidates {
 			r.mu.Lock()
 			e, ok := r.manifests[v]
 			r.mu.Unlock()
@@ -268,17 +316,17 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 			case ok && (e.err == nil || l == lookupCached || now.Sub(e.at) < latestErrorTTL):
 			case l == lookupCached, fetched >= maxManifestFetches:
 				// Not known yet: what was resolved before stands.
-				confirmed = false
+				known = false
 				break candidates
 			default:
 				fetched++
-				r.share(ctx, "manifest "+v, func() {
+				if !r.share(ctx, "manifest "+v, func() bool {
 					var e manifestEntry
 					mctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 					e.m, _, _, e.err = fetchManifest(mctx, v, key)
 					cancel()
 					if e.err != nil && ctx.Err() != nil {
-						return // the caller went away; see the list above
+						return false // the caller went away; see the list above
 					}
 					e.at = now
 					if e.err != nil {
@@ -287,51 +335,162 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 					r.mu.Lock()
 					r.manifests[v] = e
 					r.mu.Unlock()
-				})
-				r.mu.Lock()
-				e, ok = r.manifests[v]
-				r.mu.Unlock()
-				if !ok {
-					// Waited on another lookup's fetch and gave up.
-					confirmed = false
+					return true
+				}) {
+					lookupErr = ctx.Err()
+					known = false
 					break candidates
 				}
+				r.mu.Lock()
+				e = r.manifests[v]
+				r.mu.Unlock()
 			}
 			if e.err != nil {
-				confirmed = false
+				clean = false
+				continue
 			}
-			if e.err == nil && e.m.Has("fleet-node", goos, goarch) && e.m.CompatibleWith(own, proto.MinVersion, proto.Version) {
-				return resolve(v)
+			if e.m.Has("fleet-node", goos, goarch) && e.m.CompatibleWith(own, proto.MinVersion, proto.Version) {
+				found = v
+				break
 			}
 		}
+		if !known {
+			break
+		}
+		if found == "" && s.next != "" && s.err == nil {
+			// None on the pages read: the next may hold one.
+			if l == lookupCached {
+				break
+			}
+			if s.pages >= fetch.MaxReleasePages {
+				lookupErr = fmt.Errorf("no compatible node release for %s in the newest %d pages of releases", platform, s.pages)
+				break
+			}
+			if !r.share(ctx, "page "+s.next, func() bool {
+				pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				page, next, err := listPage(pctx, s.next)
+				cancel()
+				if err != nil && ctx.Err() != nil {
+					return false
+				}
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				if r.next != s.next {
+					return true // the list was read again meanwhile
+				}
+				if err != nil {
+					p.log.Warn("listing node releases", "err", err)
+					r.checkedAt, r.listErr = now, err
+				} else {
+					// Clipped, so lookups reading the shorter list keep it.
+					r.list, r.next = append(slices.Clip(r.list), page...), next
+					r.pages++
+				}
+				r.gen++
+				return true
+			}) {
+				lookupErr = ctx.Err()
+				break
+			}
+			continue
+		}
+		// The whole list was read, every candidate checked and none fits:
+		// no published release does, and one found before was withdrawn.
+		// The plane's own stands in, also when later lookups fail.
+		confirmed := found == "" && clean && s.err == nil && s.next == ""
+		if found == "" && !confirmed {
+			break
+		}
+		v := found
+		if confirmed {
+			v = own
+		}
+		r.mu.Lock()
+		if r.gen != s.gen {
+			// The list changed meanwhile: resolve again from that.
+			r.mu.Unlock()
+			continue
+		}
+		r.resolved[platform] = v
+		note := r.noted[platform] != s.gen+1
+		r.noted[platform] = s.gen + 1
+		r.mu.Unlock()
+		if note {
+			if found != "" {
+				p.binaries.unwithdraw(found, goos, goarch)
+			}
+			if clean && s.err == nil && s.next == "" {
+				p.binaries.noteWithdrawn(goos, goarch, v, candidates)
+			}
+		}
+		return v, errors.Join(s.err, lookupErr)
 	}
-	if confirmed {
-		// Neither the release found before nor one in the cache is
-		// published any more: the plane's own stands in, also when later
-		// lookups fail.
-		return resolve(own)
-	}
+
 	r.mu.Lock()
+	listErr := r.listErr
 	v, ok := r.resolved[platform]
 	r.mu.Unlock()
+	err := errors.Join(listErr, lookupErr)
 	if ok {
-		return v, listErr
+		return v, err
 	}
 	if v := p.binaries.newestCached(key, own, goos, goarch); v != "" {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		// A lookup that finished meanwhile knows better than the cache.
 		if found, ok := r.resolved[platform]; ok {
-			return found, listErr
+			return found, err
 		}
 		r.resolved[platform] = v
-		return v, listErr
+		return v, err
 	}
-	return own, listErr
+	return own, err
+}
+
+// withdrawnName names the file that marks a cached release's node binary
+// for goos/goarch withdrawn, so newestCached passes it over after a
+// restart.
+func withdrawnName(goos, goarch string) string {
+	return "withdrawn_" + goos + "_" + goarch
+}
+
+// noteWithdrawn marks the node binaries for goos/goarch of cached releases
+// withdrawn, once the whole release list was read and v resolved from it:
+// those of releases newer than v, or no longer published (among
+// published).
+func (b Binaries) noteWithdrawn(goos, goarch, v string, published []string) {
+	if b.Cache == "" {
+		return
+	}
+	entries, err := os.ReadDir(b.Cache)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		c := e.Name()
+		if !e.IsDir() || !isReleaseTag(c) || c == v {
+			continue
+		}
+		if newer, ok := release.Compare(c, v); (ok && newer > 0) || !slices.Contains(published, c) {
+			mark := filepath.Join(b.cacheDir(c), withdrawnName(goos, goarch))
+			if _, err := os.Stat(mark); os.IsNotExist(err) {
+				os.WriteFile(mark, nil, 0o644)
+			}
+		}
+	}
+}
+
+// unwithdraw clears the mark noteWithdrawn left on cached release v's node
+// binary for goos/goarch, now that v is published again.
+func (b Binaries) unwithdraw(v, goos, goarch string) {
+	if b.Cache != "" {
+		os.Remove(filepath.Join(b.cacheDir(v), withdrawnName(goos, goarch)))
+	}
 }
 
 // newestCached returns the newest release in the cache with a verified
-// node binary for goos/goarch that a plane running own may hand out.
+// node binary for goos/goarch that a plane running own may hand out and
+// that was not found withdrawn (see noteWithdrawn).
 func (b Binaries) newestCached(key ed25519.PublicKey, own, goos, goarch string) string {
 	if b.Cache == "" {
 		return ""
@@ -350,6 +509,9 @@ func (b Binaries) newestCached(key ed25519.PublicKey, own, goos, goarch string) 
 			continue
 		}
 		dir := b.cacheDir(v)
+		if _, err := os.Stat(filepath.Join(dir, withdrawnName(goos, goarch))); err == nil {
+			continue
+		}
 		manifest, err1 := os.ReadFile(filepath.Join(dir, release.ManifestName))
 		sig, err2 := os.ReadFile(filepath.Join(dir, release.SigName))
 		if err1 != nil || err2 != nil {

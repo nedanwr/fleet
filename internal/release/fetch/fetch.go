@@ -136,17 +136,17 @@ type ghRelease struct {
 	} `json:"assets"`
 }
 
-// Releases lists the repository's newest releases: the first page of
-// ReleasesAPI.
-func Releases(ctx context.Context) ([]Release, error) {
-	list, _, err := releasesPage(ctx, ReleasesAPI)
-	return list, err
+// ReleasesPage reads one page of the release list, newest first, from url
+// (ReleasesAPI for the first) and returns the URL of the next page, or ""
+// if it is the last.
+func ReleasesPage(ctx context.Context, url string) ([]Release, string, error) {
+	return releasesPage(ctx, url)
 }
 
-// maxReleasePages bounds the pages LatestWith reads looking for a release
-// with its asset. The API allows an unauthenticated client 60 requests an
-// hour, so a search must not spend them all.
-const maxReleasePages = 10
+// MaxReleasePages bounds the pages a search of the release list reads. The
+// API allows an unauthenticated client 60 requests an hour, so a search
+// must not spend them all.
+const MaxReleasePages = 10
 
 // releasesPage reads one page of the release list from url and returns the
 // URL of the next page, if the API names one.
@@ -210,7 +210,7 @@ func LatestWith(ctx context.Context, current, asset string) (string, error) {
 	// settle for turns up.
 	var list []Release
 	url := ReleasesAPI
-	for range maxReleasePages {
+	for range MaxReleasePages {
 		page, next, err := releasesPage(ctx, url)
 		if err != nil {
 			return "", err
