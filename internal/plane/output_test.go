@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/nedanwr/fleet/internal/mcp"
@@ -111,6 +112,20 @@ func TestScrubWithheldWhenVaultUnreadable(t *testing.T) {
 		if strings.Contains(e.Error, value) || !strings.Contains(e.Error, "[redacted secret://api]") {
 			t.Fatalf("audit error not redacted: %q", e.Error)
 		}
+	}
+	// A secret the vault key cannot open withholds output too: its value may
+	// already be on a node.
+	sec, err := st.Secret(ctx, "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec.Name, sec.Sealed = "broken", append([]byte{^sec.Sealed[0]}, sec.Sealed[1:]...)
+	if err := st.PutSecret(ctx, sec, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	p.secretsChanged()
+	if out := p.scrubString(ctx, "token is "+value); strings.Contains(out, value) || !strings.Contains(out, "withheld") {
+		t.Fatalf("output with an unreadable secret: %q", out)
 	}
 	st.Close() // every read now fails
 	if out := p.scrubString(ctx, "token is "+value); strings.Contains(out, value) {

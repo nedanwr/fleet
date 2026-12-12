@@ -280,8 +280,10 @@ func (p *Plane) secretValues(ctx context.Context) ([]secretValue, error) {
 	for _, s := range list {
 		v, err := p.open(s)
 		if err != nil {
+			// A value already handed to a node could show up unredacted:
+			// withhold output until the vault reads cleanly.
 			p.log.Error("opening secret for redaction", "name", s.Name, "err", err)
-			continue
+			return nil, err
 		}
 		vals = append(vals, secretValue{s.Name, v})
 	}
@@ -291,11 +293,14 @@ func (p *Plane) secretValues(ctx context.Context) ([]secretValue, error) {
 }
 
 // scrub replaces every known secret value in b. It returns b itself when
-// there is nothing to replace, and withholds b whole when the values cannot
+// there is nothing to replace, and withholds b whole when any value cannot
 // be loaded.
 func (p *Plane) scrub(ctx context.Context, b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
 	vals, err := p.secretValues(ctx)
-	if err != nil && len(b) > 0 {
+	if err != nil {
 		return []byte("[withheld: the secrets vault could not be read to redact this]")
 	}
 	for _, s := range vals {
@@ -307,9 +312,6 @@ func (p *Plane) scrub(ctx context.Context, b []byte) []byte {
 }
 
 func (p *Plane) scrubString(ctx context.Context, s string) string {
-	if s == "" {
-		return s
-	}
 	return string(p.scrub(ctx, []byte(s)))
 }
 
