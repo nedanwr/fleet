@@ -2,6 +2,8 @@ package plane_test
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +14,8 @@ import (
 
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/store"
+	"github.com/nedanwr/fleet/internal/tools"
+	"modernc.org/sqlite"
 )
 
 func writeFile(t *testing.T, root, rel, content string) {
@@ -225,6 +229,15 @@ func TestSecrets(t *testing.T) {
 	h.mustTool("fleet_exec", map[string]any{"node": "node-b", "env": map[string]string{"S": "secret://shared"}, "command": "echo $S"},
 		"[redacted secret://shared]")
 
+	// Values too big for one reply fail the command instead of hanging it.
+	big := strings.Repeat("v", 40<<10)
+	h.p.SetSecret(ctx, "big1", []byte(big), []string{"*"})
+	h.p.SetSecret(ctx, "big2", []byte(big), []string{"*"})
+	r = h.tool("fleet_exec", map[string]any{"node": "node-a", "env": map[string]string{"A": "secret://big1", "B": "secret://big2"}, "command": "echo ran"})
+	if !r.isError || !strings.Contains(r.text, "byte limit") {
+		t.Fatalf("oversized secrets: %+v", r)
+	}
+
 	// The audit log never holds a value.
 	entries, err := h.st.Audit(ctx, store.AuditQuery{Limit: 100})
 	if err != nil {
@@ -245,6 +258,50 @@ func TestSecrets(t *testing.T) {
 	}
 	if r := h.tool("fleet_exec", map[string]any{"node": "node-a", "env": map[string]string{"T": "secret://api"}, "command": "true"}); !r.isError {
 		t.Fatal("deleted secret still resolves")
+	}
+}
+
+// A secret lookup stuck on the database must not hold up the node's other
+// replies, which the same socket reader delivers.
+func TestSecretLookupOffReader(t *testing.T) {
+	posixOnly(t)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	// Registration is process-wide and permanent, so each run takes a new name.
+	stall := fmt.Sprintf("test_stall_%d", time.Now().UnixNano())
+	sqlite.MustRegisterScalarFunction(stall, 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return 1, nil
+	})
+	h := newHarness(t)
+	t.Cleanup(func() { close(release) })
+	h.startNode("node-a")
+	id := mustNodeID(t, h, "node-a")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.p.SetSecret(ctx, "api", []byte("hunter2-value"), []string{"*"}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(h.dir, "plane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`ALTER TABLE secrets RENAME TO vault; CREATE VIEW secrets AS SELECT * FROM vault WHERE ` + stall + `()`); err != nil {
+		t.Fatal(err)
+	}
+	go h.p.Call(ctx, id, tools.Exec, tools.ExecRequest{Command: "true", Env: map[string]string{"T": "secret://api"}}, nil, nil, nil) //nolint:errcheck
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("secret lookup never reached the database")
+	}
+	var res tools.ExecResult
+	if err := h.p.Call(ctx, id, tools.Exec, tools.ExecRequest{Command: "echo hi"}, nil, nil, &res); err != nil || res.ExitCode() != 0 {
+		t.Fatalf("unrelated call blocked behind a secret lookup: %v %+v", err, res)
 	}
 }
 

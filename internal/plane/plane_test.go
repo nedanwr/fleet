@@ -516,3 +516,88 @@ func TestAdminSocket(t *testing.T) {
 		t.Fatal("revoking a missing node succeeded")
 	}
 }
+
+// zeros is endless input that closes full once the node's input queue (16
+// frames) must be full and its read loop waiting on it.
+type zeros struct {
+	n    *atomic.Int32
+	full chan struct{}
+}
+
+func (z zeros) Read(p []byte) (int, error) {
+	if z.n.Add(1) == 20 {
+		close(z.full)
+	}
+	clear(p)
+	return len(p), nil
+}
+
+// A call whose consumer stops reading its stream, on either side, is aborted
+// alone; other calls on the connection keep working.
+func TestStalledStreamDoesNotBlockSession(t *testing.T) {
+	old := gateway.StallTimeout
+	gateway.StallTimeout = 100 * time.Millisecond
+	defer func() { gateway.StallTimeout = old }()
+
+	h := newHarness(t)
+	st, cfg := h.pair()
+	c := h.client(st)
+	sunk := make(chan struct{})
+	c.Handler = func(ctx context.Context, call *node.Call) (any, error) {
+		switch call.Method {
+		case "push": // floods the plane, whose caller never reads
+			for ctx.Err() == nil {
+				call.Stream(ctx, proto.ChannelData, []byte("x")) //nolint:errcheck
+			}
+		case "sink": // never reads the plane's input
+			<-ctx.Done()
+			close(sunk)
+		}
+		return "ok", ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	waitFor(t, "node online", func() bool {
+		ns, _ := h.p.Nodes(context.Background())
+		return len(ns) == 1 && ns[0].Online
+	})
+
+	release, stuck := make(chan struct{}), make(chan struct{}, 1)
+	errs := make(chan error, 1)
+	go func() {
+		errs <- h.p.Call(ctx, cfg.NodeID, "push", nil, nil, func(proto.Channel, []byte) {
+			select {
+			case stuck <- struct{}{}:
+			default:
+			}
+			<-release
+		}, nil)
+	}()
+	<-stuck
+
+	// The sink's input fills its queue on the node, then it is cancelled
+	// through the session.
+	sctx, scancel := context.WithCancel(ctx)
+	in := zeros{new(atomic.Int32), make(chan struct{})}
+	go h.p.Call(sctx, cfg.NodeID, "sink", nil, in, nil, nil) //nolint:errcheck
+	<-in.full
+	scancel()
+	select {
+	case <-sunk:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sink call never saw its cancel")
+	}
+
+	cctx, ccancel := context.WithTimeout(ctx, 5*time.Second)
+	defer ccancel()
+	var got string
+	if err := h.p.Call(cctx, cfg.NodeID, "echo", nil, nil, nil, &got); err != nil || got != "ok" {
+		t.Fatalf("echo during stalled streams: %q, %v", got, err)
+	}
+	close(release)
+	if err := <-errs; err == nil {
+		t.Error("stalled call succeeded")
+	}
+}

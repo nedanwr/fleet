@@ -103,7 +103,7 @@ func (c *Client) Run(ctx context.Context) error {
 			}
 			continue
 		}
-		b.reset()
+		up := time.Now()
 		log.Info("connected to plane", "node", s.cfg.NodeID, "plane", s.cfg.PlaneURL, "protocol", s.version)
 		if c.OnConnect != nil {
 			c.OnConnect(s)
@@ -122,6 +122,7 @@ func (c *Client) Run(ctx context.Context) error {
 		} else {
 			log.Warn("disconnected from plane", "err", err)
 		}
+		b.reset(time.Since(up))
 		d := b.next()
 		log.Info("reconnecting", "in", d.Round(100*time.Millisecond))
 		if !sleep(ctx, d) {
@@ -383,8 +384,8 @@ func (s *Session) readLoop(ping time.Duration) {
 			s.mu.Lock()
 			in := s.inbound[f.ID]
 			s.mu.Unlock()
-			if in != nil {
-				in.call.deliver(f)
+			if in != nil && !in.call.deliver(f) {
+				in.cancel()
 			}
 		case proto.KindPing:
 			go s.send(&proto.Frame{Header: proto.Header{Kind: proto.KindPong, ID: f.ID}})
@@ -418,7 +419,15 @@ func (s *Session) Call(ctx context.Context, method string, params, result any) e
 		delete(s.pending, id)
 		s.mu.Unlock()
 	}()
-	if err := s.conn.Send(ctx, req); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Write under the session, not ctx: cancelling mid-write would close the
+	// whole connection.
+	wctx, cancel := context.WithTimeout(s.ctx, gateway.IdleTimeout)
+	err = s.conn.Send(wctx, req)
+	cancel()
+	if err != nil {
 		return err
 	}
 	select {
@@ -506,7 +515,18 @@ func (b *backoff) next() time.Duration {
 	return d/2 + rand.N(d/2+1)
 }
 
-func (b *backoff) reset() { b.n = 0 }
+// reset forgets past failures, but only after a session that outlived the
+// delay cap (at most a minute), so a plane that accepts and then drops
+// connections still gets backed-off retries.
+func (b *backoff) reset(up time.Duration) {
+	stable := b.max
+	if stable <= 0 || stable > time.Minute {
+		stable = time.Minute
+	}
+	if up >= stable {
+		b.n = 0
+	}
+}
 
 func sleep(ctx context.Context, d time.Duration) bool {
 	t := time.NewTimer(d)

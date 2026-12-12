@@ -40,10 +40,17 @@ func (s *Store) Secret(ctx context.Context, name string) (Secret, error) {
 	return sec, err
 }
 
-// Secrets lists every secret, sealed, by name.
-func (s *Store) Secrets(ctx context.Context) ([]Secret, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT name, nonce, value, scope, created_at, updated_at FROM secrets ORDER BY name`)
+// Secrets lists the named secrets, or every secret if none are named, sealed,
+// by name.
+func (s *Store) Secrets(ctx context.Context, names ...string) ([]Secret, error) {
+	q, args := `SELECT name, nonce, value, scope, created_at, updated_at FROM secrets`, make([]any, len(names))
+	if len(names) > 0 {
+		q += ` WHERE name IN (?` + strings.Repeat(", ?", len(names)-1) + `)`
+		for i, n := range names {
+			args[i] = n
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, q+` ORDER BY name`, args...)
 	if err != nil {
 		return nil, err
 	}

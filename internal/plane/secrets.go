@@ -204,7 +204,7 @@ func inScope(scope []string, n store.Node) bool {
 }
 
 // resolveSecrets answers a worker's gateway.MethodSecrets request.
-func (s *session) resolveSecrets(body json.RawMessage) (any, *proto.Error) {
+func (s *session) resolveSecrets(ctx context.Context, body json.RawMessage) (any, *proto.Error) {
 	var req gateway.SecretsRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, proto.Errorf(proto.CodeBadRequest, "bad request: %v", err)
@@ -212,25 +212,27 @@ func (s *session) resolveSecrets(body json.RawMessage) (any, *proto.Error) {
 	if len(req.Names) == 0 || len(req.Names) > 64 {
 		return nil, proto.Errorf(proto.CodeBadRequest, "name between 1 and 64 secrets")
 	}
-	ctx := context.Background()
 	p := s.plane
 	n, err := p.store.Node(ctx, s.nodeID)
 	if err != nil {
 		return nil, &proto.Error{Code: proto.CodeNotFound, Message: "node revoked"}
 	}
+	all, err := p.store.Secrets(ctx, req.Names...)
+	if err != nil {
+		p.log.Error("reading secrets", "err", err)
+		return nil, proto.Errorf(proto.CodeInternal, "reading secrets failed")
+	}
+	vault := make(map[string]store.Secret, len(all))
+	for _, sec := range all {
+		vault[sec.Name] = sec
+	}
 	res := gateway.SecretsResponse{Values: map[string]string{}}
 	for _, name := range req.Names {
-		sec, err := p.store.Secret(ctx, name)
-		if err == nil && !inScope(sec.Scope, n) {
-			err = store.ErrNotFound
-		}
-		if errors.Is(err, store.ErrNotFound) {
+		sec, ok := vault[name]
+		if !ok || !inScope(sec.Scope, n) {
 			p.log.Warn("secret refused", "node", s.nodeID, "name", name)
 			return nil, proto.Errorf(proto.CodeNotFound,
 				"secret %q is not available on this node; fleet_secrets_list shows the ones that are", name)
-		} else if err != nil {
-			p.log.Error("reading secret", "name", name, "err", err)
-			return nil, proto.Errorf(proto.CodeInternal, "reading secret %q failed", name)
 		}
 		v, err := p.open(sec)
 		if err != nil {
@@ -263,16 +265,16 @@ func (p *Plane) secretsChanged() {
 	p.redact.mu.Unlock()
 }
 
-func (p *Plane) secretValues(ctx context.Context) []secretValue {
+func (p *Plane) secretValues(ctx context.Context) ([]secretValue, error) {
 	p.redact.mu.Lock()
 	defer p.redact.mu.Unlock()
 	if p.redact.loaded {
-		return p.redact.values
+		return p.redact.values, nil
 	}
 	list, err := p.store.Secrets(context.WithoutCancel(ctx))
 	if err != nil {
 		p.log.Error("loading secrets for redaction", "err", err)
-		return nil // retry next time
+		return nil, err // retry next time
 	}
 	var vals []secretValue
 	for _, s := range list {
@@ -285,13 +287,18 @@ func (p *Plane) secretValues(ctx context.Context) []secretValue {
 	}
 	sort.Slice(vals, func(a, b int) bool { return len(vals[a].value) > len(vals[b].value) })
 	p.redact.values, p.redact.loaded = vals, true
-	return vals
+	return vals, nil
 }
 
 // scrub replaces every known secret value in b. It returns b itself when
-// there is nothing to replace.
+// there is nothing to replace, and withholds b whole when the values cannot
+// be loaded.
 func (p *Plane) scrub(ctx context.Context, b []byte) []byte {
-	for _, s := range p.secretValues(ctx) {
+	vals, err := p.secretValues(ctx)
+	if err != nil && len(b) > 0 {
+		return []byte("[withheld: the secrets vault could not be read to redact this]")
+	}
+	for _, s := range vals {
 		if bytes.Contains(b, s.value) {
 			b = bytes.ReplaceAll(b, s.value, []byte("[redacted "+tools.SecretScheme+s.name+"]"))
 		}

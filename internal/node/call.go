@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
+	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/proto"
 )
 
@@ -25,6 +27,7 @@ type Call struct {
 
 	body json.RawMessage
 	s    *Session
+	ctx  context.Context // ends when the call is cancelled or the session drops
 
 	mu  sync.Mutex
 	seq map[proto.Channel]uint64
@@ -49,16 +52,22 @@ func (c *Call) Decode(v any) error {
 }
 
 // Stream sends data on channel ch ahead of the final response. It is safe for
-// concurrent use; frames on one channel keep their order.
+// concurrent use; frames on one channel keep their order. ctx is checked
+// between frames only: cancelling a write midway would close the connection.
 func (c *Call) Stream(ctx context.Context, ch proto.Channel, data []byte) error {
 	for len(data) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		n := min(len(data), streamChunk)
 		c.mu.Lock()
 		if c.seq == nil {
 			c.seq = map[proto.Channel]uint64{}
 		}
 		c.seq[ch]++
-		err := c.s.conn.Send(ctx, proto.Chunk(c.ID, ch, c.seq[ch], data[:n], false))
+		wctx, cancel := context.WithTimeout(c.s.ctx, gateway.IdleTimeout)
+		err := c.s.conn.Send(wctx, proto.Chunk(c.ID, ch, c.seq[ch], data[:n], false))
+		cancel()
 		c.mu.Unlock()
 		if err != nil {
 			return err
@@ -69,14 +78,19 @@ func (c *Call) Stream(ctx context.Context, ch proto.Channel, data []byte) error 
 }
 
 // Read reads the input the plane streams after the request. It returns
-// io.EOF once the plane has sent its last frame.
+// io.EOF once the plane has sent its last frame, or the context's error if the
+// call is cancelled or the session drops first.
 func (c *Call) Read(p []byte) (int, error) {
 	for len(c.rest) == 0 {
-		b, ok := <-c.input
-		if !ok {
-			return 0, io.EOF
+		select {
+		case b, ok := <-c.input:
+			if !ok {
+				return 0, io.EOF
+			}
+			c.rest = b
+		case <-c.ctx.Done():
+			return 0, c.ctx.Err()
 		}
-		c.rest = b
 	}
 	n := copy(p, c.rest)
 	c.rest = c.rest[n:]
@@ -84,30 +98,43 @@ func (c *Call) Read(p []byte) (int, error) {
 }
 
 // deliver hands an input frame to the call. It blocks while the handler is
-// behind, which pauses the read loop briefly; a handler that has returned
-// drops the frame. Only the read loop calls it.
-func (c *Call) deliver(f *proto.Frame) {
-	if c.eof {
-		return
+// behind, which pauses the read loop briefly; a handler that has returned or
+// been cancelled drops the frame. It reports false when the handler took
+// nothing for gateway.StallTimeout, for the read loop to cancel the call.
+// Only the read loop calls it.
+func (c *Call) deliver(f *proto.Frame) bool {
+	if c.eof || c.ctx.Err() != nil {
+		return true
 	}
 	if len(f.Payload) > 0 {
 		select {
 		case c.input <- f.Payload:
-		case <-c.gone:
-			return
+		default:
+			t := time.NewTimer(gateway.StallTimeout)
+			defer t.Stop()
+			select {
+			case c.input <- f.Payload:
+			case <-c.gone:
+				return true
+			case <-c.ctx.Done():
+				return true
+			case <-t.C:
+				return false
+			}
 		}
 	}
 	if f.EOF {
 		c.eof = true
 		close(c.input)
 	}
+	return true
 }
 
 // serveCall runs the handler for one request and sends its answer.
 func (s *Session) serveCall(ctx context.Context, f *proto.Frame) {
-	call := &Call{ID: f.ID, Method: f.Method, body: f.Body, s: s,
-		input: make(chan []byte, 16), gone: make(chan struct{})}
 	ctx, cancel := context.WithCancel(ctx)
+	call := &Call{ID: f.ID, Method: f.Method, body: f.Body, s: s, ctx: ctx,
+		input: make(chan []byte, 16), gone: make(chan struct{})}
 
 	s.mu.Lock()
 	if _, dup := s.inbound[f.ID]; dup || s.handler == nil {

@@ -1,6 +1,7 @@
 package plane
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -72,5 +73,20 @@ func TestNum(t *testing.T) {
 		if got := num(in); got != want {
 			t.Errorf("num(%d) = %q", in, got)
 		}
+	}
+}
+
+// A vault that cannot be read withholds output instead of passing a secret
+// through unredacted.
+func TestScrubWithheldWhenVaultUnreadable(t *testing.T) {
+	p, st := newTestPlane(t, Config{})
+	ctx := context.Background()
+	const value = "hunter2-very-secret"
+	if err := p.SetSecret(ctx, "api", []byte(value), []string{"*"}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close() // every read now fails
+	if out := p.scrubString(ctx, "token is "+value); strings.Contains(out, value) {
+		t.Fatalf("value leaked: %q", out)
 	}
 }

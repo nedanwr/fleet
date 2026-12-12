@@ -71,6 +71,11 @@ const (
 	IdleTimeout  = 3 * PingInterval
 )
 
+// StallTimeout bounds how long a session's read loop waits on a call that
+// is not taking its stream frames before aborting that call, so one slow
+// consumer cannot stall the whole connection. A var for tests.
+var StallTimeout = PingInterval / 2
+
 // WebSocket close codes the plane uses to end an authenticated session.
 // Untyped, so this package does not depend on the WebSocket library (the
 // supervisor imports it).

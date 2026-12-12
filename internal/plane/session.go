@@ -44,8 +44,11 @@ type session struct {
 // sender on ch and closes it when the session ends; gone is closed when the
 // caller stops listening.
 type pcall struct {
-	ch   chan *proto.Frame
-	gone chan struct{}
+	ch    chan *proto.Frame
+	gone  chan struct{}
+	stall error // set before ch is closed when the caller fell behind
+	// stopInput ends the input pump when the call completes or is aborted.
+	stopInput context.CancelFunc
 }
 
 // close ends the session from the plane side. It does not wait; receive from
@@ -80,6 +83,13 @@ func (s *session) serve() {
 	defer s.plane.unregister(s)
 	defer s.failPending()
 	defer s.conn.CloseNow() //nolint:errcheck
+	// Secret lookups hit the database, so they run off the reader, 4 at a
+	// time with up to 64 waiting their turn, and stop when the session ends.
+	sctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	sem, queued := make(chan struct{}, 4), make(chan struct{}, 64)
 
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), gateway.IdleTimeout)
@@ -98,7 +108,25 @@ func (s *session) serve() {
 		case proto.KindPing:
 			s.send(&proto.Frame{Header: proto.Header{Kind: proto.KindPong, ID: f.ID}})
 		case proto.KindRequest:
-			s.handle(f)
+			if f.Method != gateway.MethodSecrets {
+				s.handle(sctx, f)
+				break
+			}
+			select {
+			case queued <- struct{}{}:
+			default:
+				s.send(proto.Fail(f.ID, proto.Errorf(proto.CodeUnavailable, "too many secret lookups waiting")))
+				continue
+			}
+			wg.Go(func() {
+				defer func() { <-queued }()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+					s.handle(sctx, f)
+				case <-sctx.Done():
+				}
+			})
 		case proto.KindResponse, proto.KindError, proto.KindStream:
 			s.deliver(f)
 		case proto.KindPong, proto.KindCancel:
@@ -118,7 +146,7 @@ func (s *session) send(f *proto.Frame) {
 	}
 }
 
-func (s *session) handle(f *proto.Frame) {
+func (s *session) handle(ctx context.Context, f *proto.Frame) {
 	var (
 		result any
 		perr   *proto.Error
@@ -129,7 +157,7 @@ func (s *session) handle(f *proto.Frame) {
 	case gateway.MethodRotateKey:
 		perr = s.rotateKey(f.Body)
 	case gateway.MethodSecrets:
-		result, perr = s.resolveSecrets(f.Body)
+		result, perr = s.resolveSecrets(ctx, f.Body)
 	default:
 		perr = proto.Errorf(proto.CodeUnsupported, "unknown method %q", f.Method)
 	}
@@ -138,6 +166,10 @@ func (s *session) handle(f *proto.Frame) {
 		return
 	}
 	res, err := proto.Response(f.ID, result)
+	if err == nil && len(res.Body) > proto.MaxBody {
+		// Too big for one frame; fail the call rather than drop the reply.
+		err = fmt.Errorf("%s result is %d bytes, over the %d-byte limit; split the request", f.Method, len(res.Body), proto.MaxBody)
+	}
 	if err != nil {
 		s.send(proto.Fail(f.ID, proto.Errorf(proto.CodeInternal, "%v", err)))
 		return
@@ -208,7 +240,24 @@ func (s *session) deliver(f *proto.Frame) {
 	}
 	select {
 	case pc.ch <- f:
+		return
+	default:
+	}
+	t := time.NewTimer(gateway.StallTimeout)
+	defer t.Stop()
+	select {
+	case pc.ch <- f:
 	case <-pc.gone:
+	case <-t.C:
+		// The caller is not taking its frames: abort its call alone and
+		// drop the rest, rather than stall every other on the connection.
+		s.mu.Lock()
+		delete(s.pending, f.ID)
+		s.mu.Unlock()
+		pc.stall = proto.Errorf(proto.CodeInternal, "call aborted: its caller stopped reading for %s", gateway.StallTimeout)
+		close(pc.ch)
+		pc.stopInput()
+		go s.send(&proto.Frame{Header: proto.Header{Kind: proto.KindCancel, ID: f.ID}})
 	}
 }
 
@@ -238,7 +287,9 @@ func (s *session) call(ctx context.Context, method string, params any, input io.
 	if err != nil {
 		return err
 	}
-	pc := &pcall{ch: make(chan *proto.Frame, 64), gone: make(chan struct{})}
+	ictx, stopInput := context.WithCancel(ctx)
+	defer stopInput()
+	pc := &pcall{ch: make(chan *proto.Frame, 64), gone: make(chan struct{}), stopInput: stopInput}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -252,12 +303,20 @@ func (s *session) call(ctx context.Context, method string, params any, input io.
 		delete(s.pending, id)
 		s.mu.Unlock()
 	}
-	if err := s.conn.Send(ctx, req); err != nil {
+	if err := ctx.Err(); err != nil {
+		forget()
+		return err
+	}
+	// Not under ctx: cancelling mid-write would close the whole connection.
+	wctx, wcancel := context.WithTimeout(context.Background(), gateway.IdleTimeout)
+	err = s.conn.Send(wctx, req)
+	wcancel()
+	if err != nil {
 		forget()
 		return err
 	}
 	if input != nil {
-		go s.sendInput(ctx, id, input)
+		go s.sendInput(ictx, id, input)
 	}
 	var big []byte // a result sent on proto.ChannelResult
 	for {
@@ -269,7 +328,9 @@ func (s *session) call(ctx context.Context, method string, params any, input io.
 			forget()
 			return ctx.Err()
 		case f, ok := <-pc.ch:
-			if !ok {
+			if !ok && pc.stall != nil {
+				return pc.stall
+			} else if !ok {
 				return &proto.Error{Code: proto.CodeUnavailable, Retryable: true,
 					Message: fmt.Sprintf("node %s disconnected during the call", s.nodeID)}
 			}
@@ -306,19 +367,19 @@ func (s *session) call(ctx context.Context, method string, params any, input io.
 // maxResult bounds a JSON result sent on proto.ChannelResult.
 const maxResult = 16 << 20
 
+// sendInput streams r to the node until ctx ends. ctx is checked between
+// reads and writes only: cancelling a write midway would close the connection.
 func (s *session) sendInput(ctx context.Context, id uint64, r io.Reader) {
 	buf := make([]byte, inputChunk)
-	var seq uint64
-	for {
+	for seq := uint64(1); ctx.Err() == nil; seq++ {
 		n, err := io.ReadFull(r, buf)
-		eof := err != nil
-		if n > 0 || eof {
-			seq++
-			if serr := s.conn.Send(ctx, proto.Chunk(id, proto.ChannelData, seq, buf[:n], eof)); serr != nil {
-				return
-			}
+		if ctx.Err() != nil {
+			return
 		}
-		if eof {
+		wctx, cancel := context.WithTimeout(context.Background(), gateway.IdleTimeout)
+		serr := s.conn.Send(wctx, proto.Chunk(id, proto.ChannelData, seq, buf[:n], err != nil))
+		cancel()
+		if serr != nil || err != nil {
 			return
 		}
 	}
