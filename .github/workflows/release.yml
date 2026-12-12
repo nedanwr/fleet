@@ -59,14 +59,26 @@ jobs:
           component=all min_plane=
           if [ "$(git cat-file -t "refs/tags/$VERSION")" = tag ]; then
             msg=$(git tag -l --format='%(contents)' "$VERSION")
-            c=$(printf '%s\n' "$msg" | sed -n 's/^component:[[:space:]]*\([a-z]*\)[[:space:]]*$/\1/p' | head -n1)
-            m=$(printf '%s\n' "$msg" | sed -n 's/^min-plane:[[:space:]]*\(v[0-9A-Za-z.+-]*\)[[:space:]]*$/\1/p' | head -n1)
-            [ -n "$c" ] && component=$c
-            min_plane=$m
+            # Take each field's whole value so a bad one fails below
+            # rather than silently falling back to the default.
+            field() { printf '%s\n' "$msg" | sed -n "s/^$1:[[:space:]]*//p" | head -n1 | sed 's/[[:space:]]*$//'; }
+            if printf '%s\n' "$msg" | grep -q '^component:'; then
+              component=$(field component)
+            fi
+            if printf '%s\n' "$msg" | grep -q '^min-plane:'; then
+              min_plane=$(field min-plane)
+              case "$min_plane" in
+                v[0-9]*) ;;
+                *) echo "::error::min-plane: '$min_plane' in the tag message; want a version like v0.2.0"; exit 1 ;;
+              esac
+              case "$min_plane" in
+                *[!0-9A-Za-z.+-]*) echo "::error::min-plane: '$min_plane' in the tag message; want a version like v0.2.0"; exit 1 ;;
+              esac
+            fi
           fi
           case "$component" in
             node|plane|all) ;;
-            *) echo "::error::component: $component in the tag message; want node, plane or all"; exit 1 ;;
+            *) echo "::error::component: '$component' in the tag message; want node, plane or all"; exit 1 ;;
           esac
           echo "Releasing $component${min_plane:+, nodes for planes from $min_plane}"
           echo "COMPONENT=$component" >> "$GITHUB_ENV"
