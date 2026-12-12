@@ -66,7 +66,9 @@ func Binary(src, dst string) (bool, error) {
 	if err := os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)
 		if old != "" {
-			os.Rename(old, dst) //nolint:errcheck // best effort: put the old binary back
+			if rerr := os.Rename(old, dst); rerr != nil {
+				return false, fmt.Errorf("%w; restoring the old binary failed, it is left at %s: %w", err, old, rerr)
+			}
 		}
 		return false, err
 	}
@@ -99,10 +101,28 @@ func moveAside(dst string) (string, error) {
 func RemoveAside(dst string) {
 	old, _ := filepath.Glob(globEscape(dst) + ".old*")
 	for _, p := range old {
-		if p == dst+".old" || strings.HasPrefix(p, dst+".old-") {
+		if isAside(p, dst) {
 			os.Remove(p) //nolint:errcheck // may still be running
 		}
 	}
+}
+
+// isAside reports whether p is a name moveAside gives dst: dst.old or
+// dst.old-<nanoseconds>.
+func isAside(p, dst string) bool {
+	if p == dst+".old" {
+		return true
+	}
+	n, ok := strings.CutPrefix(p, dst+".old-")
+	if !ok || n == "" {
+		return false
+	}
+	for _, r := range n {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func globEscape(s string) string {

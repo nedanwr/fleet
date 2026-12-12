@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -199,9 +200,14 @@ func TestBinaryMoveAside(t *testing.T) {
 		t.Fatalf("second aside copy holds %q", b)
 	}
 	os.RemoveAll(dst + ".old")
+	for _, name := range []string{".old-notes", ".old-", ".old-12x"} {
+		os.WriteFile(dst+name, nil, 0o644)
+	}
 	RemoveAside(dst)
-	if left, _ := filepath.Glob(dst + ".old*"); len(left) != 0 {
-		t.Errorf("RemoveAside left %v", left)
+	left, _ := filepath.Glob(dst + ".old*")
+	want := []string{dst + ".old-", dst + ".old-12x", dst + ".old-notes"}
+	if !slices.Equal(left, want) {
+		t.Errorf("RemoveAside left %v, want %v", left, want)
 	}
 	if _, err := os.Stat(dst); err != nil {
 		t.Errorf("RemoveAside removed the binary: %v", err)
