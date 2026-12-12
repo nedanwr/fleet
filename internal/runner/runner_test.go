@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -221,5 +222,59 @@ func TestClose(t *testing.T) {
 	j = r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "")
 	if !j.finished() || j.state != tools.JobCancelled || !steps[0].skipped {
 		t.Fatalf("job after Close: state %s skipped %v", j.state, steps[0].skipped)
+	}
+}
+
+// TestCloseRacesStart starts jobs while Close runs: every job must end
+// cancelled, and Close must not wait on a job it failed to cancel.
+func TestCloseRacesStart(t *testing.T) {
+	posixOnly(t)
+	r := newRunner(t)
+	sh, _ := findShell("")
+	var (
+		mu      sync.Mutex
+		jobs    []*job
+		wg      sync.WaitGroup
+		started = make(chan struct{})
+		once    sync.Once
+	)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Keep submitting until a job is refused, so submissions
+			// straddle Close.
+			for {
+				steps, _ := r.buildSteps(tools.ExecRequest{Command: "sleep 30"})
+				j := r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "")
+				mu.Lock()
+				jobs = append(jobs, j)
+				mu.Unlock()
+				once.Do(func() { close(started) })
+				if j.finished() {
+					return
+				}
+			}
+		}()
+	}
+	<-started
+	start := time.Now()
+	r.Close()
+	if time.Since(start) > 10*time.Second {
+		t.Fatal("Close waited on a job it did not cancel")
+	}
+	wg.Wait()
+	for i, j := range jobs {
+		select {
+		case <-j.done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("job %d still running after Close", i)
+		}
+		j.mu.Lock()
+		state := j.state
+		j.mu.Unlock()
+		if state != tools.JobCancelled {
+			t.Fatalf("job %d: state %s, want cancelled", i, state)
+		}
 	}
 }

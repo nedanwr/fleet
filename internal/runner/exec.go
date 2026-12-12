@@ -212,13 +212,15 @@ func (r *Runner) startJob(sh shell, steps []*step, st *state, timeout time.Durat
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	j := &job{id: newID("j-"), sh: sh, started: time.Now(), cancel: cancel, done: make(chan struct{}),
 		steps: steps, state: tools.JobRunning}
+	// Admission, registration and running.Add happen under one lock, so
+	// Close either sees the job (and cancels it) or the job sees closed.
 	r.mu.Lock()
 	closed := r.closed
 	if !closed {
 		r.running.Add(1)
 	}
+	r.registerLocked(j)
 	r.mu.Unlock()
-	r.register(j)
 	if closed {
 		// Closing: the job ends at once, cancelled, without running.
 		j.stop()
@@ -437,9 +439,9 @@ const (
 	maxSessions  = 32
 )
 
-func (r *Runner) register(j *job) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// registerLocked adds j to the job table, pruning old finished jobs. The
+// caller holds r.mu.
+func (r *Runner) registerLocked(j *job) {
 	var finished []*job
 	for id, o := range r.jobs {
 		if !o.finished() {
