@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -147,5 +148,70 @@ func TestLatestWith(t *testing.T) {
 	}
 	if _, err := LatestWith(ctx, "v0.2.0", "fleet-plane_darwin_arm64"); err == nil {
 		t.Error("found a release without the asset")
+	}
+}
+
+func TestLatestWithPages(t *testing.T) {
+	plane := "fleet-plane_linux_amd64"
+	pages := map[string]string{
+		// A page of node-only releases hides the last plane release.
+		"1": `[{"tag_name": "v0.3.2", "assets": [{"name": "fleet-node_linux_amd64"}]},
+		       {"tag_name": "v0.4.0-beta.1", "prerelease": true, "assets": [{"name": "fleet-plane_linux_amd64"}]}]`,
+		"2": `[{"tag_name": "v0.3.1", "assets": [{"name": "fleet-node_linux_amd64"}]}]`,
+		"3": `[{"tag_name": "v0.3.0", "assets": [{"name": "fleet-plane_linux_amd64"}]}]`,
+		"4": `[{"tag_name": "v0.2.0", "assets": [{"name": "fleet-plane_linux_amd64"}]}]`,
+	}
+	var served []string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Query().Get("page")
+		if p == "" {
+			p = "1"
+		}
+		served = append(served, p)
+		if next := map[string]string{"1": "2", "2": "3", "3": "4"}[p]; next != "" {
+			w.Header().Set("Link", fmt.Sprintf(`<%s/?page=%s>; rel="next", <%s/?page=4>; rel="last"`, srv.URL, next, srv.URL))
+		}
+		w.Write([]byte(pages[p]))
+	}))
+	defer srv.Close()
+	defer func(a string) { ReleasesAPI = a }(ReleasesAPI)
+	ReleasesAPI = srv.URL + "/"
+	ctx := context.Background()
+
+	// A full release reads past the pre-release on page 1 to v0.3.0, and no further.
+	if v, err := LatestWith(ctx, "v0.2.0", plane); err != nil || v != "v0.3.0" {
+		t.Errorf("full: %q, %v", v, err)
+	}
+	if !slices.Equal(served, []string{"1", "2", "3"}) {
+		t.Errorf("full: read pages %v", served)
+	}
+	// A pre-release settles for the first page.
+	served = nil
+	if v, err := LatestWith(ctx, "v0.2.0-beta.1", plane); err != nil || v != "v0.4.0-beta.1" {
+		t.Errorf("pre: %q, %v", v, err)
+	}
+	if !slices.Equal(served, []string{"1"}) {
+		t.Errorf("pre: read pages %v", served)
+	}
+	// No page has the asset: every page is read.
+	served = nil
+	if _, err := LatestWith(ctx, "v0.2.0", "fleet-plane_darwin_arm64"); err == nil {
+		t.Error("found a release without the asset")
+	}
+	if len(served) != 4 {
+		t.Errorf("missing: read pages %v", served)
+	}
+}
+
+func TestNextLink(t *testing.T) {
+	for h, want := range map[string]string{
+		`<https://x/r?page=2>; rel="next", <https://x/r?page=5>; rel="last"`:  "https://x/r?page=2",
+		`<https://x/r?page=1>; rel="prev", <https://x/r?page=1>; rel="first"`: "",
+		``: "",
+	} {
+		if got := nextLink([]string{h}); got != want {
+			t.Errorf("nextLink(%q) = %q, want %q", h, got, want)
+		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/release"
@@ -135,16 +136,29 @@ type ghRelease struct {
 	} `json:"assets"`
 }
 
-// Releases lists the repository's newest releases.
+// Releases lists the repository's newest releases: the first page of
+// ReleasesAPI.
 func Releases(ctx context.Context) ([]Release, error) {
-	res, err := get(ctx, ReleasesAPI)
+	list, _, err := releasesPage(ctx, ReleasesAPI)
+	return list, err
+}
+
+// maxReleasePages bounds the pages LatestWith reads looking for a release
+// with its asset. The API allows an unauthenticated client 60 requests an
+// hour, so a search must not spend them all.
+const maxReleasePages = 10
+
+// releasesPage reads one page of the release list from url and returns the
+// URL of the next page, if the API names one.
+func releasesPage(ctx context.Context, url string) ([]Release, string, error) {
+	res, err := get(ctx, url)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer res.Body.Close()
 	var list []ghRelease
 	if err := json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&list); err != nil {
-		return nil, fmt.Errorf("reading the release list: %w", err)
+		return nil, "", fmt.Errorf("reading the release list: %w", err)
 	}
 	out := make([]Release, len(list))
 	for i, r := range list {
@@ -153,7 +167,26 @@ func Releases(ctx context.Context) ([]Release, error) {
 			out[i].Assets = append(out[i].Assets, a.Name)
 		}
 	}
-	return out, nil
+	return out, nextLink(res.Header.Values("Link")), nil
+}
+
+// nextLink returns the rel="next" URL of a Link header, or "".
+func nextLink(headers []string) string {
+	for _, h := range headers {
+		for link := range strings.SplitSeq(h, ",") {
+			target, params, ok := strings.Cut(strings.TrimSpace(link), ";")
+			target = strings.TrimSpace(target)
+			if !ok || !strings.HasPrefix(target, "<") || !strings.HasSuffix(target, ">") {
+				continue
+			}
+			for p := range strings.SplitSeq(params, ";") {
+				if k, v, _ := strings.Cut(strings.TrimSpace(p), "="); k == "rel" && slices.Contains(strings.Fields(strings.Trim(v, `"`)), "next") {
+					return target[1 : len(target)-1]
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // Latest returns the newest published release for a binary running
@@ -172,9 +205,21 @@ func LatestPlane(ctx context.Context, current string) (string, error) {
 // LatestWith is Latest among the releases that have the file asset (any
 // release if asset is empty).
 func LatestWith(ctx context.Context, current, asset string) (string, error) {
-	list, err := Releases(ctx)
-	if err != nil {
-		return "", err
+	// A run of releases without the asset (node-only releases, say) can
+	// fill the first page, so read on until a release this binary would
+	// settle for turns up.
+	var list []Release
+	url := ReleasesAPI
+	for range maxReleasePages {
+		page, next, err := releasesPage(ctx, url)
+		if err != nil {
+			return "", err
+		}
+		list = append(list, page...)
+		if next == "" || settled(list, current, asset) {
+			break
+		}
+		url = next
 	}
 	if c := Candidates(list, current, asset); len(c) > 0 {
 		return c[0], nil
@@ -183,6 +228,26 @@ func LatestWith(ctx context.Context, current, asset string) (string, error) {
 		return "", fmt.Errorf("no published release has %s", asset)
 	}
 	return "", errors.New("no published release found")
+}
+
+// settled reports whether list already holds the release Candidates would
+// pick for current: any candidate if current is a pre-release, otherwise a
+// full release, since a later page could still hold one that outranks a
+// pre-release fallback.
+func settled(list []Release, current, asset string) bool {
+	c := Candidates(list, current, asset)
+	if len(c) == 0 {
+		return false
+	}
+	if pre, ok := release.Prerelease(current); pre || !ok {
+		return true
+	}
+	for _, r := range list {
+		if isPre, _ := release.Prerelease(r.Tag); r.Tag == c[0] && !r.Prerelease && !isPre {
+			return true
+		}
+	}
+	return false
 }
 
 // Candidates returns the releases in list a binary running current may
