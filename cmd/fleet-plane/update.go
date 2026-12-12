@@ -246,6 +246,14 @@ Flags:
 		fs.Usage()
 		return fmt.Errorf("name nodes to update, or pass --all")
 	}
+	// Flags stop at the first node, so a later one would be taken for a
+	// node after the ones before it were updated: reject it up front.
+	for _, t := range fs.Args() {
+		if len(t) > 1 && t[0] == '-' {
+			fs.Usage()
+			return fmt.Errorf("%s: flags go before the nodes", t)
+		}
+	}
 	ac := plane.NewAdminClient(plane.SocketPath(*state))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()

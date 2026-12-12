@@ -133,30 +133,48 @@ const NodeUpdateCommand = "__update-nodes"
 // UpdatesNodes reports whether 'fleet node update args' names nodes to
 // update through the plane (node IDs or hostnames, or --all) rather than a
 // binary to install on this node (--binary, or a path: an argument with a
-// path separator, or naming an existing file).
+// path separator, or naming an existing file). It reads every argument, so
+// a list that mixes the two, such as 'web-1 --binary ./fleet-node', is left
+// to the local updater, which rejects it before anything is updated.
 func UpdatesNodes(args []string) bool {
+	remote, local := false, false
+	positional := func(a string) {
+		if looksLikePath(a) {
+			local = true
+		} else {
+			remote = true
+		}
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			return i+1 < len(args) && !looksLikePath(args[i+1])
+			for _, a := range args[i+1:] {
+				positional(a)
+			}
+			break
 		}
 		if len(a) > 1 && a[0] == '-' {
 			name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
 			switch name {
 			case "all":
-				return true
-			case "binary", "release", "allow-unsigned", "socket":
-				return false
-			case "state":
+				remote = true
+			case "allow-unsigned":
+				local = true
+			case "binary", "release", "socket":
+				local = true
 				if !hasValue {
 					i++ // its value
+				}
+			case "state":
+				if !hasValue {
+					i++
 				}
 			}
 			continue
 		}
-		return !looksLikePath(a)
+		positional(a)
 	}
-	return false
+	return remote && !local
 }
 
 func looksLikePath(a string) bool {

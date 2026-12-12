@@ -110,6 +110,14 @@ func TestUpdatesNodes(t *testing.T) {
 		"":                          false,
 		"-h":                        false,
 		"--state /tmp/plane":        false,
+		// Mixed: no node may be updated before the rest is rejected.
+		"web-1 --binary ./fleet-node": false,
+		"web-1 --binary=fleet-node":   false,
+		"web-1 ./fleet-node":          false,
+		"--all --binary ./fleet-node": false,
+		"web-1 " + file:               false,
+		"-- web-1 ./fleet-node":       false,
+		"web-1 --release /r":          false,
 	} {
 		if got := UpdatesNodes(strings.Fields(args)); got != want {
 			t.Errorf("UpdatesNodes(%q) = %v, want %v", args, got, want)
