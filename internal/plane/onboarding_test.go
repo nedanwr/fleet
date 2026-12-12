@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/plane"
+	"github.com/nedanwr/fleet/internal/release/fetch"
 	"github.com/nedanwr/fleet/internal/store"
 )
 
@@ -275,6 +277,16 @@ func TestSetElevationUnsupervised(t *testing.T) {
 }
 
 func TestDashboard(t *testing.T) {
+	// The update check reads releases from a local fixture, not GitHub.
+	var lists atomic.Int32
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lists.Add(1)
+		io.WriteString(w, "[]")
+	}))
+	defer gh.Close()
+	api, base := fetch.ReleasesAPI, fetch.DownloadBase
+	t.Cleanup(func() { fetch.ReleasesAPI, fetch.DownloadBase = api, base })
+	fetch.ReleasesAPI, fetch.DownloadBase = gh.URL+"/releases", gh.URL+"/dl/"
 	h := newHarness(t)
 	ui := fstest.MapFS{
 		"index.html":       {Data: []byte("<!doctype html><title>Fleet</title>")},
@@ -340,8 +352,8 @@ func TestDashboard(t *testing.T) {
 	if code, _ := do("GET", "/admin/plane/update?refresh=1", "", "http://evil.example", true, ""); code != 403 {
 		t.Fatalf("refresh from another origin: %d", code)
 	}
-	if code, _ := do("GET", "/admin/plane/update", "", "", false, ""); code != 200 {
-		t.Fatalf("update check: %d", code)
+	if code, _ := do("GET", "/admin/plane/update", "", "", false, ""); code != 200 || lists.Load() == 0 {
+		t.Fatalf("update check: %d, %d fixture lookups", code, lists.Load())
 	}
 	if code, _ := do("POST", "/mcp", "", "", true, "{}"); code != 404 {
 		t.Fatalf("MCP on the dashboard: %d", code)
