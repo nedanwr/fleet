@@ -32,13 +32,13 @@ var platforms = map[string]bool{
 	"windows/amd64": true, "windows/arm64": true,
 }
 
-// releaseURL is where tagged releases publish node binaries; the plane
-// redirects installers there when it has no local copy for a platform.
-const releaseURL = "https://github.com/nedanwr/fleet/releases/download/%s/fleet-node_%s_%s%s"
+// downloadFetchTimeout bounds fetching a release node binary for an
+// installer when the plane has no verified copy yet.
+const downloadFetchTimeout = 2 * time.Minute
 
 // isReleaseTag reports whether v is a release version (vX.Y.Z[-pre]) by
-// the grammar release.Compare uses, so --node-release pins, downloads,
-// redirects and cache directories all accept the same tags.
+// the grammar release.Compare uses, so --node-release pins, downloads
+// and cache directories all accept the same tags.
 func isReleaseTag(v string) bool {
 	_, ok := release.Compare(v, v)
 	return ok
@@ -189,8 +189,8 @@ func (b Binaries) localRelease(v, goos, goarch string) *NodeBinary {
 // goos/goarch, and the release the plane resolved for the platform: one in
 // Dirs; else that release's, from the cache or Defaults; else, only when no
 // release was resolved, the plane's own release's or any in Defaults. With
-// no local copy of the resolved release it returns an error, and installers
-// are sent to GitHub for that release rather than handed an older one.
+// no verified local copy of the resolved release it returns an error, and
+// the caller fetches that release rather than hand out an older one.
 //
 // Unlike nodeBinary it does not prepare an update payload: a release
 // binary's verified version is remembered while the file is unchanged, so
@@ -250,18 +250,15 @@ func (p *Plane) handleDownload(w http.ResponseWriter, r *http.Request) {
 	goos, goarch := r.PathValue("os"), r.PathValue("arch")
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	// Installers are not kept waiting for a download: without a local copy
-	// of the release the plane hands out, they are sent to GitHub for it.
 	path, target, done, err := p.downloadPath(ctx, goos, goarch)
+	if err != nil && platforms[goos+"/"+goarch] && isReleaseTag(target) {
+		// Installers run what they download unchecked, so they are never
+		// sent to GitHub: the plane fetches the release, verifies it with
+		// the built-in release key, and serves its copy. A development
+		// build cannot verify one, so it serves none.
+		path, done, err = p.fetchForDownload(r.Context(), goos, goarch)
+	}
 	if err != nil {
-		if platforms[goos+"/"+goarch] && isReleaseTag(target) {
-			ext := ""
-			if goos == "windows" {
-				ext = ".exe"
-			}
-			http.Redirect(w, r, fmt.Sprintf(releaseURL, target, goos, goarch, ext), http.StatusFound)
-			return
-		}
 		httpError(w, http.StatusNotFound, err.Error())
 		return
 	}
@@ -285,6 +282,24 @@ func (p *Plane) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	http.ServeContent(w, r, name, fi.ModTime(), f)
+}
+
+// fetchForDownload fetches the node binary for goos/goarch from the release
+// the plane resolves for it (see nodeBinary) and returns its path only if
+// the release key verified it. done, never nil, ends the hold on its cached
+// release.
+func (p *Plane) fetchForDownload(ctx context.Context, goos, goarch string) (path string, done func(), err error) {
+	ctx, cancel := context.WithTimeout(ctx, downloadFetchTimeout)
+	defer cancel()
+	nb, target, err := p.nodeBinary(ctx, goos, goarch)
+	if err != nil {
+		return "", func() {}, err
+	}
+	if !isReleaseTag(target) || nb.Version != target || len(nb.ManifestSig) == 0 {
+		nb.Release()
+		return "", func() {}, fmt.Errorf("no verified fleet-node binary for %s/%s from release %s", goos, goarch, target)
+	}
+	return nb.Path, nb.Release, nil
 }
 
 // installBase is the plane URL scripts and install commands use: the

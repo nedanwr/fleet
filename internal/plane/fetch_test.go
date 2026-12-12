@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -262,39 +263,45 @@ func TestLegacyCache(t *testing.T) {
 	}
 }
 
-func TestDownloadRedirect(t *testing.T) {
+func TestDownloadVerified(t *testing.T) {
 	f := newFakeReleases(t, "v0.2.0")
 	f.publish("v0.2.0", compatFrom("v0.2.0"), "fleet-node", "fleet-plane")
 	f.publish("v0.2.1", compatFrom("v0.2.0"), "fleet-node")
 	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
-	do := func(method string) *http.Response {
+	do := func(p *Plane, method string) *http.Response {
 		req := httptest.NewRequest(method, DownloadPath+"linux/arm64", nil)
 		w := httptest.NewRecorder()
 		p.Handler().ServeHTTP(w, req)
 		return w.Result()
 	}
-	redirected := func(what string) {
+	served := func(what string) {
 		t.Helper()
-		res := do(http.MethodGet)
-		if res.StatusCode != http.StatusFound || !strings.Contains(res.Header.Get("Location"), "/download/v0.2.1/fleet-node_linux_arm64") {
-			t.Fatalf("%s: %d %s", what, res.StatusCode, res.Header.Get("Location"))
+		res := do(p, http.MethodGet)
+		body, _ := io.ReadAll(res.Body)
+		if res.StatusCode != http.StatusOK || string(body) != "fleet-node v0.2.1" {
+			t.Fatalf("%s: %d %q %s", what, res.StatusCode, body, res.Header.Get("Location"))
 		}
 	}
-	// Not cached: the installer is sent to the release it would get.
-	redirected("redirect")
-	// Only the plane's own, older release cached: still sent to v0.2.1.
+	// Only the plane's own, older release cached: the selected one is
+	// fetched, verified and served, never redirected to.
 	if err := p.binaries.fetchRelease(context.Background(), "v0.2.0", "linux", "arm64"); err != nil {
 		t.Fatal(err)
 	}
-	redirected("older release cached")
-	// Cached: served from the plane.
-	if _, _, err := p.nodeBinary(context.Background(), "linux", "arm64"); err != nil {
-		t.Fatal(err)
+	served("fetched")
+	// Cached: served from the plane without fetching again.
+	f.offline.Store(true)
+	os.RemoveAll(filepath.Join(f.dir, "v0.2.1"))
+	served("cached")
+	if res := do(p, http.MethodHead); res.StatusCode != http.StatusOK {
+		t.Fatalf("cached HEAD: %d", res.StatusCode)
 	}
-	for _, m := range []string{http.MethodGet, http.MethodHead} {
-		if res := do(m); res.StatusCode != http.StatusOK {
-			t.Fatalf("cached %s: %d", m, res.StatusCode)
-		}
+
+	// A development build cannot verify a pinned release: it serves none
+	// rather than send the installer to GitHub.
+	version.Version, release.PublicKey = "dev", ""
+	pd, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}, NodeRelease: "v0.2.0"})
+	if res := do(pd, http.MethodGet); res.StatusCode != http.StatusNotFound || res.Header.Get("Location") != "" {
+		t.Fatalf("unverifiable pin: %d %s", res.StatusCode, res.Header.Get("Location"))
 	}
 }
 
