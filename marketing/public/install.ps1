@@ -69,7 +69,9 @@ function Install-Fleet {
             # turns into a terminating error under 'Stop'.
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
-            try { & schtasks /End /TN '\Fleet\fleet-plane' 2>&1 | Out-Null }
+            # The service installer names the task per account, by SID.
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            try { & schtasks /End /TN "\Fleet\$sid\fleet-plane" 2>&1 | Out-Null }
             finally { $ErrorActionPreference = $prevEap }
             for ($i = 0; $i -lt 20; $i++) {
                 if (-not (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $bin })) { break }
