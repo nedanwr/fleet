@@ -135,6 +135,14 @@ func updatePlane(args []string) error {
 			fmt.Fprintf(os.Stderr, "The running plane is still on %s.\n", runningVersion)
 			return restartRunning(ac, info.StartedAt)
 		}
+		// Installed by an earlier --no-restart, with the service stopped:
+		// start it on the binary.
+		if !running && !*noRestart {
+			if st, _ := planesvc.Query(); st.Installed && !st.Running && serviceServes(*state) {
+				fmt.Fprintln(os.Stderr, "Starting the background service on it...")
+				return serviceInstall(nil)
+			}
+		}
 		return nil
 	}
 	if err := s.Install(); err != nil {
