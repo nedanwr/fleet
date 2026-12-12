@@ -40,7 +40,7 @@ func CheckNodeRelease(s string) error {
 	case "", NodeReleaseLatest, NodeReleaseOwn:
 		return nil
 	}
-	if _, ok := release.Compare(s, s); !ok {
+	if !isReleaseTag(s) {
 		return fmt.Errorf("--node-release %q: want latest, own or a release version like v0.2.1", s)
 	}
 	return nil
@@ -80,6 +80,32 @@ type nodeResolver struct {
 	// inflight holds a channel, closed when done, for each network call
 	// under way, so concurrent lookups share it.
 	inflight map[string]chan struct{}
+
+	// cacheMu guards inUse, which counts the callers using each cached
+	// release, and is held while pruning so none is removed under them.
+	cacheMu sync.Mutex
+	inUse   map[string]int
+}
+
+// hold marks cached release v in use, so pruneNodeCache keeps it, until
+// the returned func is called.
+func (r *nodeResolver) hold(v string) func() {
+	r.cacheMu.Lock()
+	if r.inUse == nil {
+		r.inUse = map[string]int{}
+	}
+	r.inUse[v]++
+	r.cacheMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.cacheMu.Lock()
+			if r.inUse[v]--; r.inUse[v] <= 0 {
+				delete(r.inUse, v)
+			}
+			r.cacheMu.Unlock()
+		})
+	}
 }
 
 // localBinary is the version of a local node binary, valid while the
@@ -161,7 +187,7 @@ func (r *nodeResolver) share(ctx context.Context, key string, fn func()) {
 // be read, if it could not.
 func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (string, error) {
 	own := version.Version
-	ownRel := releaseTag.MatchString(own)
+	ownRel := isReleaseTag(own)
 	switch p.nodeRelease {
 	case NodeReleaseOwn:
 		if ownRel {
@@ -194,6 +220,11 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 			lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			list, err := listReleases(lctx)
 			cancel()
+			if err != nil && ctx.Err() != nil {
+				// The caller went away: that says nothing about GitHub,
+				// so what the plane knew stands.
+				return
+			}
 			if err != nil {
 				p.log.Warn("listing node releases", "err", err)
 			}
@@ -221,7 +252,12 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 		r.mu.Unlock()
 		return v, listErr
 	}
+	// confirmed is set when a good release list was read and every
+	// candidate's manifest checked out without finding one to hand out:
+	// then no published release fits, and one found before was withdrawn.
+	confirmed := false
 	if list != nil {
+		confirmed = listErr == nil
 		fetched := 0
 	candidates:
 		for _, v := range fetch.Candidates(list, own, asset) {
@@ -232,6 +268,7 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 			case ok && (e.err == nil || l == lookupCached || now.Sub(e.at) < latestErrorTTL):
 			case l == lookupCached, fetched >= maxManifestFetches:
 				// Not known yet: what was resolved before stands.
+				confirmed = false
 				break candidates
 			default:
 				fetched++
@@ -240,6 +277,9 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 					mctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 					e.m, _, _, e.err = fetchManifest(mctx, v, key)
 					cancel()
+					if e.err != nil && ctx.Err() != nil {
+						return // the caller went away; see the list above
+					}
 					e.at = now
 					if e.err != nil {
 						p.log.Warn("reading a release manifest", "version", v, "err", e.err)
@@ -253,13 +293,23 @@ func (p *Plane) nodeTarget(ctx context.Context, goos, goarch string, l lookup) (
 				r.mu.Unlock()
 				if !ok {
 					// Waited on another lookup's fetch and gave up.
+					confirmed = false
 					break candidates
 				}
+			}
+			if e.err != nil {
+				confirmed = false
 			}
 			if e.err == nil && e.m.Has("fleet-node", goos, goarch) && e.m.CompatibleWith(own, proto.MinVersion, proto.Version) {
 				return resolve(v)
 			}
 		}
+	}
+	if confirmed {
+		// Neither the release found before nor one in the cache is
+		// published any more: the plane's own stands in, also when later
+		// lookups fail.
+		return resolve(own)
 	}
 	r.mu.Lock()
 	v, ok := r.resolved[platform]
@@ -293,7 +343,7 @@ func (b Binaries) newestCached(key ed25519.PublicKey, own, goos, goarch string) 
 	best := ""
 	for _, e := range entries {
 		v := e.Name()
-		if !e.IsDir() || !releaseTag.MatchString(v) {
+		if !e.IsDir() || !isReleaseTag(v) {
 			continue
 		}
 		if c, ok := release.Compare(v, best); best != "" && (!ok || c <= 0) {
@@ -316,8 +366,8 @@ func (b Binaries) newestCached(key ed25519.PublicKey, own, goos, goarch string) 
 	return best
 }
 
-// pruneNodeCache removes cached releases other than keep, the plane's own
-// and those resolved for some platform.
+// pruneNodeCache removes cached releases other than keep, the plane's own,
+// those resolved for some platform and those a caller holds (see hold).
 func (p *Plane) pruneNodeCache(keep string) {
 	if p.binaries.Cache == "" {
 		return
@@ -328,12 +378,14 @@ func (p *Plane) pruneNodeCache(keep string) {
 		keepers = append(keepers, v)
 	}
 	p.nodes.mu.Unlock()
+	p.nodes.cacheMu.Lock()
+	defer p.nodes.cacheMu.Unlock()
 	entries, err := os.ReadDir(p.binaries.Cache)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		if e.IsDir() && releaseTag.MatchString(e.Name()) && !slices.Contains(keepers, e.Name()) {
+		if e.IsDir() && isReleaseTag(e.Name()) && !slices.Contains(keepers, e.Name()) && p.nodes.inUse[e.Name()] == 0 {
 			if err := os.RemoveAll(filepath.Join(p.binaries.Cache, e.Name())); err != nil {
 				p.log.Warn("removing an old cached node release", "version", e.Name(), "err", err)
 			}

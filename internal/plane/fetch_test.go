@@ -388,3 +388,95 @@ func TestLocalVersionSidecars(t *testing.T) {
 		t.Errorf("signature removed: %q", v)
 	}
 }
+
+// A pin uses the same tag grammar as release.Compare, hyphens in the
+// pre-release included, and is fetched and cached like any release.
+func TestNodeReleaseTagGrammar(t *testing.T) {
+	const tag = "v0.2.3-rc-hotfix.1"
+	f := newFakeReleases(t, "v0.2.0")
+	f.publish(tag, compatFrom("v0.2.0"), "fleet-node")
+	if err := CheckNodeRelease(tag); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}, NodeRelease: tag})
+	nb, target, err := p.nodeBinary(context.Background(), "linux", "arm64")
+	if err != nil || target != tag || nb.Version != tag {
+		t.Fatalf("pinned %s: %+v, %q, %v", tag, nb, target, err)
+	}
+	nb.Release()
+	for _, bad := range []string{"v0.2.3-1-gabcdef0", "v01.2.3", "v0.2.3-dirty"} {
+		if isReleaseTag(bad) || CheckNodeRelease(bad) == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+}
+
+// A lookup whose caller went away records nothing, so the next one asks
+// GitHub again rather than backing off.
+func TestNodeTargetCanceled(t *testing.T) {
+	f := newFakeReleases(t, "v0.2.0")
+	f.publish("v0.2.0", compatFrom("v0.2.0"), "fleet-node", "fleet-plane")
+	f.publish("v0.2.1", compatFrom("v0.2.0"), "fleet-node")
+	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	p.nodeTarget(canceled, "linux", "arm64", lookupRefresh)
+	if !p.nodes.checkedAt.IsZero() || p.nodes.listErr != nil {
+		t.Fatalf("canceled listing recorded: %v, %v", p.nodes.checkedAt, p.nodes.listErr)
+	}
+	// The list is read; the manifests are fetched with a canceled request.
+	listReleases = func(ctx context.Context) ([]fetch.Release, error) { return fetch.Releases(context.Background()) }
+	t.Cleanup(func() { listReleases = fetch.Releases })
+	p.nodeTarget(canceled, "linux", "arm64", lookupNetwork)
+	if p.nodes.listErr != nil || len(p.nodes.manifests) != 0 {
+		t.Fatalf("canceled manifest fetches recorded: %v", p.nodes.manifests)
+	}
+	if v, err := p.nodeTarget(context.Background(), "linux", "arm64", lookupNetwork); err != nil || v != "v0.2.1" {
+		t.Errorf("after a canceled lookup: %q, %v", v, err)
+	}
+}
+
+// A release withdrawn from GitHub is no longer handed out once a lookup
+// confirms it, even though it is still cached, nor after a failed one.
+func TestNodeTargetWithdrawn(t *testing.T) {
+	f := newFakeReleases(t, "v0.2.0")
+	f.publish("v0.2.0", compatFrom("v0.2.0"), "fleet-plane") // no node to fall back on
+	f.publish("v0.2.1", compatFrom("v0.2.0"), "fleet-node")
+	ctx := context.Background()
+	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
+	nb, target, err := p.nodeBinary(ctx, "linux", "arm64")
+	if err != nil || target != "v0.2.1" {
+		t.Fatalf("before: %+v, %q, %v", nb, target, err)
+	}
+	nb.Release()
+
+	os.RemoveAll(filepath.Join(f.dir, "v0.2.1"))
+	if v, err := p.nodeTarget(ctx, "linux", "arm64", lookupRefresh); err != nil || v != "v0.2.0" {
+		t.Errorf("withdrawn: %q, %v", v, err)
+	}
+	f.offline.Store(true)
+	if v, _ := p.nodeTarget(ctx, "linux", "arm64", lookupRefresh); v != "v0.2.0" {
+		t.Errorf("withdrawn, then offline: %q", v)
+	}
+}
+
+// Pruning leaves a cached release alone while a caller holds it.
+func TestPruneKeepsHeld(t *testing.T) {
+	newFakeReleases(t, "v0.2.0")
+	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: filepath.Join(t.TempDir(), "bin")}})
+	old := p.binaries.cacheDir("v0.1.0")
+	os.MkdirAll(old, 0o755)
+
+	done := p.nodes.hold("v0.1.0")
+	p.pruneNodeCache("v0.2.1")
+	if _, err := os.Stat(old); err != nil {
+		t.Fatalf("pruned a held release: %v", err)
+	}
+	done()
+	done() // a second call is harmless
+	p.pruneNodeCache("v0.2.1")
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("kept a released release: %v", err)
+	}
+}

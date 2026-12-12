@@ -357,6 +357,7 @@ func (p *Plane) pushInstall(ctx context.Context, j *installJob, req InstallReque
 	if err != nil {
 		return "", err
 	}
+	defer nb.Release()
 	bin := nb.Path
 	remote := ".fleet-node-install"
 	if goos == "windows" {

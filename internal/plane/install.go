@@ -36,7 +36,13 @@ var platforms = map[string]bool{
 // redirects installers there when it has no local copy for a platform.
 const releaseURL = "https://github.com/nedanwr/fleet/releases/download/%s/fleet-node_%s_%s%s"
 
-var releaseTag = regexp.MustCompile(`^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$`)
+// isReleaseTag reports whether v is a release version (vX.Y.Z[-pre]) by
+// the grammar release.Compare uses, so --node-release pins, downloads,
+// redirects and cache directories all accept the same tags.
+func isReleaseTag(v string) bool {
+	_, ok := release.Compare(v, v)
+	return ok
+}
 
 // Binaries locates node binaries to hand to installers and nodes.
 //
@@ -121,7 +127,7 @@ func (b Binaries) find(dirs []string, goos, goarch string) (string, bool) {
 // another release than this plane's, as planes before per-version cache
 // directories left it: such binaries are not handed out.
 func (b Binaries) staleCache(dir string) bool {
-	if b.Cache == "" || filepath.Clean(dir) != filepath.Clean(b.Cache) || !releaseTag.MatchString(version.Version) {
+	if b.Cache == "" || filepath.Clean(dir) != filepath.Clean(b.Cache) || !isReleaseTag(version.Version) {
 		return false
 	}
 	data, err := os.ReadFile(filepath.Join(dir, release.ManifestName))
@@ -140,7 +146,7 @@ func (b Binaries) cacheDir(v string) string {
 // cached returns release v's node binary for goos/goarch from the cache,
 // or nil.
 func (b Binaries) cached(v, goos, goarch string) *NodeBinary {
-	if b.Cache == "" || !releaseTag.MatchString(v) {
+	if b.Cache == "" || !isReleaseTag(v) {
 		return nil
 	}
 	path, ok := b.find([]string{b.cacheDir(v)}, goos, goarch)
@@ -184,30 +190,36 @@ func (b Binaries) localRelease(v, goos, goarch string) *NodeBinary {
 // Unlike nodeBinary it does not prepare an update payload: a release
 // binary's verified version is remembered while the file is unchanged, so
 // HEAD and range requests do not hash the whole binary each time.
-func (p *Plane) downloadPath(ctx context.Context, goos, goarch string) (string, string, error) {
+//
+// done, never nil, lets the plane prune the cached release the path is in;
+// the caller calls it once it has opened the file.
+func (p *Plane) downloadPath(ctx context.Context, goos, goarch string) (path, target string, done func(), err error) {
 	b := p.binaries
+	nop := func() {}
 	if !platforms[goos+"/"+goarch] {
-		return "", "", fmt.Errorf("unsupported platform %s/%s", goos, goarch)
+		return "", "", nop, fmt.Errorf("unsupported platform %s/%s", goos, goarch)
 	}
 	if path, ok := b.find(b.Dirs, goos, goarch); ok {
-		return path, "", nil
+		return path, "", nop, nil
 	}
 	target, versions, _ := p.nodeVersions(ctx, goos, goarch)
 	if target != "" {
 		versions = versions[:1]
 	}
 	for _, v := range versions {
+		done := p.nodes.hold(v)
 		if path, ok := p.releasePath(v, goos, goarch); ok {
-			return path, target, nil
+			return path, target, done, nil
 		}
+		done()
 	}
 	if target != "" {
-		return "", target, fmt.Errorf("no local fleet-node binary for %s/%s from release %s", goos, goarch, target)
+		return "", target, nop, fmt.Errorf("no local fleet-node binary for %s/%s from release %s", goos, goarch, target)
 	}
 	if path, ok := b.find(b.Defaults, goos, goarch); ok {
-		return path, "", nil
+		return path, "", nop, nil
 	}
-	return "", "", errNoBinary(goos, goarch)
+	return "", "", nop, errNoBinary(goos, goarch)
 }
 
 // releasePath returns the path of release v's node binary for goos/goarch
@@ -215,7 +227,7 @@ func (p *Plane) downloadPath(ctx context.Context, goos, goarch string) (string, 
 // binaries cached and localRelease hand out.
 func (p *Plane) releasePath(v, goos, goarch string) (string, bool) {
 	b := p.binaries
-	if b.Cache != "" && releaseTag.MatchString(v) {
+	if b.Cache != "" && isReleaseTag(v) {
 		if path, ok := b.find([]string{b.cacheDir(v)}, goos, goarch); ok && p.nodes.localVersion(b, path, goos, goarch) == v {
 			return path, true
 		}
@@ -235,9 +247,9 @@ func (p *Plane) handleDownload(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	// Installers are not kept waiting for a download: without a local copy
 	// of the release the plane hands out, they are sent to GitHub for it.
-	path, target, err := p.downloadPath(ctx, goos, goarch)
+	path, target, done, err := p.downloadPath(ctx, goos, goarch)
 	if err != nil {
-		if platforms[goos+"/"+goarch] && releaseTag.MatchString(target) {
+		if platforms[goos+"/"+goarch] && isReleaseTag(target) {
 			ext := ""
 			if goos == "windows" {
 				ext = ".exe"
@@ -248,7 +260,9 @@ func (p *Plane) handleDownload(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	// Once open, the file can be served even if its release is pruned.
 	f, err := os.Open(path)
+	done()
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err.Error())
 		return

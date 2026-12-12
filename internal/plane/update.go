@@ -29,6 +29,17 @@ type NodeBinary struct {
 	Version     string // release version; empty for an unsigned build
 	Manifest    []byte
 	ManifestSig []byte
+
+	// release ends the hold on a cached release (see nodeResolver.hold).
+	release func()
+}
+
+// Release lets the plane prune the cached release nb came from; nb.Path
+// may be gone afterwards. It is safe on a nil nb and to call twice.
+func (nb *NodeBinary) Release() {
+	if nb != nil && nb.release != nil {
+		nb.release()
+	}
 }
 
 // Binary finds the node binary for goos/goarch in Dirs or Defaults (see
@@ -83,7 +94,7 @@ var errNoFetch = errors.New("not a release build")
 // the built-in release key verifies it.
 func (b Binaries) fetchRelease(ctx context.Context, v, goos, goarch string) error {
 	key, err := release.Key()
-	if b.Cache == "" || key == nil || err != nil || !releaseTag.MatchString(v) || !platforms[goos+"/"+goarch] {
+	if b.Cache == "" || key == nil || err != nil || !isReleaseTag(v) || !platforms[goos+"/"+goarch] {
 		return errNoFetch
 	}
 	m, manifest, sig, err := fetchManifest(ctx, v, key)
@@ -123,7 +134,8 @@ func (b Binaries) fetchRelease(ctx context.Context, v, goos, goarch string) erro
 // and the release it resolved for the platform (empty for a development
 // build): one in Dirs; else that release's, from the cache, from Defaults
 // or downloaded; else, unless that release is pinned, the plane's own
-// release's the same way, or any in Defaults.
+// release's the same way, or any in Defaults. The caller calls Release on
+// the binary once done with its file.
 func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string) (*NodeBinary, string, error) {
 	b := p.binaries
 	if !platforms[goos+"/"+goarch] {
@@ -136,20 +148,27 @@ func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string) (*NodeBinar
 	target, versions, pinned := p.nodeVersions(ctx, goos, goarch)
 	var errs []error
 	for _, v := range versions {
+		// Held before it is looked for, so a prune cannot remove it
+		// between finding it and the caller's use of it.
+		done := p.nodes.hold(v)
 		if nb := b.cached(v, goos, goarch); nb != nil {
+			nb.release = done
 			return nb, target, nil
 		}
 		if nb := b.localRelease(v, goos, goarch); nb != nil {
+			done()
 			return nb, target, nil
 		}
 		err := b.fetchRelease(ctx, v, goos, goarch)
 		if err == nil {
 			if nb := b.cached(v, goos, goarch); nb != nil {
+				nb.release = done
 				p.pruneNodeCache(v)
 				return nb, target, nil
 			}
 			err = errors.New("the fetched binary did not verify")
 		}
+		done()
 		if !errors.Is(err, errNoFetch) {
 			p.log.Warn("fetching a release node binary", "version", v, "platform", goos+"/"+goarch, "err", err)
 			errs = append(errs, fmt.Errorf("fetching it from release %s failed: %v", v, err))
@@ -184,7 +203,7 @@ func (p *Plane) nodeVersions(ctx context.Context, goos, goarch string) (target s
 	// A pinned release is the only one handed out; the plane's own is a
 	// fallback for the automatic policy.
 	pinned = p.nodeRelease != "" && p.nodeRelease != NodeReleaseLatest && p.nodeRelease != NodeReleaseOwn
-	if own := version.Version; !pinned && releaseTag.MatchString(own) && own != target {
+	if own := version.Version; !pinned && isReleaseTag(own) && own != target {
 		versions = append(versions, own)
 	}
 	return target, versions, pinned
@@ -215,6 +234,7 @@ func (p *Plane) UpdateNode(ctx context.Context, ref string) (gateway.UpdateResul
 	if err != nil {
 		return res, &proto.Error{Code: proto.CodeNotFound, Message: err.Error()}
 	}
+	defer bin.Release()
 	// Already on it, or newer (from a newer node release than this plane
 	// hands out, which its supervisor would refuse to downgrade): nothing
 	// to do. The result's To says which.
