@@ -67,6 +67,16 @@ func TestCheckPlaneUpdate(t *testing.T) {
 		t.Errorf("stale: %+v after %d calls", st, calls)
 	}
 	latestErr = nil
+
+	// A canceled request keeps the last check.
+	ctx, cancel := context.WithCancel(context.Background())
+	latestRelease = func(context.Context, string) (string, error) { calls++; cancel(); return "", context.Canceled }
+	p.CheckPlaneUpdate(ctx, true)
+	latestRelease = func(context.Context, string) (string, error) { calls++; return latest, latestErr }
+	if st = p.CheckPlaneUpdate(context.Background(), false); st.Error != "offline" || calls != 4 {
+		t.Errorf("canceled check cached: %+v after %d calls", st, calls)
+	}
+
 	version.Version = "v0.3.0"
 	if st = p.CheckPlaneUpdate(context.Background(), true); st.Available {
 		t.Errorf("newest reported as an update: %+v", st)
@@ -87,6 +97,13 @@ func TestCheckPlaneUpdate(t *testing.T) {
 	if ok, why := p.canUpdate(); !ok {
 		t.Errorf("can update: %q", why)
 	}
+
+	// No restart while an update is installing.
+	p.self.installing = true
+	if err := p.RestartPlane(); err == nil || !strings.Contains(err.Error(), "updating") {
+		t.Errorf("restart during an update: %v", err)
+	}
+	p.self.installing = false
 }
 
 func TestUpdatePlaneFromDashboard(t *testing.T) {

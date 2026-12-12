@@ -62,8 +62,11 @@ type PlaneUpdateResult struct {
 
 // selfUpdater is the plane's own update state.
 type selfUpdater struct {
-	mu       sync.Mutex
-	updating bool
+	mu sync.Mutex
+	// updating is set from the start of an update until the restart, or
+	// until it fails; installing only while UpdatePlane runs.
+	updating   bool
+	installing bool
 
 	latestMu  sync.Mutex
 	latest    string
@@ -82,24 +85,28 @@ func (p *Plane) CheckPlaneUpdate(ctx context.Context, refresh bool) PlaneUpdateS
 	st.CanUpdate, st.Reason = p.canUpdate()
 	u := &p.self
 	u.latestMu.Lock()
-	defer u.latestMu.Unlock()
 	ttl := latestTTL
 	if u.latestErr != nil {
 		ttl = latestErrorTTL
 	}
 	if refresh || u.checkedAt.IsZero() || p.now().Sub(u.checkedAt) > ttl {
-		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		u.latest, u.latestErr = latestRelease(ctx, version.Version)
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		latest, err := latestRelease(cctx, version.Version)
 		cancel()
-		u.checkedAt = p.now()
-		if u.latestErr != nil {
-			p.log.Warn("checking for a newer plane release", "err", u.latestErr)
+		// A canceled request says nothing about the release: keep the
+		// last check.
+		if ctx.Err() == nil {
+			u.latest, u.latestErr, u.checkedAt = latest, err, p.now()
+			if err != nil {
+				p.log.Warn("checking for a newer plane release", "err", err)
+			}
 		}
 	}
 	st.Latest, st.CheckedAt = u.latest, u.checkedAt
 	if u.latestErr != nil {
 		st.Error = u.latestErr.Error()
 	}
+	u.latestMu.Unlock()
 	if c, ok := release.Compare(st.Latest, version.Version); ok {
 		st.Available = c > 0
 	} else {
@@ -140,15 +147,16 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 		u.mu.Unlock()
 		return res, proto.Errorf(proto.CodeUnavailable, "the plane is already updating")
 	}
-	u.updating = true
+	u.updating, u.installing = true, true
 	u.mu.Unlock()
 	done := false
 	defer func() {
+		u.mu.Lock()
+		u.installing = false
 		if !done {
-			u.mu.Lock()
 			u.updating = false
-			u.mu.Unlock()
 		}
+		u.mu.Unlock()
 	}()
 
 	start := p.now()
@@ -204,10 +212,18 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 }
 
 // RestartPlane restarts the plane on its binary a moment from now, after
-// the current request is answered. Serve then returns ErrRestart.
+// the current request is answered. Serve then returns ErrRestart. It is
+// refused while UpdatePlane runs: shutting down would cut it off.
 func (p *Plane) RestartPlane() error {
 	if p.restart == nil {
 		return &proto.Error{Code: proto.CodeUnsupported, Message: "this plane cannot restart itself"}
+	}
+	u := &p.self
+	u.mu.Lock()
+	installing := u.installing
+	u.mu.Unlock()
+	if installing {
+		return proto.Errorf(proto.CodeUnavailable, "the plane is updating and restarts once it is done")
 	}
 	p.log.Info("restarting the plane")
 	time.AfterFunc(restartDelay, p.restart)
