@@ -2,6 +2,8 @@ name: Release
 
 # Pushing a version tag (v0.1.0-beta.1) builds the dashboard and all six
 # targets, signs them with the release key and publishes a GitHub release.
+# An annotated tag can make it a node-only or plane-only release; see the
+# "release component" step.
 #
 # Needs the repository variable FLEET_RELEASE_PUBKEY (the base64 public key
 # from 'fleet-release keygen', built into the binaries so nodes can verify
@@ -47,21 +49,65 @@ jobs:
             v[0-9]*.[0-9]*.[0-9]*) ;;
             *) echo "::error::$VERSION is not a release tag"; exit 1 ;;
           esac
+      # What the release carries, from the annotated tag's message:
+      #   component: node|plane|all   (default all)
+      #   min-plane: v0.2.0           (default: the release itself)
+      # A lightweight tag is a release of everything.
+      - name: release component
+        run: |
+          git fetch --force origin "refs/tags/$VERSION:refs/tags/$VERSION"
+          component=all min_plane=
+          if [ "$(git cat-file -t "refs/tags/$VERSION")" = tag ]; then
+            msg=$(git tag -l --format='%(contents)' "$VERSION")
+            # Take each field's whole value so a bad one fails below
+            # rather than silently falling back to the default.
+            field() { printf '%s\n' "$msg" | sed -n "s/^$1:[[:space:]]*//p" | head -n1 | sed 's/[[:space:]]*$//'; }
+            if printf '%s\n' "$msg" | grep -q '^component:'; then
+              component=$(field component)
+            fi
+            if printf '%s\n' "$msg" | grep -q '^min-plane:'; then
+              min_plane=$(field min-plane)
+              case "$min_plane" in
+                v[0-9]*) ;;
+                *) echo "::error::min-plane: '$min_plane' in the tag message; want a version like v0.2.0"; exit 1 ;;
+              esac
+              case "$min_plane" in
+                *[!0-9A-Za-z.+-]*) echo "::error::min-plane: '$min_plane' in the tag message; want a version like v0.2.0"; exit 1 ;;
+              esac
+            fi
+          fi
+          case "$component" in
+            node|plane|all) ;;
+            *) echo "::error::component: '$component' in the tag message; want node, plane or all"; exit 1 ;;
+          esac
+          echo "Releasing $component${min_plane:+, nodes for planes from $min_plane}"
+          echo "COMPONENT=$component" >> "$GITHUB_ENV"
+          echo "MIN_PLANE=$min_plane" >> "$GITHUB_ENV"
       - run: go test ./...
-      - run: make web
+      - if: env.COMPONENT != 'node'
+        run: make web
       - name: build and sign
         env:
           FLEET_RELEASE_KEY: ${{ secrets.FLEET_RELEASE_KEY }}
-        run: make release VERSION="$VERSION" RELEASE_PUBKEY="$RELEASE_PUBKEY"
+        run: make release VERSION="$VERSION" RELEASE_PUBKEY="$RELEASE_PUBKEY" COMPONENTS="$COMPONENT" MIN_PLANE="$MIN_PLANE"
       - name: smoke test
         run: |
-          dist/release/fleet-node_linux_amd64 version | grep -F "$VERSION"
-          dist/release/fleet-plane_linux_amd64 version | tee /dev/stderr | grep -q "ui embedded"
+          if [ "$COMPONENT" != plane ]; then
+            dist/release/fleet-node_linux_amd64 version | grep -F "$VERSION"
+          fi
+          if [ "$COMPONENT" != node ]; then
+            dist/release/fleet-plane_linux_amd64 version | tee /dev/stderr | grep -q "ui embedded"
+          fi
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           pre=""
           case "$VERSION" in *-*) pre="--prerelease" ;; esac
+          case "$COMPONENT" in
+            node) notes="**Node-only release**: fleet-node binaries only. Planes${MIN_PLANE:+ from $MIN_PLANE} hand it to nodes ('fleet node update --all'); the plane itself is unchanged." ;;
+            plane) notes="**Plane-only release**: fleet-plane binaries only. Update the plane with 'fleet plane update'; nodes keep the newest node release that works with it." ;;
+            *) notes="Plane and node release." ;;
+          esac
           gh release create "$VERSION" dist/release/* --verify-tag --generate-notes $pre \
-            --title "Fleet $VERSION"
+            --title "Fleet $VERSION" --notes "$notes"

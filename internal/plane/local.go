@@ -139,8 +139,22 @@ func (p *Plane) StartLocalNode(ctx context.Context, dir string) error {
 		if err := c.Run(cctx); err != nil {
 			log.Warn("local node stopped", "err", err)
 		}
+		// Jobs outlive the connection; stop them with the node.
+		r.Close()
 	}()
 	return nil
+}
+
+// closeLocal stops the local node, if it runs, and waits until it and its
+// jobs have ended.
+func (p *Plane) closeLocal() {
+	p.local.mu.Lock()
+	cancel, done := p.local.cancel, p.local.done
+	p.local.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
 }
 
 // stopLocal stops the local node if nodeID is it, and remembers that it

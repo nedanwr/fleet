@@ -25,6 +25,7 @@ import (
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/mcp"
 	"github.com/nedanwr/fleet/internal/proto"
+	"github.com/nedanwr/fleet/internal/release"
 	"github.com/nedanwr/fleet/internal/store"
 	"github.com/nedanwr/fleet/internal/transport"
 	"github.com/nedanwr/fleet/internal/version"
@@ -64,14 +65,25 @@ type Config struct {
 	// VaultKey seals the secrets vault (VaultKeySize bytes). Without one, a
 	// random key is used and stored secrets do not survive a restart.
 	VaultKey []byte
-	// Binaries locates node binaries for the install scripts and push
-	// install. Defaults to DefaultBinaryDirs of no state directory.
+	// Binaries locates node binaries for the install scripts, push install
+	// and node updates. Its Defaults are DefaultBinaryDirs of no state
+	// directory if neither Dirs nor Defaults are set.
 	Binaries Binaries
+	// NodeRelease is which node release a release build hands out:
+	// NodeReleaseLatest (the default), NodeReleaseOwn, or a version to pin.
+	NodeRelease string
 	// SSH runs push installs. Defaults to the system ssh and scp.
 	SSH SSH
 	// Devices lists tailnet devices to offer as push install targets.
 	// Optional.
 	Devices func(context.Context) ([]Device, error)
+	// Executable is the plane's own binary (absolute, symlinks resolved),
+	// which UpdatePlane replaces. Empty disables updating the plane through
+	// the admin API.
+	Executable string
+	// Restart, if set, restarts the plane process on Executable. Serve
+	// sets it.
+	Restart func()
 }
 
 // Plane serves the node gateway.
@@ -91,10 +103,18 @@ type Plane struct {
 	redact    redactor
 	hashes    xfer.HashCache // sync sources
 	binaries  Binaries
-	ssh       SSH
-	devices   func(context.Context) ([]Device, error)
-	installs  installJobs
-	local     localNode
+	// nodeRelease and nodes choose the node release handed out; see
+	// nodeTarget.
+	nodeRelease string
+	nodes       nodeResolver
+	ssh         SSH
+	devices     func(context.Context) ([]Device, error)
+	installs    installJobs
+	local       localNode
+	exe         string
+	restart     func()
+	self        selfUpdater
+	started     time.Time
 
 	mu        sync.Mutex
 	sessions  map[string]*session
@@ -105,23 +125,26 @@ type Plane struct {
 // New returns a Plane. Call Close to drop all sessions.
 func New(cfg Config) *Plane {
 	p := &Plane{
-		store:     cfg.Store,
-		key:       cfg.Key,
-		id:        gateway.PlaneID(keys.Public(cfg.Key)),
-		identity:  cfg.Identity,
-		log:       cfg.Logger,
-		now:       cfg.Now,
-		url:       cfg.URL,
-		limit:     cfg.OutputLimit,
-		retention: cfg.OutputRetention,
-		vaultKey:  cfg.VaultKey,
-		binaries:  cfg.Binaries,
-		ssh:       cfg.SSH,
-		devices:   cfg.Devices,
-		sessions:  make(map[string]*session),
+		store:       cfg.Store,
+		key:         cfg.Key,
+		id:          gateway.PlaneID(keys.Public(cfg.Key)),
+		identity:    cfg.Identity,
+		log:         cfg.Logger,
+		now:         cfg.Now,
+		url:         cfg.URL,
+		limit:       cfg.OutputLimit,
+		retention:   cfg.OutputRetention,
+		vaultKey:    cfg.VaultKey,
+		binaries:    cfg.Binaries,
+		nodeRelease: cfg.NodeRelease,
+		ssh:         cfg.SSH,
+		devices:     cfg.Devices,
+		exe:         cfg.Executable,
+		restart:     cfg.Restart,
+		sessions:    make(map[string]*session),
 	}
-	if len(p.binaries.Dirs) == 0 {
-		p.binaries.Dirs = DefaultBinaryDirs("")
+	if len(p.binaries.Dirs) == 0 && len(p.binaries.Defaults) == 0 {
+		p.binaries.Defaults = DefaultBinaryDirs("")
 	}
 	if p.ssh == nil {
 		p.ssh = SystemSSH{}
@@ -143,6 +166,7 @@ func New(cfg Config) *Plane {
 	if p.now == nil {
 		p.now = time.Now
 	}
+	p.started = p.now()
 	return p
 }
 
@@ -168,8 +192,10 @@ func (p *Plane) Handler() http.Handler {
 	return mux
 }
 
-// Close drops every session and refuses new ones.
+// Close stops the local node, waiting for its jobs, then drops every
+// session and refuses new ones.
 func (p *Plane) Close() {
+	p.closeLocal()
 	p.mu.Lock()
 	p.closed = true
 	ss := p.sessions
@@ -243,8 +269,14 @@ type NodeStatus struct {
 	Tags         []string        `json:"tags,omitempty"`
 	Note         string          `json:"note,omitempty"` // FLEET.md
 	// UpdateAvailable means the node runs a different (or, for releases,
-	// older) version than the plane; see UpdateNode.
-	UpdateAvailable bool `json:"update_available,omitempty"`
+	// older) version than the node release the plane hands out for its
+	// platform, UpdateTarget; see UpdateNode. Never set for the plane's own
+	// machine, whose node updates with the plane.
+	UpdateAvailable bool   `json:"update_available,omitempty"`
+	UpdateTarget    string `json:"update_target,omitempty"`
+	// NewerThanPlane means the node runs a newer release than the plane,
+	// as it does after a node-only release.
+	NewerThanPlane bool `json:"newer_than_plane,omitempty"`
 }
 
 // Nodes lists every paired node with its online status.
@@ -254,10 +286,24 @@ func (p *Plane) Nodes(ctx context.Context) ([]NodeStatus, error) {
 		return nil, err
 	}
 	localID := p.LocalNodeID()
+	// What each node would be updated to, worked out before taking the
+	// lock: it may read the node release cache.
+	type versions struct{ software, target string }
+	vs := make([]versions, len(nodes))
+	for i, n := range nodes {
+		var prof struct {
+			OS       string `json:"os"`
+			Arch     string `json:"arch"`
+			Software string `json:"software"`
+		}
+		if json.Unmarshal(n.Profile, &prof) == nil && n.ID != localID && prof.Software != "" {
+			vs[i] = versions{prof.Software, p.UpdateTarget(prof.OS, prof.Arch)}
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]NodeStatus, 0, len(nodes))
-	for _, n := range nodes {
+	for i, n := range nodes {
 		st := NodeStatus{
 			ID: n.ID, Hostname: n.Hostname, TailscaleID: n.TailscaleID,
 			Fingerprint: keys.Fingerprint(n.PublicKey), LastSeen: n.LastSeen,
@@ -267,11 +313,12 @@ func (p *Plane) Nodes(ctx context.Context) ([]NodeStatus, error) {
 		if s := p.sessions[n.ID]; s != nil {
 			st.Online, st.Since = true, s.since
 		}
-		var prof struct {
-			Software string `json:"software"`
-		}
-		if json.Unmarshal(n.Profile, &prof) == nil && n.ID != localID {
-			st.UpdateAvailable = UpdateAvailable(prof.Software)
+		if v := vs[i]; v.software != "" {
+			st.UpdateTarget = v.target
+			st.UpdateAvailable = updateAvailable(v.software, v.target)
+			if c, ok := release.Compare(v.software, version.Version); ok && c > 0 {
+				st.NewerThanPlane = true
+			}
 		}
 		out = append(out, st)
 	}
@@ -350,7 +397,7 @@ func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
 	conn := transport.Wrap(ws)
 
 	hctx, cancel := context.WithTimeout(context.Background(), gateway.HandshakeTimeout)
-	node, hello, err := p.handshake(hctx, conn, peer)
+	node, hello, pv, err := p.handshake(hctx, conn, peer)
 	cancel()
 	if err != nil {
 		p.log.Warn("handshake rejected", "peer", peer.Name, "tailscale_id", peer.NodeID,
@@ -361,8 +408,8 @@ func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	s := &session{
 		plane: p, conn: conn, nodeID: node.ID, peer: peer,
-		since: p.now(), software: hello.Software, done: make(chan struct{}),
-		ids: proto.NewIDs(proto.RolePlane), pending: map[uint64]*pcall{},
+		since: p.now(), software: hello.Software, hello: hello, proto: pv, done: make(chan struct{}),
+		ids: proto.NewIDs(proto.RolePlane),
 	}
 	if err := p.register(s); err != nil {
 		p.log.Warn("handshake rejected", "node", node.ID, "err", err)
@@ -375,58 +422,60 @@ func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
 // handshake runs the plane side of the authentication exchange described in
 // package gateway. Failures send gateway.Unauthorized to the peer and return
 // the detailed reason for the local log.
-func (p *Plane) handshake(ctx context.Context, conn *transport.Conn, peer Peer) (store.Node, proto.Hello, error) {
-	hello, _, err := transport.Hello(ctx, conn, proto.LocalHello(proto.RolePlane, version.Version), proto.RoleNode)
+//
+// It returns the node's hello and the negotiated protocol version.
+func (p *Plane) handshake(ctx context.Context, conn *transport.Conn, peer Peer) (store.Node, proto.Hello, uint16, error) {
+	hello, pv, err := transport.Hello(ctx, conn, proto.LocalHello(proto.RolePlane, version.Version, proto.PlaneFeatures()...), proto.RoleNode)
 	if err != nil {
-		return store.Node{}, hello, fmt.Errorf("hello: %w", err)
+		return store.Node{}, hello, pv, fmt.Errorf("hello: %w", err)
 	}
 
 	var begin gateway.Begin
 	id, err := transport.Expect(ctx, conn, gateway.MethodBegin, &begin)
 	if err != nil {
-		return store.Node{}, hello, p.reject(ctx, conn, id, err)
+		return store.Node{}, hello, pv, p.reject(ctx, conn, id, err)
 	}
 	if len(begin.Nonce) != gateway.NonceSize {
-		return store.Node{}, hello, p.reject(ctx, conn, id, fmt.Errorf("node nonce is %d bytes", len(begin.Nonce)))
+		return store.Node{}, hello, pv, p.reject(ctx, conn, id, fmt.Errorf("node nonce is %d bytes", len(begin.Nonce)))
 	}
 	if !p.nonces.Use(begin.Nonce, p.now()) {
-		return store.Node{}, hello, p.reject(ctx, conn, id, errors.New("replayed node nonce"))
+		return store.Node{}, hello, pv, p.reject(ctx, conn, id, errors.New("replayed node nonce"))
 	}
 	node, err := p.store.Node(ctx, begin.NodeID)
 	if errors.Is(err, store.ErrNotFound) {
-		return node, hello, p.reject(ctx, conn, id, fmt.Errorf("unknown or revoked node %q", begin.NodeID))
+		return node, hello, pv, p.reject(ctx, conn, id, fmt.Errorf("unknown or revoked node %q", begin.NodeID))
 	} else if err != nil {
-		return node, hello, p.reject(ctx, conn, id, err)
+		return node, hello, pv, p.reject(ctx, conn, id, err)
 	}
 	if node.TailscaleID != peer.NodeID {
-		return node, hello, p.reject(ctx, conn, id, fmt.Errorf(
+		return node, hello, pv, p.reject(ctx, conn, id, fmt.Errorf(
 			"node %s is paired to Tailscale device %s, but connected from %s", node.ID, node.TailscaleID, peer.NodeID))
 	}
 
 	planeNonce := gateway.NewNonce()
 	if err := transport.Reply(ctx, conn, id, gateway.Challenge{PlaneID: p.id, Nonce: planeNonce}); err != nil {
-		return node, hello, err
+		return node, hello, pv, err
 	}
 
 	var proof gateway.Proof
 	id, err = transport.Expect(ctx, conn, gateway.MethodProve, &proof)
 	if err != nil {
-		return node, hello, p.reject(ctx, conn, id, err)
+		return node, hello, pv, p.reject(ctx, conn, id, err)
 	}
 	err = gateway.Verify(node.PublicKey, proof, p.now(), func(ts int64) []byte {
 		return gateway.NodeProofPayload(planeNonce, node.ID, p.id, ts)
 	})
 	if err != nil {
-		return node, hello, p.reject(ctx, conn, id, fmt.Errorf("node %s proof: %w", node.ID, err))
+		return node, hello, pv, p.reject(ctx, conn, id, fmt.Errorf("node %s proof: %w", node.ID, err))
 	}
 
 	mine := gateway.Sign(p.key, p.now(), func(ts int64) []byte {
 		return gateway.PlaneProofPayload(begin.Nonce, p.id, node.ID, ts)
 	})
 	if err := transport.Reply(ctx, conn, id, mine); err != nil {
-		return node, hello, err
+		return node, hello, pv, err
 	}
-	return node, hello, nil
+	return node, hello, pv, nil
 }
 
 func (p *Plane) reject(ctx context.Context, conn *transport.Conn, id uint64, reason error) error {
@@ -460,7 +509,8 @@ func (p *Plane) register(s *session) error {
 	if err := p.store.Touch(context.Background(), s.nodeID, s.since); err != nil {
 		p.log.Warn("recording last seen", "node", s.nodeID, "err", err)
 	}
-	p.log.Info("node online", "node", s.nodeID, "peer", s.peer.Name, "software", s.software)
+	p.log.Info("node online", "node", s.nodeID, "peer", s.peer.Name, "software", s.software,
+		"proto", s.proto, "features", strings.Join(s.hello.Features, ","))
 	return nil
 }
 

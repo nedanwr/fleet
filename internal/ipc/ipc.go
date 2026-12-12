@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 
@@ -107,9 +108,7 @@ type Call struct {
 	Peer   Peer
 
 	body  []byte
-	c     *conn
-	mu    sync.Mutex
-	seq   map[proto.Channel]uint64
+	st    *proto.Streamer
 	after []func()
 }
 
@@ -130,40 +129,11 @@ func (c *Call) Decode(v any) error {
 // Stream sends data on channel ch ahead of the final response. It is safe for
 // concurrent use.
 func (c *Call) Stream(ch proto.Channel, data []byte) error {
-	for len(data) > 0 {
-		n := min(len(data), streamChunk)
-		c.mu.Lock()
-		if c.seq == nil {
-			c.seq = map[proto.Channel]uint64{}
-		}
-		c.seq[ch]++
-		err := c.c.send(proto.Chunk(c.ID, ch, c.seq[ch], data[:n], false))
-		c.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		data = data[n:]
-	}
-	return nil
+	return c.st.Stream(context.Background(), ch, data)
 }
 
 // StreamWriter returns an io.Writer that streams to channel ch.
-func (c *Call) StreamWriter(ch proto.Channel) *StreamWriter {
-	return &StreamWriter{call: c, ch: ch}
-}
-
-// StreamWriter adapts Call.Stream to io.Writer.
-type StreamWriter struct {
-	call *Call
-	ch   proto.Channel
-}
-
-func (w *StreamWriter) Write(p []byte) (int, error) {
-	if err := w.call.Stream(w.ch, p); err != nil {
-		return 0, err
-	}
-	return len(p), nil
-}
+func (c *Call) StreamWriter(ch proto.Channel) io.Writer { return c.st.Writer(context.Background(), ch) }
 
 // Handler answers one call. Returning a *proto.Error sends it as is; any other
 // error is reported as CodeInternal. ctx ends when the client cancels the call
@@ -216,7 +186,7 @@ func Serve(ctx context.Context, nc net.Conn, peer Peer, local proto.Hello, h Han
 			cctx, cancel := context.WithCancel(ctx)
 			calls[f.ID] = cancel
 			mu.Unlock()
-			call := &Call{ID: f.ID, Method: f.Method, Peer: peer, body: f.Body, c: c}
+			call := &Call{ID: f.ID, Method: f.Method, Peer: peer, body: f.Body, st: proto.NewStreamer(f.ID, streamChunk, c.send)}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -225,7 +195,7 @@ func Serve(ctx context.Context, nc net.Conn, peer Peer, local proto.Hello, h Han
 				delete(calls, f.ID)
 				mu.Unlock()
 				cancel()
-				c.send(reply(f.ID, res, err)) //nolint:errcheck // a dead conn ends the read loop
+				c.send(proto.Reply(f.ID, res, err)) //nolint:errcheck // a dead conn ends the read loop
 				for _, fn := range call.after {
 					go fn()
 				}
@@ -244,37 +214,12 @@ func Serve(ctx context.Context, nc net.Conn, peer Peer, local proto.Hello, h Han
 	}
 }
 
-func reply(id uint64, res any, err error) *proto.Frame {
-	if err != nil {
-		var pe *proto.Error
-		if !errors.As(err, &pe) {
-			pe = proto.Errorf(proto.CodeInternal, "%v", err)
-		}
-		return proto.Fail(id, pe)
-	}
-	f, err := proto.Response(id, res)
-	if err != nil {
-		return proto.Fail(id, proto.Errorf(proto.CodeInternal, "%v", err))
-	}
-	return f
-}
-
 // Client is the calling side of a connection. It is safe for concurrent use.
 type Client struct {
-	c   *conn
-	ids *proto.IDs
-
-	mu      sync.Mutex
-	pending map[uint64]*pcall
-	err     error
+	c       *conn
+	ids     *proto.IDs
+	pending proto.Pending
 	done    chan struct{}
-}
-
-// pcall is an open call. The read loop is the only sender on ch and closes it
-// if the connection ends; gone is closed when the caller stops listening.
-type pcall struct {
-	ch   chan *proto.Frame
-	gone chan struct{}
 }
 
 // NewClient performs the hello exchange on nc and starts reading responses.
@@ -285,7 +230,7 @@ func NewClient(nc net.Conn, local proto.Hello) (*Client, error) {
 		nc.Close()
 		return nil, err
 	}
-	cl := &Client{c: c, ids: proto.NewIDs(proto.RoleNode), pending: map[uint64]*pcall{}, done: make(chan struct{})}
+	cl := &Client{c: c, ids: proto.NewIDs(proto.RoleNode), done: make(chan struct{})}
 	go cl.readLoop()
 	return cl, nil
 }
@@ -301,38 +246,18 @@ func (cl *Client) Close() error {
 }
 
 func (cl *Client) readLoop() {
-	var err error
-	defer func() {
-		cl.mu.Lock()
-		cl.err = err
-		for id, pc := range cl.pending {
-			close(pc.ch)
-			delete(cl.pending, id)
-		}
-		cl.mu.Unlock()
-		close(cl.done)
-	}()
+	defer close(cl.done)
 	for {
-		var f *proto.Frame
-		if f, err = cl.c.r.ReadFrame(); err != nil {
+		f, err := cl.c.r.ReadFrame()
+		if err != nil {
+			cl.pending.Close(fmt.Errorf("ipc: connection closed: %v", err))
 			return
 		}
 		switch f.Kind {
 		case proto.KindResponse, proto.KindError, proto.KindStream:
-			cl.mu.Lock()
-			pc := cl.pending[f.ID]
-			if pc != nil && f.Kind != proto.KindStream {
-				delete(cl.pending, f.ID)
-			}
-			cl.mu.Unlock()
-			if pc != nil {
-				// Reader allocates a fresh buffer per frame, so handing the
-				// payload over is safe.
-				select {
-				case pc.ch <- f:
-				case <-pc.gone:
-				}
-			}
+			// Reader allocates a fresh buffer per frame, so handing the
+			// payload over is safe.
+			cl.pending.Deliver(f, 0)
 		}
 	}
 }
@@ -349,62 +274,28 @@ func (cl *Client) Call(ctx context.Context, method string, params, result any, s
 	if err != nil {
 		return err
 	}
-	pc := &pcall{ch: make(chan *proto.Frame, 16), gone: make(chan struct{})}
-	cl.mu.Lock()
-	if isClosed(cl.done) {
-		cl.mu.Unlock()
-		return fmt.Errorf("ipc: connection closed: %v", cl.err)
-	}
-	cl.pending[id] = pc
-	cl.mu.Unlock()
-	defer close(pc.gone)
-	if err := cl.c.send(req); err != nil {
-		cl.forget(id)
+	w, err := cl.pending.Open(id, 16, nil)
+	if err != nil {
 		return err
 	}
-	for {
-		select {
-		case <-ctx.Done():
-			cl.c.send(&proto.Frame{Header: proto.Header{Kind: proto.KindCancel, ID: id}}) //nolint:errcheck
-			cl.forget(id)
-			return ctx.Err()
-		case f, ok := <-pc.ch:
-			if !ok {
-				cl.mu.Lock()
-				err := cl.err
-				cl.mu.Unlock()
-				return fmt.Errorf("ipc: connection closed during %s: %v", method, err)
-			}
-			switch f.Kind {
-			case proto.KindStream:
-				if stream != nil {
-					stream(f.Channel, f.Payload)
-				}
-			case proto.KindError:
-				return f.Error
-			default:
-				if result != nil {
-					return f.DecodeBody(result)
-				}
-				return nil
-			}
+	defer w.Done()
+	if err := cl.c.send(req); err != nil {
+		return err
+	}
+	f, err := w.Wait(ctx, func(f *proto.Frame) error {
+		if stream != nil {
+			stream(f.Channel, f.Payload)
 		}
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			cl.c.send(&proto.Frame{Header: proto.Header{Kind: proto.KindCancel, ID: id}}) //nolint:errcheck
+		}
+		return err
 	}
-}
-
-// forget drops a pending call; the deferred close(gone) in Call releases the
-// read loop if it is blocked delivering to it.
-func (cl *Client) forget(id uint64) {
-	cl.mu.Lock()
-	delete(cl.pending, id)
-	cl.mu.Unlock()
-}
-
-func isClosed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
+	if result != nil {
+		return f.DecodeBody(result)
 	}
+	return nil
 }

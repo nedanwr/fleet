@@ -36,8 +36,16 @@ func TestBackoff(t *testing.T) {
 			t.Fatalf("step %d: %v did not reach the cap", i, d)
 		}
 	}
-	b.reset()
+	b.reset(999 * time.Millisecond) // a flapping session keeps the delays
+	if d := b.next(); d < 500*time.Millisecond {
+		t.Fatalf("after short session: %v", d)
+	}
+	b.reset(time.Second)
 	if d := b.next(); d > 100*time.Millisecond {
 		t.Fatalf("after reset: %v", d)
+	}
+	unset := backoff{n: 5, max: -1} // an unset cap means a minute, not zero
+	if unset.reset(time.Second); unset.n == 0 {
+		t.Fatal("short session reset the backoff with an unset cap")
 	}
 }

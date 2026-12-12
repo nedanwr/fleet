@@ -71,6 +71,11 @@ const (
 	IdleTimeout  = 3 * PingInterval
 )
 
+// StallTimeout bounds how long a session's read loop waits on a call that
+// is not taking its stream frames before aborting that call, so one slow
+// consumer cannot stall the whole connection. A var for tests.
+var StallTimeout = PingInterval / 2
+
 // WebSocket close codes the plane uses to end an authenticated session.
 // Untyped, so this package does not depend on the WebSocket library (the
 // supervisor imports it).
@@ -323,13 +328,18 @@ func SignElevation(key ed25519.PrivateKey, planeID, nodeID, elevation string, no
 // key: node, timestamp window and signature. Replay of the nonce is the
 // caller's to check, with a NonceCache.
 func VerifyElevation(planePub ed25519.PublicKey, planeID, nodeID string, req SetElevation, now time.Time) error {
-	if req.NodeID != nodeID {
-		return fmt.Errorf("request is for node %q, not %q", req.NodeID, nodeID)
-	}
-	if len(req.Nonce) != NonceSize {
-		return fmt.Errorf("nonce is %d bytes", len(req.Nonce))
-	}
-	return Verify(planePub, Proof{Time: req.Time, Sig: req.Sig}, now, func(ts int64) []byte {
+	return verifyOrder(planePub, nodeID, req.NodeID, req.Nonce, Proof{Time: req.Time, Sig: req.Sig}, now, func(ts int64) []byte {
 		return ElevationPayload(req.Nonce, planeID, nodeID, req.Elevation, ts)
 	})
+}
+
+// verifyOrder checks a plane order's node, nonce size, timestamp and signature.
+func verifyOrder(planePub ed25519.PublicKey, nodeID, orderNode string, nonce []byte, p Proof, now time.Time, build func(ts int64) []byte) error {
+	if orderNode != nodeID {
+		return fmt.Errorf("order is for node %q, not %q", orderNode, nodeID)
+	}
+	if len(nonce) != NonceSize {
+		return fmt.Errorf("nonce is %d bytes", len(nonce))
+	}
+	return Verify(planePub, p, now, build)
 }

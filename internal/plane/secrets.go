@@ -204,7 +204,7 @@ func inScope(scope []string, n store.Node) bool {
 }
 
 // resolveSecrets answers a worker's gateway.MethodSecrets request.
-func (s *session) resolveSecrets(body json.RawMessage) (any, *proto.Error) {
+func (s *session) resolveSecrets(ctx context.Context, body json.RawMessage) (any, error) {
 	var req gateway.SecretsRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, proto.Errorf(proto.CodeBadRequest, "bad request: %v", err)
@@ -212,25 +212,27 @@ func (s *session) resolveSecrets(body json.RawMessage) (any, *proto.Error) {
 	if len(req.Names) == 0 || len(req.Names) > 64 {
 		return nil, proto.Errorf(proto.CodeBadRequest, "name between 1 and 64 secrets")
 	}
-	ctx := context.Background()
 	p := s.plane
 	n, err := p.store.Node(ctx, s.nodeID)
 	if err != nil {
 		return nil, &proto.Error{Code: proto.CodeNotFound, Message: "node revoked"}
 	}
+	all, err := p.store.Secrets(ctx, req.Names...)
+	if err != nil {
+		p.log.Error("reading secrets", "err", err)
+		return nil, proto.Errorf(proto.CodeInternal, "reading secrets failed")
+	}
+	vault := make(map[string]store.Secret, len(all))
+	for _, sec := range all {
+		vault[sec.Name] = sec
+	}
 	res := gateway.SecretsResponse{Values: map[string]string{}}
 	for _, name := range req.Names {
-		sec, err := p.store.Secret(ctx, name)
-		if err == nil && !inScope(sec.Scope, n) {
-			err = store.ErrNotFound
-		}
-		if errors.Is(err, store.ErrNotFound) {
+		sec, ok := vault[name]
+		if !ok || !inScope(sec.Scope, n) {
 			p.log.Warn("secret refused", "node", s.nodeID, "name", name)
 			return nil, proto.Errorf(proto.CodeNotFound,
 				"secret %q is not available on this node; fleet_secrets_list shows the ones that are", name)
-		} else if err != nil {
-			p.log.Error("reading secret", "name", name, "err", err)
-			return nil, proto.Errorf(proto.CodeInternal, "reading secret %q failed", name)
 		}
 		v, err := p.open(sec)
 		if err != nil {
@@ -263,35 +265,45 @@ func (p *Plane) secretsChanged() {
 	p.redact.mu.Unlock()
 }
 
-func (p *Plane) secretValues(ctx context.Context) []secretValue {
+func (p *Plane) secretValues(ctx context.Context) ([]secretValue, error) {
 	p.redact.mu.Lock()
 	defer p.redact.mu.Unlock()
 	if p.redact.loaded {
-		return p.redact.values
+		return p.redact.values, nil
 	}
 	list, err := p.store.Secrets(context.WithoutCancel(ctx))
 	if err != nil {
 		p.log.Error("loading secrets for redaction", "err", err)
-		return nil // retry next time
+		return nil, err // retry next time
 	}
 	var vals []secretValue
 	for _, s := range list {
 		v, err := p.open(s)
 		if err != nil {
+			// A value already handed to a node could show up unredacted:
+			// withhold output until the vault reads cleanly.
 			p.log.Error("opening secret for redaction", "name", s.Name, "err", err)
-			continue
+			return nil, err
 		}
 		vals = append(vals, secretValue{s.Name, v})
 	}
 	sort.Slice(vals, func(a, b int) bool { return len(vals[a].value) > len(vals[b].value) })
 	p.redact.values, p.redact.loaded = vals, true
-	return vals
+	return vals, nil
 }
 
 // scrub replaces every known secret value in b. It returns b itself when
-// there is nothing to replace.
+// there is nothing to replace, and withholds b whole when any value cannot
+// be loaded.
 func (p *Plane) scrub(ctx context.Context, b []byte) []byte {
-	for _, s := range p.secretValues(ctx) {
+	if len(b) == 0 {
+		return b
+	}
+	vals, err := p.secretValues(ctx)
+	if err != nil {
+		return []byte("[withheld: the secrets vault could not be read to redact this]")
+	}
+	for _, s := range vals {
 		if bytes.Contains(b, s.value) {
 			b = bytes.ReplaceAll(b, s.value, []byte("[redacted "+tools.SecretScheme+s.name+"]"))
 		}
@@ -300,9 +312,6 @@ func (p *Plane) scrub(ctx context.Context, b []byte) []byte {
 }
 
 func (p *Plane) scrubString(ctx context.Context, s string) string {
-	if s == "" {
-		return s
-	}
 	return string(p.scrub(ctx, []byte(s)))
 }
 
@@ -310,14 +319,12 @@ func (p *Plane) scrubString(ctx context.Context, s string) string {
 
 const descSecretsList = `List the secrets (names only) a node may use. Values are never shown. Pass one to a command through its environment as a reference, e.g. env {"PGPASSWORD": "secret://prod-db"} on fleet_exec, fleet_exec_many or fleet_shell: the node fills in the value when the command starts, and the value is redacted from any output. Without node, lists every secret and which nodes may use it. The user adds secrets with 'fleet plane secret set'.`
 
-const schemaSecretsList = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID (omit for every secret)"}
-},"additionalProperties":false}`
+type secretsListArgs struct {
+	Node string `json:"node" desc:"Node hostname or ID (omit for every secret)"`
+}
 
 func (p *Plane) toolSecretsList(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node string `json:"node"`
-	}
+	var req secretsListArgs
 	if err := decode(args, &req); err != nil {
 		return nil, err
 	}

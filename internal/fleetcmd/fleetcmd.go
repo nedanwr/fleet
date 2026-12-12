@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/nedanwr/fleet/internal/release"
 )
 
 // Role is a part of Fleet that has its own binary.
@@ -42,10 +44,7 @@ func (r Role) Other() Role {
 // Binary is the role's executable name: fleet-node, or fleet-node.exe on
 // Windows.
 func (r Role) Binary() string {
-	if runtime.GOOS == "windows" {
-		return "fleet-" + string(r) + ".exe"
-	}
-	return "fleet-" + string(r)
+	return release.Exe("fleet-"+string(r), runtime.GOOS)
 }
 
 // Command is how users type the role: "fleet node".
@@ -64,6 +63,12 @@ func main(self Role, asFleet bool, args []string, run func([]string) int,
 		case self:
 			return run(args[1:])
 		case self.Other():
+			// Updating other nodes goes through the plane, so the plane
+			// binary runs it itself, even where no node binary is installed.
+			if self == Plane && len(args) > 1 && args[1] == "update" &&
+				(UpdatesNodes(args[2:]) || wantsHelp(args[2:]) && !installed(Node)) {
+				return run(append([]string{NodeUpdateCommand}, args[2:]...))
+			}
 			return fwd(self.Other(), args[1:], stderr)
 		}
 	}
@@ -115,6 +120,101 @@ Usage:
 
 Run 'fleet node help' or 'fleet plane help' for their commands.
 `, installed(Node), installed(Plane))
+}
+
+// NodeUpdateCommand is the hidden fleet-plane command behind
+// 'fleet node update <node>... | --all'. Updating other machines goes
+// through the running plane, so it runs in fleet-plane whichever binary the
+// user typed it on; 'fleet node update --binary <file>' stays in fleet-node,
+// installing a binary on this machine.
+const NodeUpdateCommand = "__update-nodes"
+
+// UpdatesNodes reports whether 'fleet node update args' names nodes to
+// update through the plane (node IDs or hostnames, or --all) rather than a
+// binary to install on this node (--binary, or a path: an argument with a
+// path separator, or naming an existing file). It reads every argument, so
+// a list that mixes the two, such as 'web-1 --binary ./fleet-node', is left
+// to the local updater, which rejects it before anything is updated.
+func UpdatesNodes(args []string) bool {
+	remote, local := false, false
+	positional := func(a string) {
+		if looksLikePath(a) {
+			local = true
+		} else {
+			remote = true
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			for _, a := range args[i+1:] {
+				positional(a)
+			}
+			break
+		}
+		if len(a) > 1 && a[0] == '-' {
+			name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+			switch name {
+			case "all":
+				remote = true
+			case "allow-unsigned":
+				local = true
+			case "binary", "release", "socket":
+				local = true
+				if !hasValue {
+					i++ // its value
+				}
+			case "state":
+				if !hasValue {
+					i++
+				}
+			}
+			continue
+		}
+		positional(a)
+	}
+	return remote && !local
+}
+
+func looksLikePath(a string) bool {
+	if strings.ContainsAny(a, `/\`) {
+		return true
+	}
+	fi, err := os.Stat(a)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "-h", "-help", "--help":
+			return true
+		}
+	}
+	return false
+}
+
+// UpdateNodes runs 'fleet node update <node>... | --all' for the node
+// binary, by handing it to fleet-plane, and returns the exit code.
+func UpdateNodes(args []string) int {
+	path, err := find(Plane)
+	if err != nil {
+		fmt.Fprint(os.Stderr, "fleet: updating nodes goes through the plane, and fleet-plane is not installed on this machine.\n"+
+			"Run 'fleet node update <node>... | --all' on the plane's machine, or use the dashboard's machine pages.\n"+
+			"To install a node binary on this machine instead, pass it with --binary <file>.\n")
+		return 1
+	}
+	code, err := Exec(path, append([]string{NodeUpdateCommand}, args...))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fleet: running %s: %v\n", path, err)
+		return 1
+	}
+	return code
+}
+
+func installed(r Role) bool {
+	_, err := find(r)
+	return err == nil
 }
 
 // otherVersion is the version line of role's binary, or "" if it is not
@@ -190,7 +290,7 @@ func forward(r Role, args []string, stderr io.Writer) int {
 			r.Command(), r.Binary(), selfName(), installHint(r))
 		return 1
 	}
-	code, err := execRole(path, args)
+	code, err := Exec(path, args)
 	if err != nil {
 		fmt.Fprintf(stderr, "fleet: running %s: %v\n", path, err)
 		return 1

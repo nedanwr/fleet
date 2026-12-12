@@ -7,7 +7,8 @@ import { AuditPage } from "./pages/audit/AuditPage.ts"
 import { ConnectPage } from "./pages/connect/ConnectPage.ts"
 import { MachinePage } from "./pages/machines/MachinePage.ts"
 import { MachinesPage } from "./pages/MachinesPage.ts"
-import { GetPlane } from "./queries/GetPlane.ts"
+import { PlanePage } from "./pages/plane/PlanePage.ts"
+import { GetPlane, GetPlaneUpdate } from "./queries.ts"
 import { AppRoute } from "./routes.ts"
 import { FleetApi } from "./services/FleetApi.ts"
 
@@ -16,7 +17,7 @@ export const AppMessage = UiSchema.TaggedEnum({
   ClickedBackToMachines: {}
 })
 
-type Section = "machines" | "add" | "audit" | "connect" | null
+type Section = "machines" | "add" | "audit" | "connect" | "plane" | null
 
 const sectionOf = (route: AppRoute): Section =>
   AppRoute.match(route, {
@@ -25,6 +26,7 @@ const sectionOf = (route: AppRoute): Section =>
     Add: () => "add" as const,
     Audit: () => "audit" as const,
     Connect: () => "connect" as const,
+    Plane: () => "plane" as const,
     NotFound: () => null
   })
 
@@ -32,7 +34,8 @@ const nav: ReadonlyArray<{ section: Section; label: string; href: string }> = [
   { section: "machines", label: "Machines", href: AppRoute.print(AppRoute.Machines()) },
   { section: "add", label: "Add machine", href: AppRoute.print(AppRoute.Add()) },
   { section: "audit", label: "Audit log", href: AppRoute.print(AppRoute.Audit()) },
-  { section: "connect", label: "Connect agent", href: AppRoute.print(AppRoute.Connect()) }
+  { section: "connect", label: "Connect agent", href: AppRoute.print(AppRoute.Connect()) },
+  { section: "plane", label: "Plane", href: AppRoute.print(AppRoute.Plane()) }
 ]
 
 export const AppNoDeps = Html.component({
@@ -40,7 +43,10 @@ export const AppNoDeps = Html.component({
   props: Schema.Struct({ route: AppRoute }),
   model: Schema.Struct({ route: AppRoute }),
   message: AppMessage,
-  queries: { plane: { query: GetPlane, args: () => ({}) } }
+  queries: {
+    plane: { query: GetPlane, args: () => ({}) },
+    update: { query: GetPlaneUpdate, args: () => ({}) }
+  }
 }).make({
   init: ($) => ({ route: $.props.route }),
   update: {
@@ -54,6 +60,7 @@ export const AppNoDeps = Html.component({
   view: (h, { route }) => {
     const current = sectionOf(route)
     const plane = AsyncResult.isSuccess(h.queries.plane) ? h.queries.plane.value : undefined
+    const updateAvailable = AsyncResult.isSuccess(h.queries.update) && h.queries.update.value.available
     return h.div.class("shell").children(
       h.nav.class("sidebar").attr("aria-label", "Main").children(
         h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("brand").children(
@@ -73,7 +80,9 @@ export const AppNoDeps = Html.component({
             ? null
             : [
               h.span.class("plane-host").children(plane.url?.replace(/^https?:\/\//, "") ?? plane.id),
-              h.span(`Plane ${plane.version}`)
+              h.span(`Plane ${plane.version}`),
+              updateAvailable && current !== "plane" &&
+              h.a.attr("href", AppRoute.print(AppRoute.Plane())).children("Update available")
             ]
         )
       ),
@@ -84,6 +93,7 @@ export const AppNoDeps = Html.component({
           Add: (r) => AddMachinePage(h, { key: AppRoute.printPath(r) }),
           Audit: (r) => AuditPage(h, { key: AppRoute.printPath(r) }),
           Connect: (r) => ConnectPage(h, { key: AppRoute.printPath(r) }),
+          Plane: (r) => PlanePage(h, { key: AppRoute.printPath(r) }),
           NotFound: () =>
             h.div.class("page").children(
               h.h1("Page not found"),
@@ -97,5 +107,5 @@ export const AppNoDeps = Html.component({
 })
 
 export const App = AppNoDeps.pipe(
-  Component.provide(GetPlane.layer.pipe(Layer.provide(FleetApi.layerHttp)))
+  Component.provide(Layer.mergeAll(GetPlane.layer, GetPlaneUpdate.layer).pipe(Layer.provide(FleetApi.layerHttp)))
 )

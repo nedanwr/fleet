@@ -25,11 +25,12 @@ You need:
 
 ## 1. Install the plane
 
-Download `fleet-plane` for this machine from the newest release at <https://github.com/nedanwr/fleet/releases> (pre-releases included; assets are named `fleet-plane_<os>_<arch>`, for example `fleet-plane_darwin_arm64`). Verify it against the release's `SHA256SUMS`, then put it on `PATH`:
+Download `fleet-plane` for this machine from the newest release that has it at <https://github.com/nedanwr/fleet/releases> (pre-releases included; assets are named `fleet-plane_<os>_<arch>`, for example `fleet-plane_darwin_arm64`; some releases carry only node binaries). Verify it against the release's `SHA256SUMS`, then put it on `PATH`:
 
 ```sh
 os=$(uname -s | tr A-Z a-z); arch=$(uname -m); [ "$arch" = x86_64 ] && arch=amd64; [ "$arch" = aarch64 ] && arch=arm64
-ver=$(curl -fsSL https://api.github.com/repos/nedanwr/fleet/releases | grep -m1 '"tag_name"' | cut -d'"' -f4)
+ver=$(curl -fsSL https://api.github.com/repos/nedanwr/fleet/releases | tr ',' '\n' |
+  awk -F'"' -v a="fleet-plane_${os}_${arch}" '/"tag_name"/ { t = $4 } /"name"/ && $4 == a { print t; exit }')
 base=https://github.com/nedanwr/fleet/releases/download/$ver
 curl -fsSLO "$base/fleet-plane_${os}_${arch}" && curl -fsSLO "$base/SHA256SUMS"
 grep " fleet-plane_${os}_${arch}\$" SHA256SUMS | shasum -a 256 -c -
@@ -43,15 +44,21 @@ To build from source instead (Go and pnpm needed): `make web build`, then use `b
 
 ## 2. Start the plane **(user, once)**
 
-The plane must keep running, so start it somewhere it survives your session (a terminal tab the user keeps open, `tmux`, or a user service). It joins the tailnet as `fleet`:
+The plane must keep running, so install it as a background service. It runs as the current user, starts at login (or boot), restarts if it exits, and joins the tailnet as `fleet`:
 
 ```sh
-fleet plane serve
+fleet plane service install
 ```
 
-On first start it logs a Tailscale login URL (`To start this tsnet server, … go to: https://login.tailscale.com/…`). **Ask the user to open it** and approve the device. Alternatively the user can create an auth key in the Tailscale admin console and start it with `TS_AUTHKEY=tskey-… fleet plane serve`.
+On Windows, run it from an elevated PowerShell. It takes the same flags as `fleet plane serve` (for example `--node-binaries <dir>` or `--https`). Running it again restarts the service on the current binary, keeping its flags unless you pass new ones. If the user installed with the install script, the service may already be running: check `fleet plane service status` first.
 
-**Check:** the log reaches `plane ready` and `dashboard ready`; `fleet plane nodes` lists this machine (the plane adds it as a node automatically). The dashboard is at <http://localhost:7700>.
+On first start the plane needs a Tailscale login. Run without a terminal (as you do), `service install` prints the login URL (`https://login.tailscale.com/…`) and returns. **Ask the user to open it** and approve the device, then run `fleet plane service status` until it says the plane is answering; it shows the URL again while the login is pending. Alternatively the user can create an auth key in the Tailscale admin console and run `TS_AUTHKEY=tskey-… fleet plane serve` once in the foreground to log in, stop it, then install the service.
+
+- On Linux, if `service install` prints a note about `loginctl enable-linger`, relay it: without it the plane stops when the user logs out.
+- On macOS over SSH only (no desktop login), a per-user service cannot be loaded; use `fleet plane serve` in `tmux` instead.
+- If you cannot install a service at all, run `fleet plane serve` somewhere it survives your session (a terminal tab the user keeps open, or `tmux`).
+
+**Check:** `fleet plane service status` says `running` and `answering` (or, in the foreground, the log reaches `plane ready` and `dashboard ready`); `fleet plane nodes` lists this machine (the plane adds it as a node automatically). The dashboard is at <http://localhost:7700>.
 
 ## 3. Connect yourself
 
@@ -103,15 +110,25 @@ You do not change these yourself; tell the user they exist and where:
 - **Elevation**, per machine (dashboard, or `fleet plane elevation <machine> always|approve|off`): whether commands you run with `elevate: true` (or `sudo …`) run as root. `always` is the default; `approve` makes each one wait for an admin on that machine (`fleet node approvals`); `off` refuses them.
 - **Secrets** (`fleet plane secret set <name> --node <machine>`, value read from stdin): you pass them as `env: {"NAME": "secret://<name>"}` and never see the value. Ask the user to set them; never ask them to paste a secret to you.
 
-## 6. Keep nodes up to date
+## 6. Keep Fleet up to date
 
-When the dashboard shows **update available** on a machine (or `fleet plane nodes` shows it), the user can update it from its page, or:
+Update the plane first. The dashboard's **Plane** page says when a newer release is out and updates and restarts the plane with one button; or run:
 
 ```sh
-fleet plane update --all
+fleet plane update
 ```
 
-Nodes restart on the new binary and reconnect by themselves. A node only installs a binary signed by the Fleet release key, unless its elevation setting is `always` (the plane could already run anything as root there). To update the plane itself, replace the `fleet-plane` binary and restart `fleet plane serve`; then update the nodes.
+It checks the release's signature, replaces the plane's binary and restarts the plane in place (the background service keeps its flags). `fleet plane update --check` only reports whether a release is out.
+
+Then nodes: when the dashboard shows **update available** on machines (or `fleet plane nodes` does), the user can press **Update all** on the Machines page, update one from its page, or run, where the plane runs:
+
+```sh
+fleet node update --all          # or name nodes
+```
+
+Nodes restart on the new binary and reconnect by themselves. A node only installs a binary signed by the Fleet release key, unless its elevation setting is `always` (the plane could already run anything as root there).
+
+Node fixes can ship without a plane update, so nodes may be offered (and run) a newer version than the plane; the dashboard says **update to vX** and marks such nodes **newer than plane**, which is fine. The plane's own machine is the exception: its node runs inside the plane and updates only with `fleet plane update`.
 
 ## Using Fleet well
 
@@ -126,9 +143,11 @@ Nodes restart on the new binary and reconnect by themselves. A node only install
 | Symptom | Check |
 | --- | --- |
 | `fleet: command not found`, or `fleet plane …` says the plane is not installed | `fleet` is a link beside the binary: `ln -s fleet-plane fleet` in the directory holding `fleet-plane`. A node machine has only `fleet node`; nodes installed before `fleet` existed get the link when they next update. |
-| `fleet plane nodes`: "connection refused" or no socket | The plane is not running; start `fleet plane serve` (step 2). |
+| `fleet plane nodes`: "connection refused" or no socket | The plane is not running; check `fleet plane service status` and its log, or start it (step 2). |
 | The plane never gets past `joining tailnet` | The Tailscale login URL in its log has not been approved, or `TS_AUTHKEY` is invalid. |
 | Installer fails at "Checking Tailscale" | On that machine, run `tailscale up` (user), then rerun the installer. |
 | Machine offline in `fleet_machines` | On it: `fleet node status`. If the service is stopped, `sudo fleet node service install`. |
 | `fleet_exec` with `elevate: true` is refused | The machine's elevation setting is `off`, or `approve` and nobody approved it in time (`fleet node approvals` on that machine). |
 | Update refused: "not from a signed release" | The plane serves a development build. Use release binaries, or set that machine's elevation to `always`. |
+| `fleet plane update`: "development build without the release key" | This plane cannot check signatures. Reinstall it with the install script, or pass `--allow-unsigned` (or `--binary <file> --allow-unsigned` for a local build). |
+| `fleet node update <node>` says fleet-plane is not installed | Node updates go through the plane: run it on the plane's machine, or use the dashboard. `--binary <file>` installs a binary on this node instead. |

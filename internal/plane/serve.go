@@ -18,6 +18,7 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/tsnet"
 
+	"github.com/nedanwr/fleet/internal/install"
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/store"
 )
@@ -39,9 +40,17 @@ type ServeOptions struct {
 	UI     fs.FS
 	// LocalNode runs a node for this machine inside the plane.
 	LocalNode bool
-	// NodeBinaries are directories holding node binaries for installers;
-	// DefaultBinaryDirs if empty.
+	// NodeBinaries are directories holding node binaries for installers
+	// and node updates, used before any release; see Binaries.
 	NodeBinaries []string
+	// NodeRelease is which node release to hand out: latest (default),
+	// own, or a version to pin. See NodeReleaseLatest.
+	NodeRelease string
+	// Executable is the plane's binary (absolute, symlinks resolved), which
+	// the dashboard's plane update replaces. Serve then shuts down and
+	// returns ErrRestart, and the caller starts the binary again. Empty
+	// disables updating and restarting from the dashboard.
+	Executable string
 }
 
 // Files inside the state directory.
@@ -71,6 +80,9 @@ func Serve(ctx context.Context, o ServeOptions) error {
 	}
 	if o.Hostname == "" {
 		o.Hostname = "fleet"
+	}
+	if err := CheckNodeRelease(o.NodeRelease); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(o.StateDir, 0o700); err != nil {
 		return err
@@ -123,14 +135,31 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		url = "https://" + dnsName
 	}
 
-	bins := o.NodeBinaries
-	if len(bins) == 0 {
-		bins = DefaultBinaryDirs(o.StateDir)
+	bins := Binaries{Dirs: o.NodeBinaries, Cache: filepath.Join(o.StateDir, "bin")}
+	if len(bins.Dirs) == 0 {
+		bins.Defaults = DefaultBinaryDirs(o.StateDir)
+	}
+	restartc := make(chan struct{}, 1)
+	var restart func()
+	if o.Executable != "" {
+		// Copies of the binary an update moved aside (Windows) and nothing
+		// runs any more.
+		install.RemoveAside(o.Executable)
+		restart = func() {
+			select {
+			case restartc <- struct{}{}:
+			default:
+			}
+		}
 	}
 	p := New(Config{Store: st, Key: key, Identity: TailscaleIdentity{lc}, Logger: log, URL: url,
 		OutputLimit: o.OutputLimit, OutputRetention: o.OutputRetention, VaultKey: vaultKey,
-		Binaries: Binaries{Dirs: bins, Cache: filepath.Join(o.StateDir, "bin")}, Devices: tailnetDevices(lc)})
+		Binaries: bins, NodeRelease: o.NodeRelease, Devices: tailnetDevices(lc),
+		Executable: o.Executable, Restart: restart})
 	defer p.Close()
+	// Find the node release to hand out now, rather than on the first
+	// dashboard visit or node update.
+	go p.nodeReleaseStatus(ctx, false)
 
 	listeners := map[string]net.Listener{}
 	if ln, err := ts.Listen("tcp", ":80"); err != nil {
@@ -183,7 +212,10 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		serve("dashboard", ln, p.UIHandler(o.UI))
 	}
 	if o.LocalNode {
-		if err := p.StartLocalNode(ctx, filepath.Join(o.StateDir, "local-node")); err != nil {
+		// Stopped when Serve returns, even for a restart, where ctx lives on.
+		lctx, lcancel := context.WithCancel(ctx)
+		defer lcancel()
+		if err := p.StartLocalNode(lctx, filepath.Join(o.StateDir, "local-node")); err != nil {
 			log.Warn("local node not started", "err", err)
 		}
 	}
@@ -196,6 +228,8 @@ func Serve(ctx context.Context, o ServeOptions) error {
 	select {
 	case <-ctx.Done():
 	case err = <-errc:
+	case <-restartc:
+		err = ErrRestart
 	}
 	log.Info("shutting down")
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

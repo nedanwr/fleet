@@ -27,21 +27,18 @@ type session struct {
 	peer     Peer
 	since    time.Time
 	software string
-	done     chan struct{} // closed when serve returns
-	ids      *proto.IDs
+	// hello is the node's hello: its protocol range and the features it
+	// advertises (proto.Feature*); proto is the negotiated version.
+	hello proto.Hello
+	proto uint16
+	done  chan struct{} // closed when serve returns
+	ids   *proto.IDs
 
-	mu      sync.Mutex
-	why     string // why the session ended, if the plane ended it
-	closed  bool
-	pending map[uint64]*pcall
-}
+	pending proto.Pending // calls the plane opened on the node
 
-// pcall is a call the plane opened on the node. The read loop is the only
-// sender on ch and closes it when the session ends; gone is closed when the
-// caller stops listening.
-type pcall struct {
-	ch   chan *proto.Frame
-	gone chan struct{}
+	mu     sync.Mutex
+	why    string // why the session ended, if the plane ended it
+	closed bool
 }
 
 // close ends the session from the plane side. It does not wait; receive from
@@ -74,8 +71,22 @@ func (s *session) setReason(err error) {
 func (s *session) serve() {
 	defer close(s.done)
 	defer s.plane.unregister(s)
-	defer s.failPending()
 	defer s.conn.CloseNow() //nolint:errcheck
+	// Secret lookups hit the database, so they run off the reader, 4 at a
+	// time with up to 64 waiting their turn, and stop when the session ends.
+	sctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	// Before waiting for lookups, which may be stuck in the database.
+	defer func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		s.pending.Close(&proto.Error{Code: proto.CodeUnavailable, Retryable: true,
+			Message: fmt.Sprintf("node %s disconnected during the call", s.nodeID)})
+	}()
+	defer cancel()
+	sem, queued := make(chan struct{}, 4), make(chan struct{}, 64)
 
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), gateway.IdleTimeout)
@@ -94,9 +105,30 @@ func (s *session) serve() {
 		case proto.KindPing:
 			s.send(&proto.Frame{Header: proto.Header{Kind: proto.KindPong, ID: f.ID}})
 		case proto.KindRequest:
-			s.handle(f)
+			if f.Method != gateway.MethodSecrets {
+				s.handle(sctx, f)
+				break
+			}
+			select {
+			case queued <- struct{}{}:
+			default:
+				s.send(proto.Fail(f.ID, proto.Errorf(proto.CodeUnavailable, "too many secret lookups waiting")))
+				continue
+			}
+			wg.Go(func() {
+				defer func() { <-queued }()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+					s.handle(sctx, f)
+				case <-sctx.Done():
+				}
+			})
 		case proto.KindResponse, proto.KindError, proto.KindStream:
-			s.deliver(f)
+			// A caller that stops reading has its call aborted alone.
+			if proto.OpenedBy(f.ID) == proto.RolePlane && !s.pending.Deliver(f, gateway.StallTimeout) {
+				go s.send(&proto.Frame{Header: proto.Header{Kind: proto.KindCancel, ID: f.ID}})
+			}
 		case proto.KindPong, proto.KindCancel:
 			// The node opens no long calls the plane could cancel.
 		default:
@@ -114,34 +146,31 @@ func (s *session) send(f *proto.Frame) {
 	}
 }
 
-func (s *session) handle(f *proto.Frame) {
+func (s *session) handle(ctx context.Context, f *proto.Frame) {
 	var (
 		result any
-		perr   *proto.Error
+		err    error
 	)
 	switch f.Method {
 	case gateway.MethodProfile:
-		perr = s.setProfile(f.Body)
+		err = s.setProfile(f.Body)
 	case gateway.MethodRotateKey:
-		perr = s.rotateKey(f.Body)
+		err = s.rotateKey(f.Body)
 	case gateway.MethodSecrets:
-		result, perr = s.resolveSecrets(f.Body)
+		result, err = s.resolveSecrets(ctx, f.Body)
 	default:
-		perr = proto.Errorf(proto.CodeUnsupported, "unknown method %q", f.Method)
+		err = proto.Errorf(proto.CodeUnsupported, "unknown method %q", f.Method)
 	}
-	if perr != nil {
-		s.send(proto.Fail(f.ID, perr))
-		return
-	}
-	res, err := proto.Response(f.ID, result)
-	if err != nil {
-		s.send(proto.Fail(f.ID, proto.Errorf(proto.CodeInternal, "%v", err)))
-		return
+	res := proto.Reply(f.ID, result, err)
+	if len(res.Body) > proto.MaxBody {
+		// Too big for one frame; fail the call rather than drop the reply.
+		res = proto.Fail(f.ID, proto.Errorf(proto.CodeInternal, "%s result is %d bytes, over the %d-byte limit; split the request",
+			f.Method, len(res.Body), proto.MaxBody))
 	}
 	s.send(res)
 }
 
-func (s *session) setProfile(body json.RawMessage) *proto.Error {
+func (s *session) setProfile(body json.RawMessage) error {
 	var prof gateway.Profile
 	if err := json.Unmarshal(body, &prof); err != nil {
 		return proto.Errorf(proto.CodeBadRequest, "bad profile: %v", err)
@@ -158,7 +187,7 @@ func (s *session) setProfile(body json.RawMessage) *proto.Error {
 	return nil
 }
 
-func (s *session) rotateKey(body json.RawMessage) *proto.Error {
+func (s *session) rotateKey(body json.RawMessage) error {
 	var req gateway.RotateKey
 	if err := json.Unmarshal(body, &req); err != nil {
 		return proto.Errorf(proto.CodeBadRequest, "bad request: %v", err)
@@ -188,36 +217,6 @@ func (s *session) rotateKey(body json.RawMessage) *proto.Error {
 	return nil
 }
 
-// deliver routes a frame to the call the plane opened.
-func (s *session) deliver(f *proto.Frame) {
-	if proto.OpenedBy(f.ID) != proto.RolePlane {
-		return
-	}
-	s.mu.Lock()
-	pc := s.pending[f.ID]
-	if pc != nil && f.Kind != proto.KindStream {
-		delete(s.pending, f.ID)
-	}
-	s.mu.Unlock()
-	if pc == nil {
-		return
-	}
-	select {
-	case pc.ch <- f:
-	case <-pc.gone:
-	}
-}
-
-func (s *session) failPending() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
-	for id, pc := range s.pending {
-		close(pc.ch)
-		delete(s.pending, id)
-	}
-}
-
 // StreamFunc receives a call's stream frames in order.
 type StreamFunc func(ch proto.Channel, data []byte)
 
@@ -234,87 +233,77 @@ func (s *session) call(ctx context.Context, method string, params any, input io.
 	if err != nil {
 		return err
 	}
-	pc := &pcall{ch: make(chan *proto.Frame, 64), gone: make(chan struct{})}
+	ictx, stopInput := context.WithCancel(ctx)
+	defer stopInput()
+	// Under s.mu, so a call cannot slip in once close has begun.
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	var w *proto.Waiter
+	if !s.closed {
+		w, _ = s.pending.Open(id, 64, stopInput)
+	}
+	s.mu.Unlock()
+	if w == nil {
 		return nodeOffline(s.nodeID)
 	}
-	s.pending[id] = pc
-	s.mu.Unlock()
-	defer close(pc.gone)
-	forget := func() {
-		s.mu.Lock()
-		delete(s.pending, id)
-		s.mu.Unlock()
+	defer w.Done()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if err := s.conn.Send(ctx, req); err != nil {
-		forget()
+	// Not under ctx: cancelling mid-write would close the whole connection.
+	wctx, wcancel := context.WithTimeout(context.Background(), gateway.IdleTimeout)
+	err = s.conn.Send(wctx, req)
+	wcancel()
+	if err != nil {
 		return err
 	}
 	if input != nil {
-		go s.sendInput(ctx, id, input)
+		go s.sendInput(ictx, id, input)
 	}
 	var big []byte // a result sent on proto.ChannelResult
-	for {
-		select {
-		case <-ctx.Done():
+	f, err := w.Wait(ctx, func(f *proto.Frame) error {
+		if f.Channel != proto.ChannelResult {
+			if stream != nil {
+				stream(f.Channel, f.Payload)
+			}
+		} else if big = append(big, f.Payload...); len(big) > maxResult {
+			return proto.Errorf(proto.CodeInternal, "node result exceeds %d bytes", maxResult)
+		}
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() != nil {
 			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			s.conn.Send(cctx, &proto.Frame{Header: proto.Header{Kind: proto.KindCancel, ID: id}}) //nolint:errcheck
 			cancel()
-			forget()
-			return ctx.Err()
-		case f, ok := <-pc.ch:
-			if !ok {
-				return &proto.Error{Code: proto.CodeUnavailable, Retryable: true,
-					Message: fmt.Sprintf("node %s disconnected during the call", s.nodeID)}
-			}
-			switch f.Kind {
-			case proto.KindStream:
-				if f.Channel == proto.ChannelResult {
-					if len(big)+len(f.Payload) > maxResult {
-						forget()
-						return proto.Errorf(proto.CodeInternal, "node result exceeds %d bytes", maxResult)
-					}
-					big = append(big, f.Payload...)
-				} else if stream != nil {
-					stream(f.Channel, f.Payload)
-				}
-			case proto.KindError:
-				return f.Error
-			default:
-				if result == nil {
-					return nil
-				}
-				body := f.Body
-				if len(body) == 0 {
-					body = big
-				}
-				if len(body) == 0 {
-					return nil
-				}
-				return json.Unmarshal(body, result)
-			}
 		}
+		return err
 	}
+	body := f.Body
+	if len(body) == 0 {
+		body = big
+	}
+	if result == nil || len(body) == 0 {
+		return nil
+	}
+	return json.Unmarshal(body, result)
 }
 
 // maxResult bounds a JSON result sent on proto.ChannelResult.
 const maxResult = 16 << 20
 
+// sendInput streams r to the node until ctx ends. ctx is checked between
+// reads and writes only: cancelling a write midway would close the connection.
 func (s *session) sendInput(ctx context.Context, id uint64, r io.Reader) {
 	buf := make([]byte, inputChunk)
-	var seq uint64
-	for {
+	for seq := uint64(1); ctx.Err() == nil; seq++ {
 		n, err := io.ReadFull(r, buf)
-		eof := err != nil
-		if n > 0 || eof {
-			seq++
-			if serr := s.conn.Send(ctx, proto.Chunk(id, proto.ChannelData, seq, buf[:n], eof)); serr != nil {
-				return
-			}
+		if ctx.Err() != nil {
+			return
 		}
-		if eof {
+		wctx, cancel := context.WithTimeout(context.Background(), gateway.IdleTimeout)
+		serr := s.conn.Send(wctx, proto.Chunk(id, proto.ChannelData, seq, buf[:n], err != nil))
+		cancel()
+		if serr != nil || err != nil {
 			return
 		}
 	}

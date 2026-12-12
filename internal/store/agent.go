@@ -10,15 +10,15 @@ import (
 
 // SetNote replaces a node's FLEET.md.
 func (s *Store) SetNote(ctx context.Context, id, note string) error {
-	return s.updateNode(ctx, `UPDATE nodes SET note = ? WHERE id = ?`, note, id)
+	return s.execOne(ctx, `UPDATE nodes SET note = ? WHERE id = ?`, note, id)
 }
 
 // SetTags replaces a node's tags. Tags must not contain commas.
 func (s *Store) SetTags(ctx context.Context, id string, tags []string) error {
-	return s.updateNode(ctx, `UPDATE nodes SET tags = ? WHERE id = ?`, strings.Join(tags, ","), id)
+	return s.execOne(ctx, `UPDATE nodes SET tags = ? WHERE id = ?`, strings.Join(tags, ","), id)
 }
 
-func (s *Store) updateNode(ctx context.Context, q string, args ...any) error {
+func (s *Store) execOne(ctx context.Context, q string, args ...any) error {
 	res, err := s.db.ExecContext(ctx, q, args...)
 	if err != nil {
 		return err
@@ -210,12 +210,5 @@ func (s *Store) MCPTokens(ctx context.Context) ([]MCPToken, error) {
 
 // DeleteMCPToken revokes a token.
 func (s *Store) DeleteMCPToken(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM mcp_tokens WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	if c, _ := res.RowsAffected(); c == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.execOne(ctx, `DELETE FROM mcp_tokens WHERE id = ?`, id)
 }

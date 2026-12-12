@@ -280,14 +280,7 @@ func (s *Store) Nodes(ctx context.Context) ([]Node, error) {
 
 // DeleteNode removes a node, its key and profile.
 func (s *Store) DeleteNode(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	if c, _ := res.RowsAffected(); c == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.execOne(ctx, `DELETE FROM nodes WHERE id = ?`, id)
 }
 
 // RotateKey replaces a node's public key if it is still oldPub.

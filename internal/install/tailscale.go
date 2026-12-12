@@ -7,6 +7,7 @@ package install
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -213,16 +214,9 @@ func (t *Tailscale) Ensure(ctx context.Context, o EnsureOptions) (TailscaleStatu
 		return st, err
 	}
 	if !st.Running() {
-		return st, fmt.Errorf("Tailscale is %s, not running; run 'tailscale up' and try again", strings.ToLower(cmpOr(st.BackendState, "stopped")))
+		return st, fmt.Errorf("Tailscale is %s, not running; run 'tailscale up' and try again", strings.ToLower(cmp.Or(st.BackendState, "stopped")))
 	}
 	return st, nil
-}
-
-func cmpOr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 // waitForDaemon polls until tailscaled answers, for up to 30 seconds.

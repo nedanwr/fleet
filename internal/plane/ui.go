@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/nedanwr/fleet/internal/version"
 )
@@ -27,11 +28,17 @@ type PlaneInfo struct {
 	MCPURL      string `json:"mcp_url,omitempty"` // for remote agents, with a token
 	Version     string `json:"version"`
 	LocalNodeID string `json:"local_node_id,omitempty"`
+	// Executable is the binary the plane runs, which 'fleet plane update'
+	// replaces.
+	Executable string `json:"executable,omitempty"`
+	// StartedAt is when this plane process started.
+	StartedAt time.Time `json:"started_at"`
 }
 
 // Info describes the plane.
 func (p *Plane) Info() PlaneInfo {
-	info := PlaneInfo{ID: p.id, URL: p.url, Version: version.Version, LocalNodeID: p.LocalNodeID()}
+	info := PlaneInfo{ID: p.id, URL: p.url, Version: version.Version, LocalNodeID: p.LocalNodeID(), Executable: p.exe,
+		StartedAt: p.started}
 	if p.url != "" {
 		info.MCPURL = p.url + MCPPath
 	}
@@ -41,7 +48,7 @@ func (p *Plane) Info() PlaneInfo {
 // UIHandler serves the dashboard: the compiled web app in static, and the
 // admin API it calls. It must only listen on loopback. Requests must name a
 // loopback host (so a DNS-rebinding page cannot reach it), and requests
-// that change anything must carry UIHeader and, if the browser sends an
+// that change anything, or refresh the update check, must carry UIHeader and, if the browser sends an
 // Origin, come from the dashboard's own.
 func (p *Plane) UIHandler(static fs.FS) http.Handler {
 	if static == nil {
@@ -61,7 +68,7 @@ func (p *Plane) UIHandler(static fs.FS) http.Handler {
 		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
 
 		if strings.HasPrefix(r.URL.Path, "/admin/") {
-			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if forgeable(r) {
 				if r.Header.Get(UIHeader) == "" {
 					httpError(w, http.StatusForbidden, "missing "+UIHeader+" header")
 					return
@@ -98,6 +105,16 @@ func (p *Plane) UIHandler(static fs.FS) http.Handler {
 		}
 		files.ServeHTTP(w, r)
 	})
+}
+
+// forgeable reports whether r must prove it came from the dashboard: it
+// changes something, or (a refreshed update check) makes the plane call
+// GitHub, which a cross-site page could otherwise trigger at will.
+func forgeable(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return true
+	}
+	return r.URL.Path == "/admin/plane/update" && r.URL.Query().Has("refresh")
 }
 
 func serveIndex(w http.ResponseWriter, r *http.Request, static fs.FS) {

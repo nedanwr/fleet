@@ -9,17 +9,40 @@ function Install-Fleet {
         default { throw "fleet install: unsupported architecture $env:PROCESSOR_ARCHITECTURE" }
     }
 
-    $version = $env:FLEET_VERSION
-    if (-not $version) {
-        $releases = Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=1"
-        if (-not $releases) { throw "fleet install: no release found at https://github.com/$repo/releases" }
-        $version = @($releases)[0].tag_name
-    }
-
     $dir = $env:FLEET_INSTALL_DIR
     if (-not $dir) { $dir = Join-Path $env:LOCALAPPDATA 'Programs\Fleet' }
     $asset = "fleet-plane_windows_$arch.exe"
+
+    $version = $env:FLEET_VERSION
+    if (-not $version) {
+        # The newest release with this platform's plane: releases may carry
+        # only node binaries. Pre-releases count only with
+        # FLEET_PRERELEASE=1, or while no full release has the plane, so
+        # page through them all before falling back to one.
+        $isPre = { param($r) $r.prerelease -or ($r.tag_name -like '*-*') }
+        $releases = @()
+        $pick = $null
+        for ($page = 1; $page -le 10; $page++) {
+            $resp = Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=100&page=$page"
+            $batch = @($resp | Where-Object { $_ })
+            $releases += @($batch | Where-Object { -not $_.draft -and (@($_.assets | ForEach-Object { $_.name }) -contains $asset) })
+            $pick = $releases | Where-Object { $env:FLEET_PRERELEASE -or -not (& $isPre $_) } | Select-Object -First 1
+            if ($pick -or $batch.Count -lt 100) { break }
+        }
+        if (-not $pick) { $pick = $releases | Select-Object -First 1 }
+        if (-not $pick) { throw "fleet install: no release with $asset found at https://github.com/$repo/releases" }
+        $version = $pick.tag_name
+    }
     $base = "https://github.com/$repo/releases/download/$version"
+
+    # Whether to (re)start the plane as a background service; registering
+    # the task needs an elevated PowerShell.
+    $why = $null
+    if ($env:FLEET_NO_SERVICE) {
+        $why = 'FLEET_NO_SERVICE is set'
+    } elseif (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        $why = 'this PowerShell is not elevated'
+    }
 
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fleet-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -39,7 +62,27 @@ function Install-Fleet {
 
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $bin = Join-Path $dir 'fleet-plane.exe'
-        Move-Item -Force (Join-Path $tmp $asset) $bin
+        # Windows will not replace a running binary: stop the plane's
+        # service first, but only when it is started again below.
+        if (-not $why -and (Test-Path $bin)) {
+            # A missing task writes to stderr, which Windows PowerShell 5.1
+            # turns into a terminating error under 'Stop'.
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            # The service installer names the task per account, by SID.
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            try { & schtasks /End /TN "\Fleet\$sid\fleet-plane" 2>&1 | Out-Null }
+            finally { $ErrorActionPreference = $prevEap }
+            for ($i = 0; $i -lt 20; $i++) {
+                if (-not (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $bin })) { break }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+        try {
+            Move-Item -Force (Join-Path $tmp $asset) $bin
+        } catch {
+            throw "fleet install: could not replace $bin; stop any running 'fleet plane serve' and try again ($_)"
+        }
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
@@ -59,9 +102,25 @@ function Install-Fleet {
 
     Write-Host "Installed $bin"
     & $bin version
+
+    # Run the plane as a background service: installed on a first install,
+    # restarted on the new binary (keeping its flags) on an upgrade.
     Write-Host ""
-    Write-Host "Next, start the plane (it joins your tailnet as 'fleet'):"
-    Write-Host "  fleet plane serve"
+    if (-not $why) {
+        Write-Host "Starting the plane in the background (it joins your tailnet as 'fleet')."
+        & $bin service install
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host ""
+            Write-Host "Open http://localhost:7700 to add machines and connect your agent."
+        } else {
+            Write-Host ""
+            Write-Host "The plane is not running yet; see above, and check it with 'fleet plane service status'."
+        }
+        return
+    }
+    Write-Host "Not starting the plane: $why. Start it with:"
+    Write-Host "  fleet plane service install    # in an elevated PowerShell; in the background, at logon or boot"
+    Write-Host "  fleet plane serve              # or in this window"
     Write-Host "then open http://localhost:7700 to add machines and connect your agent."
 }
 

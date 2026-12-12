@@ -45,11 +45,8 @@ func (p *Plane) AdminHandler() http.Handler {
 		var req struct {
 			TTL string `json:"ttl"`
 		}
-		if r.ContentLength != 0 {
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				httpError(w, http.StatusBadRequest, "bad request body")
-				return
-			}
+		if r.ContentLength != 0 && !decodeBody(w, r, 1024, &req) {
+			return
 		}
 		var ttl time.Duration
 		if req.TTL != "" {
@@ -76,18 +73,46 @@ func (p *Plane) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/plane", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, p.Info())
 	})
-	mux.HandleFunc("GET /admin/devices", func(w http.ResponseWriter, r *http.Request) {
-		list, err := p.Devices(r.Context())
+	mux.HandleFunc("GET /admin/plane/update", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, p.CheckPlaneUpdate(r.Context(), r.URL.Query().Get("refresh") != ""))
+	})
+	mux.HandleFunc("POST /admin/plane/update", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Version string `json:"version"`
+		}
+		if r.ContentLength != 0 {
+			// One object and nothing after it: `{}x` must not pass as an
+			// empty version, which would install the latest release.
+			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+			if err := dec.Decode(&req); err != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+				httpError(w, http.StatusBadRequest, "bad request body")
+				return
+			}
+		}
+		res, err := p.UpdatePlane(r.Context(), req.Version)
 		if err != nil {
-			httpError(w, http.StatusInternalServerError, err.Error())
+			httpError(w, protoStatus(err), protoMessage(err))
 			return
 		}
-		writeJSON(w, http.StatusOK, list)
+		writeJSON(w, http.StatusOK, res)
+		if res.Restarting {
+			p.RestartPlane() //nolint:errcheck // UpdatePlane checked it can
+		}
+	})
+	mux.HandleFunc("POST /admin/plane/restart", func(w http.ResponseWriter, r *http.Request) {
+		if err := p.RestartPlane(); err != nil {
+			httpError(w, protoStatus(err), protoMessage(err))
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]bool{"restarting": true})
+	})
+	mux.HandleFunc("GET /admin/devices", func(w http.ResponseWriter, r *http.Request) {
+		list, err := p.Devices(r.Context())
+		respond(w, list, err)
 	})
 	mux.HandleFunc("POST /admin/installs", func(w http.ResponseWriter, r *http.Request) {
 		var req InstallRequest
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
-			httpError(w, http.StatusBadRequest, "bad request body")
+		if !decodeBody(w, r, 4096, &req) {
 			return
 		}
 		job, err := p.StartInstall(req)
@@ -110,18 +135,13 @@ func (p *Plane) AdminHandler() http.Handler {
 	})
 	mux.HandleFunc("GET /admin/nodes", func(w http.ResponseWriter, r *http.Request) {
 		nodes, err := p.Nodes(r.Context())
-		if err != nil {
-			httpError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, nodes)
+		respond(w, nodes, err)
 	})
 	mux.HandleFunc("PUT /admin/nodes/{id}/note", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Note string `json:"note"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxNote+1024)).Decode(&req); err != nil {
-			httpError(w, http.StatusBadRequest, "bad request body")
+		if !decodeBody(w, r, maxNote+1024, &req) {
 			return
 		}
 		if len(req.Note) > maxNote {
@@ -134,8 +154,7 @@ func (p *Plane) AdminHandler() http.Handler {
 		var req struct {
 			Tags []string `json:"tags"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			httpError(w, http.StatusBadRequest, "bad request body")
+		if !decodeBody(w, r, 4096, &req) {
 			return
 		}
 		tags, err := normalizeTags(req.Tags)
@@ -149,20 +168,14 @@ func (p *Plane) AdminHandler() http.Handler {
 		var req struct {
 			Elevation string `json:"elevation"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
-			httpError(w, http.StatusBadRequest, "bad request body")
+		if !decodeBody(w, r, 1024, &req) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), elevationTimeout)
 		defer cancel()
 		res, err := p.SetElevation(ctx, r.PathValue("id"), req.Elevation)
 		if err != nil {
-			msg := err.Error()
-			var pe *proto.Error
-			if errors.As(err, &pe) {
-				msg = pe.Message
-			}
-			httpError(w, protoStatus(err), msg)
+			httpError(w, protoStatus(err), protoMessage(err))
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
@@ -170,12 +183,7 @@ func (p *Plane) AdminHandler() http.Handler {
 	mux.HandleFunc("POST /admin/nodes/{id}/update", func(w http.ResponseWriter, r *http.Request) {
 		res, err := p.UpdateNode(r.Context(), r.PathValue("id"))
 		if err != nil {
-			msg := err.Error()
-			var pe *proto.Error
-			if errors.As(err, &pe) {
-				msg = pe.Message
-			}
-			httpError(w, protoStatus(err), msg)
+			httpError(w, protoStatus(err), protoMessage(err))
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
@@ -193,60 +201,36 @@ func (p *Plane) AdminHandler() http.Handler {
 		q.Limit, _ = strconv.Atoi(r.URL.Query().Get("limit"))
 		q.Before, _ = strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
 		entries, err := p.store.Audit(r.Context(), q)
-		if err != nil {
-			httpError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, entries)
+		respond(w, entries, err)
 	})
 	mux.HandleFunc("POST /admin/mcp-tokens", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Name string `json:"name"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
 			httpError(w, http.StatusBadRequest, "a token needs a name")
 			return
 		}
 		res, err := p.IssueMCPToken(r.Context(), strings.TrimSpace(req.Name))
-		if err != nil {
-			httpError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, res)
+		respond(w, res, err)
 	})
 	mux.HandleFunc("GET /admin/mcp-tokens", func(w http.ResponseWriter, r *http.Request) {
 		list, err := p.store.MCPTokens(r.Context())
-		if err != nil {
-			httpError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, list)
+		respond(w, list, err)
 	})
 	mux.HandleFunc("DELETE /admin/mcp-tokens/{id}", func(w http.ResponseWriter, r *http.Request) {
-		switch err := p.store.DeleteMCPToken(r.Context(), r.PathValue("id")); {
-		case errors.Is(err, store.ErrNotFound):
-			httpError(w, http.StatusNotFound, "no such token")
-		case err != nil:
-			httpError(w, http.StatusInternalServerError, err.Error())
-		default:
-			w.WriteHeader(http.StatusNoContent)
-		}
+		deleted(w, p.store.DeleteMCPToken(r.Context(), r.PathValue("id")), "no such token")
 	})
 	mux.HandleFunc("GET /admin/secrets", func(w http.ResponseWriter, r *http.Request) {
 		list, err := p.Secrets(r.Context())
-		if err != nil {
-			httpError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, list)
+		respond(w, list, err)
 	})
 	mux.HandleFunc("PUT /admin/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Value string   `json:"value"`
 			Scope []string `json:"scope"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*maxSecretValue)).Decode(&req); err != nil {
-			httpError(w, http.StatusBadRequest, "bad request body")
+		if !decodeBody(w, r, 2*maxSecretValue, &req) {
 			return
 		}
 		if err := p.SetSecret(r.Context(), r.PathValue("name"), []byte(req.Value), req.Scope); err != nil {
@@ -256,14 +240,7 @@ func (p *Plane) AdminHandler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("DELETE /admin/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
-		switch err := p.DeleteSecret(r.Context(), r.PathValue("name")); {
-		case errors.Is(err, store.ErrNotFound):
-			httpError(w, http.StatusNotFound, "no such secret")
-		case err != nil:
-			httpError(w, http.StatusInternalServerError, err.Error())
-		default:
-			w.WriteHeader(http.StatusNoContent)
-		}
+		deleted(w, p.DeleteSecret(r.Context(), r.PathValue("name")), "no such secret")
 	})
 	// The stdio bridge ('fleet plane mcp') forwards here. Only the plane's
 	// own user can open the socket, so no token is needed.
@@ -272,16 +249,49 @@ func (p *Plane) AdminHandler() http.Handler {
 		local.ServeHTTP(w, r.WithContext(WithVia(r.Context(), "local")))
 	}))
 	mux.HandleFunc("DELETE /admin/nodes/{id}", func(w http.ResponseWriter, r *http.Request) {
-		switch err := p.Revoke(r.Context(), r.PathValue("id")); {
-		case errors.Is(err, store.ErrNotFound):
-			httpError(w, http.StatusNotFound, "no such node")
-		case err != nil:
-			httpError(w, http.StatusInternalServerError, err.Error())
-		default:
-			w.WriteHeader(http.StatusNoContent)
-		}
+		deleted(w, p.Revoke(r.Context(), r.PathValue("id")), "no such node")
 	})
 	return mux
+}
+
+// decodeBody decodes a JSON body of at most limit bytes into v, answering
+// 400 if it cannot.
+func decodeBody(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(v); err != nil {
+		httpError(w, http.StatusBadRequest, "bad request body")
+		return false
+	}
+	return true
+}
+
+// respond answers v, or a 500 if err is set.
+func respond(w http.ResponseWriter, v any, err error) {
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// deleted answers a delete: notFound for a missing item, else 500 or 204.
+func deleted(w http.ResponseWriter, err error, notFound string) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		httpError(w, http.StatusNotFound, notFound)
+	case err != nil:
+		httpError(w, http.StatusInternalServerError, err.Error())
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// protoMessage is an error's message without its proto code.
+func protoMessage(err error) string {
+	var pe *proto.Error
+	if errors.As(err, &pe) {
+		return pe.Message
+	}
+	return err.Error()
 }
 
 // protoStatus maps a proto error code to an HTTP status.
@@ -422,15 +432,24 @@ type AdminClient struct {
 
 // NewAdminClient returns a client for the socket at path.
 func NewAdminClient(path string) *AdminClient {
-	return &AdminClient{http: &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "unix", path)
-			},
+	return &AdminClient{http: unixClient(path, 30*time.Second)}
+}
+
+// unixClient returns an HTTP client that dials the Unix socket at path.
+func unixClient(path string, timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", path)
 		},
 	}}
+}
+
+// call sends body to path and decodes the JSON answer as a T.
+func call[T any](c *AdminClient, ctx context.Context, method, path string, body any) (T, error) {
+	var res T
+	err := c.do(ctx, method, path, body, &res)
+	return res, err
 }
 
 // Token issues a join token. A zero ttl uses the plane's default.
@@ -439,19 +458,13 @@ func (c *AdminClient) Token(ctx context.Context, ttl time.Duration) (TokenRespon
 	if ttl > 0 {
 		body = map[string]string{"ttl": ttl.String()}
 	}
-	var res TokenResponse
-	err := c.do(ctx, http.MethodPost, "/admin/tokens", body, &res)
-	return res, err
+	return call[TokenResponse](c, ctx, http.MethodPost, "/admin/tokens", body)
 }
 
-// Nodes lists paired nodes.
 func (c *AdminClient) Nodes(ctx context.Context) ([]NodeStatus, error) {
-	var res []NodeStatus
-	err := c.do(ctx, http.MethodGet, "/admin/nodes", nil, &res)
-	return res, err
+	return call[[]NodeStatus](c, ctx, http.MethodGet, "/admin/nodes", nil)
 }
 
-// Revoke revokes a node.
 func (c *AdminClient) Revoke(ctx context.Context, nodeID string) error {
 	return c.do(ctx, http.MethodDelete, "/admin/nodes/"+url.PathEscape(nodeID), nil, nil)
 }
@@ -461,43 +474,51 @@ func (c *AdminClient) SetNote(ctx context.Context, node, note string) error {
 	return c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/note", map[string]string{"note": note}, nil)
 }
 
-// SetTags replaces a node's tags.
 func (c *AdminClient) SetTags(ctx context.Context, node string, tags []string) error {
 	return c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/tags", map[string][]string{"tags": tags}, nil)
 }
 
-// SetElevation changes a node's elevation setting.
 func (c *AdminClient) SetElevation(ctx context.Context, node, elevation string) (gateway.ElevationResult, error) {
-	var res gateway.ElevationResult
-	err := c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/elevation",
-		map[string]string{"elevation": elevation}, &res)
-	return res, err
+	return call[gateway.ElevationResult](c, ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/elevation", map[string]string{"elevation": elevation})
+}
+
+// PlaneUpdate reports whether a newer plane release is out and which node
+// release the plane hands out, asking GitHub if what the plane knows is
+// stale (or now, with refresh).
+func (c *AdminClient) PlaneUpdate(ctx context.Context, refresh bool) (PlaneUpdateStatus, error) {
+	path := "/admin/plane/update"
+	if refresh {
+		path += "?refresh=1"
+	}
+	return call[PlaneUpdateStatus](c, ctx, http.MethodGet, path, nil)
 }
 
 // UpdateNode installs the plane's node binary on a node, which restarts on
 // it. The transfer can outlast the client's usual timeout, so only ctx
 // bounds it.
 func (c *AdminClient) UpdateNode(ctx context.Context, node string) (gateway.UpdateResult, error) {
-	var res gateway.UpdateResult
 	hc := *c.http
 	hc.Timeout = 0
-	long := AdminClient{http: &hc}
-	err := long.do(ctx, http.MethodPost, "/admin/nodes/"+url.PathEscape(node)+"/update", nil, &res)
-	return res, err
+	return call[gateway.UpdateResult](&AdminClient{http: &hc}, ctx, http.MethodPost, "/admin/nodes/"+url.PathEscape(node)+"/update", nil)
+}
+
+func (c *AdminClient) Plane(ctx context.Context) (PlaneInfo, error) {
+	return call[PlaneInfo](c, ctx, http.MethodGet, "/admin/plane", nil)
+}
+
+// RestartPlane asks the plane to restart on its binary.
+func (c *AdminClient) RestartPlane(ctx context.Context) error {
+	return c.do(ctx, http.MethodPost, "/admin/plane/restart", nil, nil)
 }
 
 // StartInstall starts a push install over SSH.
 func (c *AdminClient) StartInstall(ctx context.Context, req InstallRequest) (InstallJob, error) {
-	var res InstallJob
-	err := c.do(ctx, http.MethodPost, "/admin/installs", req, &res)
-	return res, err
+	return call[InstallJob](c, ctx, http.MethodPost, "/admin/installs", req)
 }
 
 // Install reads a push install's progress.
 func (c *AdminClient) Install(ctx context.Context, id string) (InstallJob, error) {
-	var res InstallJob
-	err := c.do(ctx, http.MethodGet, "/admin/installs/"+url.PathEscape(id), nil, &res)
-	return res, err
+	return call[InstallJob](c, ctx, http.MethodGet, "/admin/installs/"+url.PathEscape(id), nil)
 }
 
 // Audit reads the audit log, newest first.
@@ -509,44 +530,32 @@ func (c *AdminClient) Audit(ctx context.Context, node string, limit int) ([]stor
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
-	var res []store.AuditEntry
-	err := c.do(ctx, http.MethodGet, "/admin/audit?"+q.Encode(), nil, &res)
-	return res, err
+	return call[[]store.AuditEntry](c, ctx, http.MethodGet, "/admin/audit?"+q.Encode(), nil)
 }
 
 // CreateMCPToken issues a token for the tailnet MCP endpoint.
 func (c *AdminClient) CreateMCPToken(ctx context.Context, name string) (MCPTokenResponse, error) {
-	var res MCPTokenResponse
-	err := c.do(ctx, http.MethodPost, "/admin/mcp-tokens", map[string]string{"name": name}, &res)
-	return res, err
+	return call[MCPTokenResponse](c, ctx, http.MethodPost, "/admin/mcp-tokens", map[string]string{"name": name})
 }
 
-// MCPTokens lists MCP tokens.
 func (c *AdminClient) MCPTokens(ctx context.Context) ([]store.MCPToken, error) {
-	var res []store.MCPToken
-	err := c.do(ctx, http.MethodGet, "/admin/mcp-tokens", nil, &res)
-	return res, err
+	return call[[]store.MCPToken](c, ctx, http.MethodGet, "/admin/mcp-tokens", nil)
 }
 
-// RevokeMCPToken deletes an MCP token.
 func (c *AdminClient) RevokeMCPToken(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/admin/mcp-tokens/"+url.PathEscape(id), nil, nil)
 }
 
 // Secrets lists the vault's secrets, without values.
 func (c *AdminClient) Secrets(ctx context.Context) ([]SecretInfo, error) {
-	var res []SecretInfo
-	err := c.do(ctx, http.MethodGet, "/admin/secrets", nil, &res)
-	return res, err
+	return call[[]SecretInfo](c, ctx, http.MethodGet, "/admin/secrets", nil)
 }
 
 // SetSecret creates or replaces a secret available to the nodes in scope.
 func (c *AdminClient) SetSecret(ctx context.Context, name, value string, scope []string) error {
-	return c.do(ctx, http.MethodPut, "/admin/secrets/"+url.PathEscape(name),
-		map[string]any{"value": value, "scope": scope}, nil)
+	return c.do(ctx, http.MethodPut, "/admin/secrets/"+url.PathEscape(name), map[string]any{"value": value, "scope": scope}, nil)
 }
 
-// DeleteSecret removes a secret.
 func (c *AdminClient) DeleteSecret(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodDelete, "/admin/secrets/"+url.PathEscape(name), nil, nil)
 }
@@ -556,12 +565,7 @@ func (c *AdminClient) DeleteSecret(ctx context.Context, name string) error {
 // no timeout: tool calls may run for minutes, and cancelling ctx cancels
 // the call.
 func MCPBridge(socket string) func(ctx context.Context, msg []byte) ([]byte, error) {
-	hc := &http.Client{Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", socket)
-		},
-	}}
+	hc := unixClient(socket, 0)
 	return func(ctx context.Context, msg []byte) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://plane"+MCPPath, bytes.NewReader(msg))
 		if err != nil {

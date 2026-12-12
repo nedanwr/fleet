@@ -47,7 +47,8 @@ Commands:
   elevate     Run a command as root/SYSTEM through the supervisor
   approvals   List, approve or deny elevated commands awaiting approval
   run         Connect to the plane directly, without a supervisor
-  update      Replace the node binary from a file and restart (as an admin)
+  update      Update nodes through the plane (<node>... | --all), or install
+              a node binary on this machine (--binary <file>, as an admin)
   rotate-key  Replace this node's key, signed by the old one
   status      Show this node's pairing, key and supervisor
   version     Print build information
@@ -117,6 +118,10 @@ func run(args []string) int {
 	}
 	if errors.Is(err, errUsage) {
 		return 2
+	}
+	var exit errExit
+	if errors.As(err, &exit) {
+		return int(exit)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fleet node %s: %v\n", cmd, err)
@@ -245,6 +250,11 @@ func status(args []string) error {
 
 var errUsage = errors.New("usage")
 
+// errExit is an exit code from a command that already said what went wrong.
+type errExit int
+
+func (e errExit) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
+
 func socketFlag(fs *flag.FlagSet) *string {
 	return fs.String("socket", supervisor.SocketFromEnv(), "supervisor IPC `address`")
 }
@@ -269,11 +279,8 @@ func supervise(args []string) error {
 		log = slog.New(slog.NewTextHandler(f, nil))
 	}
 	// The binary node.update replaces, and restarts from.
-	exe, err := os.Executable()
+	exe, err := install.Self()
 	if err != nil {
-		return err
-	}
-	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
 	}
 	// Nodes installed before the fleet command existed get its link on
@@ -335,11 +342,8 @@ func service(args []string) error {
 		if _, err := (node.State{Dir: *state}).LoadConfig(); err != nil {
 			return err
 		}
-		exe, err := os.Executable()
+		exe, err := install.Self()
 		if err != nil {
-			return err
-		}
-		if exe, err = filepath.EvalSymlinks(exe); err != nil {
 			return err
 		}
 		if err := supervisor.InstallService(exe, *state); err != nil {
@@ -477,32 +481,58 @@ func elevate(args []string) (int, error) {
 	return res.ExitCode, nil
 }
 
+const nodeUpdateUsage = `Usage:
+  fleet node update <node>... | --all     update nodes through the plane
+  fleet node update --binary <file>       install a node binary on this machine
+
+With node IDs or hostnames, or --all, the plane sends each node its node
+binary and the node's supervisor installs it and restarts. Run it where the
+plane runs: fleet-plane does it, talking to the running plane. The plane
+itself updates with 'fleet plane update'.
+
+With --binary, this machine's supervisor replaces its node binary with
+<file> and restarts on it. The binary must be signed by the release key
+built into this one: pass --release with the release directory holding its
+manifest.json and manifest.json.sig, or --allow-unsigned. Run it as root
+(an elevated administrator on Windows). A path given without --binary (one
+with a slash, or naming a file here) works the same.
+
+Flags for --binary:
+`
+
 func updateNode(args []string) error {
+	// Node IDs, hostnames or --all: the plane binary does it.
+	if fleetcmd.UpdatesNodes(args) {
+		if code := fleetcmd.UpdateNodes(args); code != 0 {
+			return errExit(code)
+		}
+		return nil
+	}
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: fleet node update [flags] <binary>\n\n"+
-			"Replaces this node's binary with <binary> through the supervisor, which\n"+
-			"restarts on it. The binary must be signed by the release key built into\n"+
-			"this one: pass --release with the release directory holding its\n"+
-			"manifest.json and manifest.json.sig, or --allow-unsigned. Run it as root\n"+
-			"(an elevated administrator on Windows). The plane's dashboard and\n"+
-			"'fleet plane update' update nodes without logging in to them.\n\nFlags:\n")
+		fmt.Fprint(fs.Output(), nodeUpdateUsage)
 		fs.PrintDefaults()
 	}
 	socket := socketFlag(fs)
+	binFlag := fs.String("binary", "", "the node binary `file` to install on this machine")
 	rel := fs.String("release", "", "release `directory` with manifest.json and manifest.json.sig (default: the binary's directory)")
 	allowUnsigned := fs.Bool("allow-unsigned", false, "install a binary no release key signed")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
+	path := *binFlag
+	switch {
+	case path != "" && fs.NArg() == 0:
+	case path == "" && fs.NArg() == 1:
+		path = fs.Arg(0) // the form from before --binary
+	default:
 		fs.Usage()
 		return errUsage
 	}
 	if !node.Privileged() {
 		return errors.New("run this as root (an elevated administrator on Windows)")
 	}
-	bin, err := filepath.Abs(fs.Arg(0))
+	bin, err := filepath.Abs(path)
 	if err != nil {
 		return err
 	}

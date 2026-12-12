@@ -103,7 +103,7 @@ func (c *Client) Run(ctx context.Context) error {
 			}
 			continue
 		}
-		b.reset()
+		up := time.Now()
 		log.Info("connected to plane", "node", s.cfg.NodeID, "plane", s.cfg.PlaneURL, "protocol", s.version)
 		if c.OnConnect != nil {
 			c.OnConnect(s)
@@ -122,6 +122,7 @@ func (c *Client) Run(ctx context.Context) error {
 		} else {
 			log.Warn("disconnected from plane", "err", err)
 		}
+		b.reset(time.Since(up))
 		d := b.next()
 		log.Info("reconnecting", "in", d.Round(100*time.Millisecond))
 		if !sleep(ctx, d) {
@@ -218,7 +219,6 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 	s := &Session{
 		cfg: cfg, conn: conn, version: v, log: c.log(),
 		ids:     proto.NewIDs(proto.RoleNode),
-		pending: map[uint64]chan *proto.Frame{},
 		inbound: map[uint64]*inbound{},
 		handler: c.Handler,
 		ctx:     sctx,
@@ -234,7 +234,7 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 
 // handshake runs the node side of the exchange described in package gateway.
 func handshake(ctx context.Context, conn *transport.Conn, cfg *Config, sign func(nonce []byte, ts int64) ([]byte, error)) (uint16, error) {
-	_, v, err := transport.Hello(ctx, conn, proto.LocalHello(proto.RoleNode, version.Version), proto.RolePlane)
+	_, v, err := transport.Hello(ctx, conn, proto.LocalHello(proto.RoleNode, version.Version, proto.NodeFeatures()...), proto.RolePlane)
 	if err != nil {
 		return 0, fmt.Errorf("hello: %w", err)
 	}
@@ -288,8 +288,8 @@ type Session struct {
 	ctx     context.Context // ends with the session; parent of inbound calls
 	cancel  context.CancelFunc
 
+	pending proto.Pending
 	mu      sync.Mutex
-	pending map[uint64]chan *proto.Frame
 	inbound map[uint64]*inbound
 	err     error
 	done    chan struct{}
@@ -306,9 +306,6 @@ func (s *Session) Err() error {
 	return s.err
 }
 
-// NodeID returns the authenticated node's ID.
-func (s *Session) NodeID() string { return s.cfg.NodeID }
-
 // Close ends the session.
 func (s *Session) Close() {
 	s.conn.Close(websocket.StatusNormalClosure, "") //nolint:errcheck
@@ -319,11 +316,8 @@ func (s *Session) finish(err error) {
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.err = err
-		for id, ch := range s.pending {
-			close(ch)
-			delete(s.pending, id)
-		}
 		s.mu.Unlock()
+		s.pending.Close(fmt.Errorf("session closed: %w", err))
 		s.cancel()
 		s.conn.CloseNow() //nolint:errcheck
 		close(s.done)
@@ -364,13 +358,7 @@ func (s *Session) readLoop(ping time.Duration) {
 		}
 		switch f.Kind {
 		case proto.KindResponse, proto.KindError:
-			s.mu.Lock()
-			ch := s.pending[f.ID]
-			delete(s.pending, f.ID)
-			s.mu.Unlock()
-			if ch != nil {
-				ch <- f
-			}
+			s.pending.Deliver(f, 0)
 		case proto.KindRequest:
 			s.serveCall(s.ctx, f)
 		case proto.KindCancel:
@@ -383,8 +371,8 @@ func (s *Session) readLoop(ping time.Duration) {
 			s.mu.Lock()
 			in := s.inbound[f.ID]
 			s.mu.Unlock()
-			if in != nil {
-				in.call.deliver(f)
+			if in != nil && !in.call.deliver(f) {
+				in.cancel()
 			}
 		case proto.KindPing:
 			go s.send(&proto.Frame{Header: proto.Header{Kind: proto.KindPong, ID: f.ID}})
@@ -392,10 +380,16 @@ func (s *Session) readLoop(ping time.Duration) {
 	}
 }
 
-func (s *Session) send(f *proto.Frame) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// write sends f under the session, never a caller's context: cancelling a
+// write midway would close the whole connection.
+func (s *Session) write(f *proto.Frame) error {
+	ctx, cancel := context.WithTimeout(s.ctx, gateway.IdleTimeout)
 	defer cancel()
-	s.conn.Send(ctx, f) //nolint:errcheck // a dead connection ends the read loop
+	return s.conn.Send(ctx, f)
+}
+
+func (s *Session) send(f *proto.Frame) {
+	s.write(f) //nolint:errcheck // a dead connection ends the read loop
 }
 
 // Call sends a request to the plane and waits for the answer.
@@ -405,37 +399,22 @@ func (s *Session) Call(ctx context.Context, method string, params, result any) e
 	if err != nil {
 		return err
 	}
-	ch := make(chan *proto.Frame, 1)
-	s.mu.Lock()
-	if s.err != nil {
-		s.mu.Unlock()
-		return fmt.Errorf("session closed: %w", s.err)
-	}
-	s.pending[id] = ch
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.pending, id)
-		s.mu.Unlock()
-	}()
-	if err := s.conn.Send(ctx, req); err != nil {
+	w, err := s.pending.Open(id, 1, nil)
+	if err != nil {
 		return err
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case f, ok := <-ch:
-		if !ok {
-			return fmt.Errorf("session closed: %w", s.Err())
-		}
-		if f.Kind == proto.KindError {
-			return f.Error
-		}
-		if result != nil {
-			return f.DecodeBody(result)
-		}
-		return nil
+	defer w.Done()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if err := s.write(req); err != nil {
+		return err
+	}
+	f, err := w.Wait(ctx, nil)
+	if err == nil && result != nil {
+		err = f.DecodeBody(result)
+	}
+	return err
 }
 
 // RotateKey replaces the node's key. The new key is written to a pending file
@@ -506,7 +485,18 @@ func (b *backoff) next() time.Duration {
 	return d/2 + rand.N(d/2+1)
 }
 
-func (b *backoff) reset() { b.n = 0 }
+// reset forgets past failures, but only after a session that outlived the
+// delay cap (at most a minute), so a plane that accepts and then drops
+// connections still gets backed-off retries.
+func (b *backoff) reset(up time.Duration) {
+	stable := b.max
+	if stable <= 0 || stable > time.Minute {
+		stable = time.Minute
+	}
+	if up >= stable {
+		b.n = 0
+	}
+}
 
 func sleep(ctx context.Context, d time.Duration) bool {
 	t := time.NewTimer(d)

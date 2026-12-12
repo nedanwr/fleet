@@ -16,6 +16,7 @@ var allowedDeps = map[string]bool{
 	"github.com/nedanwr/fleet/internal/ipc":       true,
 	"github.com/nedanwr/fleet/internal/keys":      true,
 	"github.com/nedanwr/fleet/internal/nodestate": true,
+	"github.com/nedanwr/fleet/internal/planesvc":  true,
 	"github.com/nedanwr/fleet/internal/proto":     true,
 	"github.com/nedanwr/fleet/internal/release":   true,
 	"github.com/nedanwr/fleet/internal/version":   true,

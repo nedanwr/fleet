@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -137,6 +139,19 @@ world'`, &out, &out); err != nil || code != 0 {
 	}
 }
 
+// Listing drops sessions idle past the limit, as a run would.
+func TestListSkipsIdleSessions(t *testing.T) {
+	r := newRunner(t)
+	r.sessions["s-old"] = &session{id: "s-old", lastUsed: time.Now().Add(-maxShellIdle - time.Minute)}
+	r.sessions["s-new"] = &session{id: "s-new", lastUsed: time.Now()}
+	if got := r.listSessions(); len(got) != 1 || got[0].ID != "s-new" {
+		t.Fatalf("listed %+v", got)
+	}
+	if _, ok := r.sessions["s-old"]; ok {
+		t.Fatal("idle session still held")
+	}
+}
+
 func TestJobSteps(t *testing.T) {
 	posixOnly(t)
 	r := newRunner(t)
@@ -199,5 +214,156 @@ func TestPath(t *testing.T) {
 	}
 	if p, _ := r.path(""); p != r.workspace {
 		t.Fatalf("empty: %s", p)
+	}
+}
+
+// Close kills running jobs and waits for them; later jobs never run.
+func TestClose(t *testing.T) {
+	posixOnly(t)
+	r := newRunner(t)
+	steps, _ := r.buildSteps(tools.ExecRequest{Command: "sleep 30"})
+	sh, _ := findShell("")
+	start := time.Now()
+	j := r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "")
+	r.Close()
+	if !j.finished() || j.state != tools.JobCancelled {
+		t.Fatalf("after Close: finished %v state %s", j.finished(), j.state)
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Fatal("Close took too long")
+	}
+	steps, _ = r.buildSteps(tools.ExecRequest{Command: "echo ran"})
+	j = r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "")
+	if !j.finished() || j.state != tools.JobCancelled || !steps[0].skipped {
+		t.Fatalf("job after Close: state %s skipped %v", j.state, steps[0].skipped)
+	}
+}
+
+// TestCloseInline checks that Close cancels commands the shell and snapshot
+// handlers run inline, and waits for those handlers to return.
+func TestCloseInline(t *testing.T) {
+	posixOnly(t)
+	r := newRunner(t)
+	sh, _ := findShell("")
+	// handler mimics shell and snapshot: track the job, run it, then do some
+	// work (streaming the result) before returning.
+	handler := func(command string, after func()) *job {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		j := &job{sh: sh, started: time.Now(), cancel: cancel, done: make(chan struct{}),
+			steps: []*step{r.newStep(command, command, false)}, state: tools.JobRunning}
+		defer r.track(j)()
+		r.runJob(ctx, j, &state{cwd: r.workspace, env: os.Environ()}, true, nil, "")
+		after()
+		return j
+	}
+
+	var returned atomic.Bool
+	jc := make(chan *job, 1)
+	go func() {
+		jc <- handler("sleep 30", func() {
+			time.Sleep(200 * time.Millisecond)
+			returned.Store(true)
+		})
+	}()
+	for {
+		r.mu.Lock()
+		n := len(r.inline)
+		r.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	start := time.Now()
+	r.Close()
+	if time.Since(start) > 10*time.Second {
+		t.Fatal("Close took too long")
+	}
+	if !returned.Load() {
+		t.Fatal("Close returned before the handler did")
+	}
+	if j := <-jc; j.state != tools.JobCancelled {
+		t.Fatalf("after Close: state %s", j.state)
+	}
+
+	j := handler("echo ran", func() {})
+	if j.state != tools.JobCancelled || !j.steps[0].skipped {
+		t.Fatalf("inline after Close: state %s skipped %v", j.state, j.steps[0].skipped)
+	}
+}
+
+// TestCloseRacesStart starts jobs while Close runs: every job must end
+// cancelled, and Close must not wait on a job it failed to cancel.
+func TestCloseRacesStart(t *testing.T) {
+	posixOnly(t)
+	r := newRunner(t)
+	sh, _ := findShell("")
+	var (
+		mu      sync.Mutex
+		jobs    []*job
+		wg      sync.WaitGroup
+		started = make(chan struct{})
+		once    sync.Once
+	)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Keep submitting until a job is refused, so submissions
+			// straddle Close.
+			for {
+				steps, _ := r.buildSteps(tools.ExecRequest{Command: "sleep 30"})
+				j := r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "")
+				mu.Lock()
+				jobs = append(jobs, j)
+				mu.Unlock()
+				once.Do(func() { close(started) })
+				if j.finished() {
+					return
+				}
+			}
+		}()
+	}
+	<-started
+	start := time.Now()
+	r.Close()
+	if time.Since(start) > 10*time.Second {
+		t.Fatal("Close waited on a job it did not cancel")
+	}
+	wg.Wait()
+	for i, j := range jobs {
+		select {
+		case <-j.done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("job %d still running after Close", i)
+		}
+		j.mu.Lock()
+		state := j.state
+		j.mu.Unlock()
+		if state != tools.JobCancelled {
+			t.Fatalf("job %d: state %s, want cancelled", i, state)
+		}
+	}
+}
+
+// TestSessionLimitConcurrent opens many sessions at once: the limit must hold
+// even when the opens race each other.
+func TestSessionLimitConcurrent(t *testing.T) {
+	r := newRunner(t)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 4 * maxSessions {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = r.session(tools.ShellRequest{})
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if n := len(r.sessions); n != maxSessions {
+		t.Fatalf("%d sessions open, limit is %d", n, maxSessions)
 	}
 }

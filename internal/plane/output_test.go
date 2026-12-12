@@ -1,10 +1,17 @@
 package plane
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"github.com/nedanwr/fleet/internal/mcp"
+	"github.com/nedanwr/fleet/internal/store"
 )
 
 func TestCutHeadTail(t *testing.T) {
@@ -72,5 +79,59 @@ func TestNum(t *testing.T) {
 		if got := num(in); got != want {
 			t.Errorf("num(%d) = %q", in, got)
 		}
+	}
+}
+
+// A vault that cannot be read withholds output instead of passing a secret
+// through unredacted.
+func TestScrubWithheldWhenVaultUnreadable(t *testing.T) {
+	p, st := newTestPlane(t, Config{})
+	ctx := context.Background()
+	const value = "hunter2-very-secret"
+	if err := p.SetSecret(ctx, "api", []byte(value), []string{"*"}); err != nil {
+		t.Fatal(err)
+	}
+	// A tool error carrying the value is redacted, in the reply and in every
+	// audit entry, the per-node ones included.
+	fail := p.audited("t", func(_ context.Context, a *audit, _ json.RawMessage) (*mcp.Result, error) {
+		a.extra = []store.AuditEntry{{Hostname: "n1", Error: "n1: " + value}}
+		return nil, errors.New("token is " + value)
+	})
+	_, err := fail(ctx, nil)
+	if err == nil || strings.Contains(err.Error(), value) || !strings.Contains(err.Error(), "[redacted secret://api]") {
+		t.Fatalf("error not redacted: %v", err)
+	}
+	p.audited("t", func(context.Context, *audit, json.RawMessage) (*mcp.Result, error) {
+		return nil, errors.New("token is " + value)
+	})(ctx, nil)
+	entries, err := st.Audit(ctx, store.AuditQuery{Limit: 10})
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("audit %d entries (%v)", len(entries), err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Error, value) || !strings.Contains(e.Error, "[redacted secret://api]") {
+			t.Fatalf("audit error not redacted: %q", e.Error)
+		}
+	}
+	// A secret the vault key cannot open withholds output too: its value may
+	// already be on a node.
+	sec, err := st.Secret(ctx, "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec.Name, sec.Sealed = "broken", append([]byte{^sec.Sealed[0]}, sec.Sealed[1:]...)
+	if err := st.PutSecret(ctx, sec, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	p.secretsChanged()
+	if out := p.scrubString(ctx, "token is "+value); strings.Contains(out, value) || !strings.Contains(out, "withheld") {
+		t.Fatalf("output with an unreadable secret: %q", out)
+	}
+	st.Close() // every read now fails
+	if out := p.scrubString(ctx, "token is "+value); strings.Contains(out, value) {
+		t.Fatalf("value leaked: %q", out)
+	}
+	if _, err := fail(ctx, nil); err == nil || strings.Contains(err.Error(), value) {
+		t.Fatalf("error leaked: %v", err)
 	}
 }

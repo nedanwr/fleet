@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -15,7 +13,7 @@ import (
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/release"
-	"github.com/nedanwr/fleet/internal/store"
+	"github.com/nedanwr/fleet/internal/release/fetch"
 	"github.com/nedanwr/fleet/internal/version"
 )
 
@@ -30,16 +28,33 @@ type NodeBinary struct {
 	Version     string // release version; empty for an unsigned build
 	Manifest    []byte
 	ManifestSig []byte
+
+	// release ends the hold on a cached release (see nodeResolver.hold).
+	release func()
 }
 
-// Binary finds the node binary for goos/goarch and, if a release
-// manifest.json and its signature sit next to it (or one directory up)
-// listing exactly that file, attaches them.
+// Release lets the plane prune the cached release nb came from; nb.Path
+// may be gone afterwards. It is safe on a nil nb and to call twice.
+func (nb *NodeBinary) Release() {
+	if nb != nil && nb.release != nil {
+		nb.release()
+	}
+}
+
+// Binary finds the node binary for goos/goarch in Dirs or Defaults (see
+// Find) and attaches its release signature, if it has one.
 func (b Binaries) Binary(goos, goarch string) (*NodeBinary, error) {
 	path, err := b.Find(goos, goarch)
 	if err != nil {
 		return nil, err
 	}
+	return b.binaryAt(path, goos, goarch)
+}
+
+// binaryAt hashes the node binary at path and, if a release manifest.json
+// and its signature sit next to it (or one directory up) listing exactly
+// that file, attaches them.
+func (b Binaries) binaryAt(path, goos, goarch string) (*NodeBinary, error) {
 	f, err := release.HashFile(path)
 	if err != nil {
 		return nil, err
@@ -73,69 +88,124 @@ func (b Binaries) Binary(goos, goarch string) (*NodeBinary, error) {
 // release build, or has no cache directory.
 var errNoFetch = errors.New("not a release build")
 
-// releaseBase is where a release's assets are downloaded from; a test hook.
-var releaseBase = "https://github.com/nedanwr/fleet/releases/download/"
-
-// fetchRelease downloads the node binary for goos/goarch from this plane's
-// own GitHub release into Cache, with the release manifest and signature,
-// and keeps it only if the built-in release key verifies it.
-func (b Binaries) fetchRelease(ctx context.Context, goos, goarch string) error {
+// fetchRelease downloads release v's node binary for goos/goarch into
+// Cache/<v>/, with the release manifest and signature, and keeps it only if
+// the built-in release key verifies it.
+func (b Binaries) fetchRelease(ctx context.Context, v, goos, goarch string) error {
 	key, err := release.Key()
-	if b.Cache == "" || key == nil || err != nil || !releaseTag.MatchString(version.Version) || !platforms[goos+"/"+goarch] {
+	if b.Cache == "" || key == nil || err != nil || !isReleaseTag(v) || !platforms[goos+"/"+goarch] {
 		return errNoFetch
 	}
-	if err := os.MkdirAll(b.Cache, 0o755); err != nil {
-		return err
-	}
-	get := func(name string, limit int64) ([]byte, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, releaseBase+version.Version+"/"+name, nil)
-		if err != nil {
-			return nil, err
-		}
-		res, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer res.Body.Close()
-		if res.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("GET %s: %s", req.URL, res.Status)
-		}
-		data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-		if err == nil && int64(len(data)) > limit {
-			err = fmt.Errorf("GET %s: larger than %d bytes", req.URL, limit)
-		}
-		return data, err
-	}
-	manifest, err := get(release.ManifestName, 64<<10)
+	m, manifest, sig, err := fetchManifest(ctx, v, key)
 	if err != nil {
 		return err
 	}
-	sig, err := get(release.SigName, 1024)
-	if err != nil {
-		return err
+	if !m.Has("fleet-node", goos, goarch) {
+		return fmt.Errorf("release %s has no fleet-node for %s/%s", v, goos, goarch)
 	}
-	m, err := release.Verify(key, manifest, sig)
-	if err != nil {
+	dir := b.cacheDir(v)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
-	}
-	if m.Version != version.Version {
-		return fmt.Errorf("release manifest is for %s, not %s", m.Version, version.Version)
 	}
 	asset := release.AssetName("fleet-node", goos, goarch)
-	data, err := get(asset, release.MaxBinarySize)
+	var buf bytes.Buffer
+	f, err := fetch.DownloadTo(ctx, v, asset, &buf)
 	if err != nil {
 		return err
 	}
-	f, _ := release.Hash(bytes.NewReader(data))
 	if err := m.Check(asset, f); err != nil {
 		return err
 	}
-	for name, d := range map[string][]byte{asset: data, release.ManifestName: manifest, release.SigName: sig} {
-		if err := keys.WriteFileAtomic(filepath.Join(b.Cache, name), d, 0o644); err != nil {
+	// The manifest first: a binary is only found once it is complete, and
+	// it is only handed out once the manifest lists it.
+	for _, w := range []struct {
+		name string
+		data []byte
+	}{{release.ManifestName, manifest}, {release.SigName, sig}, {asset, buf.Bytes()}} {
+		if err := keys.WriteFileAtomic(filepath.Join(dir, w.name), w.data, 0o644); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// nodeBinary returns the node binary the plane hands out for goos/goarch,
+// and the release it resolved for the platform (empty for a development
+// build): one in Dirs; else that release's, from the cache, from Defaults
+// or downloaded; else, unless that release is pinned, the plane's own
+// release's the same way, or any in Defaults. The caller calls Release on
+// the binary once done with its file.
+func (p *Plane) nodeBinary(ctx context.Context, goos, goarch string) (*NodeBinary, string, error) {
+	b := p.binaries
+	if !platforms[goos+"/"+goarch] {
+		return nil, "", fmt.Errorf("unsupported platform %s/%s", goos, goarch)
+	}
+	if path, ok := b.find(b.Dirs, goos, goarch); ok {
+		nb, err := b.binaryAt(path, goos, goarch)
+		return nb, "", err
+	}
+	target, versions, pinned := p.nodeVersions(ctx, goos, goarch)
+	var errs []error
+	for _, v := range versions {
+		// Held before it is looked for, so a prune cannot remove it
+		// between finding it and the caller's use of it.
+		done := p.nodes.hold(v)
+		if nb := b.cached(v, goos, goarch); nb != nil {
+			nb.release = done
+			return nb, target, nil
+		}
+		if nb := b.localRelease(v, goos, goarch); nb != nil {
+			done()
+			return nb, target, nil
+		}
+		err := b.fetchRelease(ctx, v, goos, goarch)
+		if err == nil {
+			if nb := b.cached(v, goos, goarch); nb != nil {
+				nb.release = done
+				p.pruneNodeCache(v)
+				return nb, target, nil
+			}
+			err = errors.New("the fetched binary did not verify")
+		}
+		done()
+		if !errors.Is(err, errNoFetch) {
+			p.log.Warn("fetching a release node binary", "version", v, "platform", goos+"/"+goarch, "err", err)
+			errs = append(errs, fmt.Errorf("fetching it from release %s failed: %v", v, err))
+		}
+	}
+	if pinned {
+		err := fmt.Errorf("no fleet-node binary for %s/%s from pinned release %s (--node-release)", goos, goarch, target)
+		if len(errs) > 0 {
+			err = fmt.Errorf("%w (%w)", err, errors.Join(errs...))
+		}
+		return nil, target, err
+	}
+	if path, ok := b.find(b.Defaults, goos, goarch); ok {
+		nb, err := b.binaryAt(path, goos, goarch)
+		return nb, target, err
+	}
+	err := errNoBinary(goos, goarch)
+	if len(errs) > 0 {
+		err = fmt.Errorf("%w (%w)", err, errors.Join(errs...))
+	}
+	return nil, target, err
+}
+
+// nodeVersions returns the release the plane resolved for goos/goarch
+// (see nodeTarget), the releases whose node binaries it may hand out for
+// the platform, best first, and whether that release is pinned.
+func (p *Plane) nodeVersions(ctx context.Context, goos, goarch string) (target string, versions []string, pinned bool) {
+	target, _ = p.nodeTarget(ctx, goos, goarch, lookupNetwork)
+	if target != "" {
+		versions = append(versions, target)
+	}
+	// A pinned release is the only one handed out; the plane's own is a
+	// fallback for the automatic policy.
+	pinned = p.nodeRelease != "" && p.nodeRelease != NodeReleaseLatest && p.nodeRelease != NodeReleaseOwn
+	if own := version.Version; !pinned && isReleaseTag(own) && own != target {
+		versions = append(versions, own)
+	}
+	return target, versions, pinned
 }
 
 // UpdateNode installs the node binary the plane serves for a node's
@@ -159,20 +229,15 @@ func (p *Plane) UpdateNode(ctx context.Context, ref string) (gateway.UpdateResul
 	if t.Profile.OS == "" || t.Profile.Arch == "" {
 		return res, proto.Errorf(proto.CodeUnavailable, "%s has not reported its platform yet", t.Hostname)
 	}
-	bin, err := p.binaries.Binary(t.Profile.OS, t.Profile.Arch)
-	if err != nil {
-		// A release plane fetches its own release's binary once.
-		if ferr := p.binaries.fetchRelease(ctx, t.Profile.OS, t.Profile.Arch); ferr == nil {
-			bin, err = p.binaries.Binary(t.Profile.OS, t.Profile.Arch)
-		} else if !errors.Is(ferr, errNoFetch) {
-			p.log.Warn("fetching the release node binary", "err", ferr)
-			err = fmt.Errorf("%w (fetching it from the release failed: %v)", err, ferr)
-		}
-	}
+	bin, _, err := p.nodeBinary(ctx, t.Profile.OS, t.Profile.Arch)
 	if err != nil {
 		return res, &proto.Error{Code: proto.CodeNotFound, Message: err.Error()}
 	}
-	if c, ok := release.Compare(bin.Version, t.Profile.Software); ok && c == 0 {
+	defer bin.Release()
+	// Already on it, or newer (from a newer node release than this plane
+	// hands out, which its supervisor would refuse to downgrade): nothing
+	// to do. The result's To says which.
+	if c, ok := release.Compare(bin.Version, t.Profile.Software); ok && c <= 0 {
 		return gateway.UpdateResult{From: t.Profile.Software, To: bin.Version}, nil
 	}
 	f, err := os.Open(bin.Path)
@@ -194,37 +259,94 @@ func (p *Plane) UpdateNode(ctx context.Context, ref string) (gateway.UpdateResul
 	if to == "" {
 		to = "unsigned build " + bin.File.SHA256[:12]
 	}
-	entry := store.AuditEntry{
-		At: start, Via: "dashboard", Tool: "node.update", NodeID: t.ID, Hostname: t.Hostname,
-		Command: fmt.Sprintf("update %s -> %s", t.Profile.Software, to), Duration: p.now().Sub(start).Milliseconds(),
-	}
-	var pe *proto.Error
-	if errors.As(err, &pe) && pe.Code == proto.CodeUnsupported {
-		err = &proto.Error{Code: proto.CodeUnsupported, Message: fmt.Sprintf(
-			"%s runs without a supervisor, so it cannot update itself; reinstall it from the dashboard's Add machine page", t.Hostname)}
-	}
-	if err != nil {
-		entry.Error = err.Error()
-	}
-	if aerr := p.store.AddAudit(context.WithoutCancel(ctx), entry); aerr != nil {
-		p.log.Warn("writing audit log", "err", aerr)
-	}
-	if err != nil {
+	cmd := fmt.Sprintf("update %s -> %s", t.Profile.Software, to)
+	if err := p.auditDashboard(ctx, t, "node.update", cmd, start, err,
+		"update itself; reinstall it from the dashboard's Add machine page"); err != nil {
 		return res, err
 	}
 	p.log.Info("node updating", "node", t.ID, "from", res.From, "to", to, "trust", res.Trust)
 	return res, nil
 }
 
-// UpdateAvailable reports whether the plane would install a different
-// version on a node running software: true when they differ, unless both
-// are releases and the node's is newer.
-func UpdateAvailable(software string) bool {
-	if software == "" || software == version.Version {
+// updateAvailable reports whether a node running software would get a
+// different version from the plane, which hands out target: true when they
+// differ, unless both are releases and the node's is newer.
+func updateAvailable(software, target string) bool {
+	if software == "" || software == target {
 		return false
 	}
-	if c, ok := release.Compare(version.Version, software); ok {
+	if c, ok := release.Compare(target, software); ok {
 		return c > 0
 	}
 	return true
+}
+
+// UpdateTarget is the version the plane updates a node of goos/goarch to,
+// as far as it knows without asking GitHub: that of a --node-binaries
+// binary for the platform (its release if signed, else the plane's own
+// version); else the node release it resolved for the platform or, before
+// it has, its own version.
+func (p *Plane) UpdateTarget(goos, goarch string) string {
+	if !platforms[goos+"/"+goarch] {
+		return version.Version
+	}
+	// As in nodeBinary, a --node-binaries binary for the platform comes
+	// first; without one, the --node-release policy applies.
+	if path, ok := p.binaries.find(p.binaries.Dirs, goos, goarch); ok {
+		if v := p.nodes.localVersion(p.binaries, path, goos, goarch); v != "" {
+			return v
+		}
+		return version.Version
+	}
+	if t, _ := p.nodeTarget(context.Background(), goos, goarch, lookupCached); t != "" {
+		return t
+	}
+	return version.Version
+}
+
+// localVersion returns the release version of the local node binary at
+// path ("" if unsigned or its signature does not verify); see localFile.
+func (r *nodeResolver) localVersion(b Binaries, path, goos, goarch string) string {
+	v, _ := r.localFile(b, path, goos, goarch)
+	return v
+}
+
+// localFile returns the release version of the local node binary at path
+// ("" if unsigned or its signature does not verify) and the hash and size
+// that verification was for, hashing it only when it or the release files
+// beside it changed. The stamps that say so are only size and modification
+// time, so whoever serves the file's bytes checks them against the hash.
+func (r *nodeResolver) localFile(b Binaries, path, goos, goarch string) (string, release.File) {
+	stamps, ok := localStamps(path)
+	if !ok {
+		return "", release.File{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.local[path]; ok && c.files == stamps {
+		return c.version, c.file
+	}
+	nb, err := b.binaryAt(path, goos, goarch)
+	if err != nil {
+		return "", release.File{}
+	}
+	if r.local == nil {
+		r.local = map[string]localBinary{}
+	}
+	r.local[path] = localBinary{files: stamps, version: nb.Version, file: nb.File}
+	return nb.Version, nb.File
+}
+
+// forget drops what localFile remembers about path, so it is hashed again.
+func (r *nodeResolver) forget(path string) {
+	r.mu.Lock()
+	delete(r.local, path)
+	r.mu.Unlock()
+}
+
+// UpdateAvailable reports whether the plane would install a different
+// version on a node of goos/goarch running software; see updateAvailable.
+// The plane's own machine's node is not updated this way.
+func (p *Plane) UpdateAvailable(goos, goarch, software string) bool {
+	return updateAvailable(software, p.UpdateTarget(goos, goarch))
 }

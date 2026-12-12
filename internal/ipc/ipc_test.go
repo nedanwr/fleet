@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net"
 	"os"
 	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,18 +34,21 @@ func testAddr(t *testing.T) string {
 	return filepath.Join(dir, "s.sock")
 }
 
-func serve(t *testing.T, h ipc.Handler) (string, <-chan ipc.Peer) {
+// listen opens a listener at a fresh address that admits the current user.
+func listen(t *testing.T) (string, net.Listener) {
 	t.Helper()
 	addr := testAddr(t)
-	access := ipc.Access{GID: -1}
-	if runtime.GOOS == "windows" {
-		u, _ := user.Current()
-		access.SID = u.Uid
-	}
-	ln, err := ipc.Listen(addr, access)
+	u, _ := user.Current() // SID only matters on Windows; Unix ignores it.
+	ln, err := ipc.Listen(addr, ipc.Access{GID: -1, SID: u.Uid})
 	if err != nil {
 		t.Fatal(err)
 	}
+	return addr, ln
+}
+
+func serve(t *testing.T, h ipc.Handler) (string, <-chan ipc.Peer) {
+	t.Helper()
+	addr, ln := listen(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	peers := make(chan ipc.Peer, 8)
 	done := make(chan struct{})
@@ -86,6 +93,9 @@ func dial(t *testing.T, addr string) *ipc.Client {
 	return c
 }
 
+// blocking counts the block calls handler has entered.
+var blocking atomic.Int32
+
 func handler(ctx context.Context, call *ipc.Call) (any, error) {
 	switch call.Method {
 	case "echo":
@@ -102,6 +112,7 @@ func handler(ctx context.Context, call *ipc.Call) (any, error) {
 		call.Stream(proto.ChannelStderr, []byte("oops"))
 		return "done", nil
 	case "block":
+		blocking.Add(1)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	case "fail":
@@ -197,28 +208,21 @@ func TestConcurrentCalls(t *testing.T) {
 }
 
 func TestServerGoneEndsCalls(t *testing.T) {
-	addr := testAddr(t)
-	access := ipc.Access{GID: -1}
-	if runtime.GOOS == "windows" {
-		u, _ := user.Current()
-		access.SID = u.Uid
-	}
-	ln, err := ipc.Listen(addr, access)
-	if err != nil {
-		t.Fatal(err)
-	}
+	addr, ln := listen(t)
 	defer ln.Close()
 	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	h := func(ctx context.Context, call *ipc.Call) (any, error) { close(started); return handler(ctx, call) }
 	go func() {
 		nc, err := ln.Accept()
 		if err == nil {
-			ipc.Serve(ctx, nc, ipc.Peer{}, proto.LocalHello(proto.RoleSupervisor, "test"), handler)
+			ipc.Serve(ctx, nc, ipc.Peer{}, proto.LocalHello(proto.RoleSupervisor, "test"), h)
 		}
 	}()
 	c := dial(t, addr)
 	errc := make(chan error, 1)
 	go func() { errc <- c.Call(context.Background(), "block", nil, nil, nil) }()
-	time.Sleep(50 * time.Millisecond)
+	<-started
 	cancel()
 	select {
 	case err := <-errc:
@@ -232,5 +236,58 @@ func TestServerGoneEndsCalls(t *testing.T) {
 	case <-c.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("client not done")
+	}
+}
+
+// Many calls at once, streaming, cancelled at random, with the client closing
+// midway: calls work until then, fail cleanly after, and no goroutine leaks.
+func TestCallLoad(t *testing.T) {
+	addr, _ := serve(t, handler)
+	base := runtime.NumGoroutine()
+	c, blocked := dial(t, addr), blocking.Load()
+	var ok, streamed atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 60 {
+		wg.Go(func() {
+			method, ctx, cancel := "block", context.Background(), context.CancelFunc(func() {})
+			if i%3 > 0 { // block calls end only with the connection
+				method = []string{"stream", "echo"}[i%3-1]
+				ctx, cancel = context.WithTimeout(ctx, time.Duration(1+rand.IntN(100))*time.Millisecond)
+			}
+			defer cancel()
+			err := c.Call(ctx, method, "x", nil, func(proto.Channel, []byte) { streamed.Add(1) })
+			if method == "block" && (err == nil || !strings.Contains(err.Error(), "connection closed")) {
+				t.Errorf("block call: %v", err)
+			} else if method != "block" && err == nil {
+				ok.Add(1)
+			}
+		})
+	}
+	eventually(t, "calls to block, succeed and stream", func() bool {
+		return blocking.Load()-blocked == 20 && ok.Load() >= 5 && streamed.Load() > 0
+	})
+	c.Close()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	eventually(t, "calls to end", func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	})
+	if err := c.Call(context.Background(), "echo", "x", nil, nil); err == nil || !strings.Contains(err.Error(), "connection closed") {
+		t.Fatalf("call after close: %v", err)
+	}
+	eventually(t, "goroutines to settle", func() bool { return runtime.NumGoroutine() <= base })
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
 	}
 }

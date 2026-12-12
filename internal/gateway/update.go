@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"crypto/ed25519"
-	"fmt"
 	"strconv"
 	"time"
 )
@@ -70,13 +69,7 @@ func SignUpdate(key ed25519.PrivateKey, planeID, nodeID, sha string, size int64,
 // timestamp window and signature. Replay of the nonce is the caller's to
 // check, with a NonceCache.
 func VerifyUpdate(planePub ed25519.PublicKey, planeID, nodeID string, u NodeUpdate, now time.Time) error {
-	if u.NodeID != nodeID {
-		return fmt.Errorf("update is for node %q, not %q", u.NodeID, nodeID)
-	}
-	if len(u.Nonce) != NonceSize {
-		return fmt.Errorf("nonce is %d bytes", len(u.Nonce))
-	}
-	return Verify(planePub, Proof{Time: u.Time, Sig: u.Sig}, now, func(ts int64) []byte {
+	return verifyOrder(planePub, nodeID, u.NodeID, u.Nonce, Proof{Time: u.Time, Sig: u.Sig}, now, func(ts int64) []byte {
 		return UpdatePayload(u.Nonce, planeID, nodeID, ts, u.SHA256, u.Size, u.Version)
 	})
 }

@@ -48,24 +48,14 @@ func localPath(ctx context.Context, p, what string) (string, error) {
 
 const descSync = `Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default the destination mirrors the source: files the source no longer has are deleted, but only in a destination fleet_sync created, and never ones the ignore rules cover (build output on the node is kept). The default destination is the node's workspace/<source directory name>. source is a path on this machine; local agents only.`
 
-const schemaSync = `{"type":"object","properties":{
-"source":{"type":"string","description":"Absolute local directory to push"},
-"node":{"type":"string","description":"Node hostname or ID"},
-"nodes":{"type":"array","items":{"type":"string"},"description":"Several nodes at once: hostnames or IDs, \"all\", \"tag:<tag>\" or \"os:<os>\""},
-"dest":{"type":"string","description":"Destination directory on the node; relative paths are under its workspace (default: workspace/<source name>)"},
-"delete":{"type":"boolean","description":"Delete files the source no longer has (default true)"},
-"exclude":{"type":"array","items":{"type":"string"},"description":"Extra gitignore-style patterns to leave out"},
-"dry_run":{"type":"boolean","description":"Report what would change without changing anything"}
-},"required":["source"],"additionalProperties":false}`
-
 type syncArgs struct {
-	Source  string   `json:"source"`
-	Node    string   `json:"node"`
-	Nodes   []string `json:"nodes"`
-	Dest    string   `json:"dest"`
-	Delete  *bool    `json:"delete"`
-	Exclude []string `json:"exclude"`
-	DryRun  bool     `json:"dry_run"`
+	Source  string   `json:"source" req:"" desc:"Absolute local directory to push"`
+	Node    string   `json:"node" desc:"Node hostname or ID"`
+	Nodes   []string `json:"nodes" desc:"Several nodes at once: hostnames or IDs, \"all\", \"tag:<tag>\" or \"os:<os>\""`
+	Dest    string   `json:"dest" desc:"Destination directory on the node; relative paths are under its workspace (default: workspace/<source name>)"`
+	Delete  *bool    `json:"delete" desc:"Delete files the source no longer has (default true)"`
+	Exclude []string `json:"exclude" desc:"Extra gitignore-style patterns to leave out"`
+	DryRun  bool     `json:"dry_run" desc:"Report what would change without changing anything"`
 }
 
 func (p *Plane) toolSync(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
@@ -270,22 +260,16 @@ func listPaths(w *strings.Builder, label string, paths []string) {
 
 const descDownload = `Pull a file or directory from a node to this machine, such as build artifacts, test reports or logs. A directory is copied recursively into dest (existing files there are overwritten, others kept); a file is written to dest, or into dest if it is an existing directory. dest is an absolute path on this machine; local agents only. Relative node paths are under the node's workspace.`
 
-const schemaDownload = `{"type":"object","properties":{
-"node":{"type":"string","description":"Node hostname or ID"},
-"path":{"type":"string","description":"File or directory on the node"},
-"dest":{"type":"string","description":"Absolute local path to write to"},
-"exclude":{"type":"array","items":{"type":"string"},"description":"Gitignore-style patterns to leave out of a directory"},
-"max_mb":{"type":"number","description":"Fail if the content exceeds this many MB (default 1024, max 16384)"}
-},"required":["node","path","dest"],"additionalProperties":false}`
+type downloadArgs struct {
+	nodeArg
+	Path    string   `json:"path" req:"" desc:"File or directory on the node"`
+	Dest    string   `json:"dest" req:"" desc:"Absolute local path to write to"`
+	Exclude []string `json:"exclude" desc:"Gitignore-style patterns to leave out of a directory"`
+	MaxMB   float64  `json:"max_mb" desc:"Fail if the content exceeds this many MB (default 1024, max 16384)"`
+}
 
 func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
-	var req struct {
-		Node    string   `json:"node"`
-		Path    string   `json:"path"`
-		Dest    string   `json:"dest"`
-		Exclude []string `json:"exclude"`
-		MaxMB   float64  `json:"max_mb"`
-	}
+	var req downloadArgs
 	if err := decode(args, &req); err != nil {
 		return nil, err
 	}
