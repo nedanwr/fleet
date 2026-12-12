@@ -6,13 +6,16 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 )
 
@@ -127,6 +130,22 @@ func (s *Server) Handle(ctx context.Context, raw []byte) []byte {
 	return encode(out)
 }
 
+// idKey keys a JSON-RPC ID for cancellation: strings are decoded, so "a"
+// and "\u0061" match, while numbers stay as sent, since a client cancels
+// with the ID it used. 1 and "1" stay distinct; null or missing gives "",
+// which never matches a call.
+func idKey(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	var s string
+	switch {
+	case len(raw) == 0 || string(raw) == "null":
+		return ""
+	case raw[0] == '"' && json.Unmarshal(raw, &s) == nil:
+		return strconv.Quote(s)
+	}
+	return string(raw)
+}
+
 func encode(r response) []byte {
 	b, err := json.Marshal(r)
 	if err != nil {
@@ -223,7 +242,15 @@ const maxMessage = 32 << 20
 // HTTPHandler serves the streamable HTTP transport. Each POST carries one
 // JSON-RPC message and gets a JSON answer (or 202 for notifications). The
 // server opens no event streams, so GET is refused as the spec allows.
+// initialize hands out an Mcp-Session-Id; within that session a
+// notifications/cancelled POST cancels the call it names. Clients without a
+// session cancel a call by aborting its POST. Sessions are scoped to the
+// request's credentials, so one client cannot cancel another's calls.
 func (s *Server) HTTPHandler() http.Handler {
+	var (
+		mu       sync.Mutex
+		inflight = map[string]context.CancelFunc{} // session ID + request ID
+	)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost:
@@ -240,7 +267,48 @@ func (s *Server) HTTPHandler() http.Handler {
 			http.Error(w, "message too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		out := s.Handle(r.Context(), body)
+		ctx := r.Context()
+		var m message
+		json.Unmarshal(body, &m) //nolint:errcheck // Handle reports bad messages
+		sid := r.Header.Get("Mcp-Session-Id")
+		if m.Method == "initialize" {
+			sid = rand.Text()
+			w.Header().Set("Mcp-Session-Id", sid)
+		}
+		key := r.Header.Get("Authorization") + "\x00" + sid + "\x00"
+		if m.Method == "notifications/cancelled" && sid != "" {
+			var p struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			json.Unmarshal(m.Params, &p) //nolint:errcheck
+			mu.Lock()
+			if cancel := inflight[key+idKey(p.RequestID)]; cancel != nil {
+				cancel()
+			}
+			mu.Unlock()
+		} else if m.Method != "" && len(m.ID) > 0 && string(m.ID) != "null" && sid != "" {
+			key += idKey(m.ID)
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			defer cancel()
+			mu.Lock()
+			_, dup := inflight[key]
+			if !dup {
+				inflight[key] = cancel
+			}
+			mu.Unlock()
+			if dup {
+				w.Header().Set("Content-Type", "application/json")
+				w.Write(encode(response{JSONRPC: "2.0", ID: m.ID, Error: &rpcError{codeInvalidRequest, "request ID already in use"}})) //nolint:errcheck
+				return
+			}
+			defer func() {
+				mu.Lock()
+				delete(inflight, key)
+				mu.Unlock()
+			}()
+		}
+		out := s.Handle(ctx, body)
 		if out == nil {
 			w.WriteHeader(http.StatusAccepted)
 			return
@@ -260,12 +328,17 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 	})
 }
 
+// maxInflight bounds the requests Relay runs or holds answers for at once.
+const maxInflight = 16
+
 // Relay reads newline-delimited JSON-RPC messages from r, passes each to
 // handle concurrently and writes non-empty answers to w, one per line. A
 // notifications/cancelled message cancels the context of the request it
 // names. If handle fails, the request gets a JSON-RPC error carrying the
-// error's text. The fleet plane mcp stdio bridge uses it to forward to a
-// running plane.
+// error's text. Past maxInflight outstanding requests, a request is refused
+// at once with an error. Once a write to w fails, Relay stops accepting
+// work and returns that error. The fleet plane mcp stdio bridge uses it to
+// forward to a running plane.
 func Relay(ctx context.Context, r io.Reader, w io.Writer, handle func(context.Context, []byte) ([]byte, error)) error {
 	ctx, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
@@ -274,16 +347,59 @@ func Relay(ctx context.Context, r io.Reader, w io.Writer, handle func(context.Co
 		mu       sync.Mutex
 		inflight = map[string]context.CancelFunc{}
 		wg       sync.WaitGroup
+		werr     error // guarded by wmu
+		slots    = make(chan struct{}, maxInflight)
+		refusals = make(chan struct{}, maxInflight)
 	)
 	write := func(b []byte) {
 		wmu.Lock()
 		defer wmu.Unlock()
-		w.Write(append(b, '\n')) //nolint:errcheck // the client went away
+		if werr == nil {
+			if _, werr = w.Write(append(b, '\n')); werr != nil {
+				cancelAll() // the client went away: stop taking work
+			}
+		}
 	}
+	// Scan in its own goroutine so cancellation does not wait on a read
+	// that may never finish; that goroutine is left blocked until r ends.
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), maxMessage)
-	for sc.Scan() {
-		line := slices.Clone(sc.Bytes())
+	lines := make(chan []byte)
+	go func() {
+		defer close(lines)
+		for sc.Scan() {
+			select {
+			case lines <- slices.Clone(sc.Bytes()):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	for {
+		var line []byte
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				// Input ended: let calls in flight finish and answer.
+				err := sc.Err()
+				wg.Wait()
+				if err == nil {
+					err = werr
+				}
+				return err
+			}
+			line = l
+		case <-ctx.Done(): // cancelled, or a write failed
+			wg.Wait()
+			select { // a read error that raced the cancel still comes first
+			case _, ok := <-lines:
+				if !ok && sc.Err() != nil { // closed, so the scanner is done
+					return sc.Err()
+				}
+			default:
+			}
+			return werr
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -294,14 +410,34 @@ func Relay(ctx context.Context, r io.Reader, w io.Writer, handle func(context.Co
 			}
 			json.Unmarshal(m.Params, &p) //nolint:errcheck
 			mu.Lock()
-			if cancel := inflight[string(p.RequestID)]; cancel != nil {
+			if cancel := inflight[idKey(p.RequestID)]; cancel != nil {
 				cancel()
 			}
 			mu.Unlock()
 			continue
 		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			// Refuse off the read loop, so a stalled client cannot hold up
+			// cancellations. Past maxInflight pending refusals, the request
+			// is dropped unanswered.
+			if len(m.ID) > 0 && string(m.ID) != "null" && m.Method != "" {
+				select {
+				case refusals <- struct{}{}:
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						write(encode(response{JSONRPC: "2.0", ID: m.ID, Error: &rpcError{codeInternal, "too many requests in flight"}}))
+						<-refusals
+					}()
+				default:
+				}
+			}
+			continue
+		}
 		rctx, cancel := context.WithCancel(ctx)
-		key := string(m.ID)
+		key := idKey(m.ID)
 		if key != "" {
 			mu.Lock()
 			inflight[key] = cancel
@@ -310,6 +446,7 @@ func Relay(ctx context.Context, r io.Reader, w io.Writer, handle func(context.Co
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() { <-slots }()
 			defer cancel()
 			out, err := handle(rctx, line)
 			if key != "" {
@@ -328,8 +465,4 @@ func Relay(ctx context.Context, r io.Reader, w io.Writer, handle func(context.Co
 			}
 		}()
 	}
-	// Input ended: let calls in flight finish and answer.
-	err := sc.Err()
-	wg.Wait()
-	return err
 }
