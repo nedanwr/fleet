@@ -14,6 +14,7 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/nedanwr/fleet/internal/install"
 	"github.com/nedanwr/fleet/internal/release"
 	"github.com/nedanwr/fleet/internal/version"
 )
@@ -69,11 +70,9 @@ type Binaries struct {
 // the plane executable, its dist/ folder, and the state directory's bin/.
 func DefaultBinaryDirs(stateDir string) []string {
 	var dirs []string
-	if exe, err := os.Executable(); err == nil {
-		if exe, err = filepath.EvalSymlinks(exe); err == nil {
-			d := filepath.Dir(exe)
-			dirs = append(dirs, d, filepath.Join(d, "dist"), filepath.Join(d, "..", "dist"))
-		}
+	if exe, err := install.Self(); err == nil {
+		d := filepath.Dir(exe)
+		dirs = append(dirs, d, filepath.Join(d, "dist"), filepath.Join(d, "..", "dist"))
 	}
 	return append(dirs, filepath.Join(stateDir, "bin"))
 }
@@ -99,12 +98,9 @@ func errNoBinary(goos, goarch string) error {
 
 // find searches dirs for the node binary for goos/goarch.
 func (b Binaries) find(dirs []string, goos, goarch string) (string, bool) {
-	ext := ""
-	if goos == "windows" {
-		ext = ".exe"
-	}
+	ext := release.Exe("", goos)
 	names := []string{
-		fmt.Sprintf("fleet-node_%s_%s%s", goos, goarch, ext),
+		release.AssetName("fleet-node", goos, goarch),
 		filepath.Join(goos+"_"+goarch, "fleet-node"+ext),
 	}
 	if goos == runtime.GOOS && goarch == runtime.GOARCH {
@@ -299,10 +295,7 @@ func (p *Plane) handleDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	name := "fleet-node"
-	if goos == "windows" {
-		name += ".exe"
-	}
+	name := release.Exe("fleet-node", goos)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	http.ServeContent(w, r, name, fi.ModTime(), f)

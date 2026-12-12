@@ -375,3 +375,47 @@ func TestBinariesFind(t *testing.T) {
 		t.Fatal("unsupported platform found")
 	}
 }
+
+func TestAdminErrors(t *testing.T) {
+	h := newHarness(t)
+	h.startNode("plain")
+	srv := httptest.NewServer(h.p.AdminHandler())
+	defer srv.Close()
+	do := func(method, path, body string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+	for _, c := range []struct{ method, path, body string }{
+		{"DELETE", "/admin/mcp-tokens/nope", `{"error":"no such token"}` + "\n"},
+		{"DELETE", "/admin/secrets/NOPE", `{"error":"no such secret"}` + "\n"},
+		{"DELETE", "/admin/nodes/nope", `{"error":"no such node"}` + "\n"},
+	} {
+		if code, body := do(c.method, c.path, ""); code != 404 || body != c.body {
+			t.Errorf("%s %s: %d %q", c.method, c.path, code, body)
+		}
+	}
+	if code, body := do("PUT", "/admin/secrets/KEY", `{"value":"value","scope":["*"]}`); code != 204 || body != "" {
+		t.Fatalf("set secret: %d %q", code, body)
+	}
+	if code, body := do("DELETE", "/admin/secrets/KEY", ""); code != 204 || body != "" {
+		t.Fatalf("delete secret: %d %q", code, body)
+	}
+	// Protocol failures carry the message without the code prefix.
+	if code, body := do("PUT", "/admin/nodes/plain/elevation", `{"elevation":"off"}`); code != 501 ||
+		body != `{"error":"plain runs without a supervisor, so it cannot elevate"}`+"\n" {
+		t.Fatalf("elevation: %d %q", code, body)
+	}
+	if code, body := do("POST", "/admin/nodes/nope/update", ""); code != 404 || strings.Contains(body, "not_found") {
+		t.Fatalf("update: %d %q", code, body)
+	}
+	if code, body := do("PUT", "/admin/nodes/plain/tags", `{`); code != 400 || body != `{"error":"bad request body"}`+"\n" {
+		t.Fatalf("tags: %d %q", code, body)
+	}
+}

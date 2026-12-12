@@ -68,14 +68,7 @@ func (s *Store) Secrets(ctx context.Context, names ...string) ([]Secret, error) 
 
 // DeleteSecret removes a secret.
 func (s *Store) DeleteSecret(ctx context.Context, name string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM secrets WHERE name = ?`, name)
-	if err != nil {
-		return err
-	}
-	if c, _ := res.RowsAffected(); c == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.execOne(ctx, `DELETE FROM secrets WHERE name = ?`, name)
 }
 
 func scanSecret(row interface{ Scan(...any) error }) (Secret, error) {

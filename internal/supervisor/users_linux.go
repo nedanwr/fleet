@@ -2,6 +2,8 @@ package supervisor
 
 import (
 	"errors"
+	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -60,4 +62,18 @@ func setGroups(name string, groups []string) error {
 	return diffGroups(name, groups,
 		func(g string) error { return run("addgroup", name, g) },
 		func(g string) error { return run("delgroup", name, g) })
+}
+
+func have(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
+}
+
+func firstExisting(paths ...string) string {
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return paths[len(paths)-1]
 }

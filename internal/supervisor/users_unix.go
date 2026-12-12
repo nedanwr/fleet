@@ -55,20 +55,6 @@ func run(name string, args ...string) error {
 	return nil
 }
 
-func have(name string) bool {
-	_, err := exec.LookPath(name)
-	return err == nil
-}
-
-func firstExisting(paths ...string) string {
-	for _, p := range paths {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	return paths[len(paths)-1]
-}
-
 // supplementaryGroups lists name's groups other than its primary group.
 func supplementaryGroups(name string) ([]string, error) {
 	u, err := user.Lookup(name)

@@ -351,9 +351,11 @@ func (cl *Client) Call(ctx context.Context, method string, params, result any, s
 	}
 	pc := &pcall{ch: make(chan *proto.Frame, 16), gone: make(chan struct{})}
 	cl.mu.Lock()
-	if isClosed(cl.done) {
+	select {
+	case <-cl.done:
 		cl.mu.Unlock()
 		return fmt.Errorf("ipc: connection closed: %v", cl.err)
+	default:
 	}
 	cl.pending[id] = pc
 	cl.mu.Unlock()
@@ -398,13 +400,4 @@ func (cl *Client) forget(id uint64) {
 	cl.mu.Lock()
 	delete(cl.pending, id)
 	cl.mu.Unlock()
-}
-
-func isClosed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
 }

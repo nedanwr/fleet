@@ -114,8 +114,6 @@ func utf16(s string) *uint16 {
 	return p
 }
 
-func defaultHome(string) string { return "" } // Windows creates the profile at first logon
-
 func existingUserSupported() error {
 	return errors.New("on Windows the worker can run as the managed fleet user or SYSTEM; " +
 		"an existing account would need its password, which Fleet does not store")

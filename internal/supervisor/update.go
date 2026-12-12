@@ -207,11 +207,7 @@ func (s *Supervisor) stage(path string, size int64) (string, release.File, error
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", release.File{}, err
 	}
-	name := "fleet-node.new"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	staged := filepath.Join(dir, name)
+	staged := filepath.Join(dir, release.Exe("fleet-node.new", runtime.GOOS))
 	out, err := os.OpenFile(staged, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
 	if err != nil {
 		return "", release.File{}, err
@@ -234,11 +230,7 @@ func (s *Supervisor) binary() (string, error) {
 	if s.Binary != "" {
 		return s.Binary, nil
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(exe)
+	return install.Self()
 }
 
 // restart stops the worker and ends Run with ErrRestart.

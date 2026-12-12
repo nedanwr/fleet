@@ -84,16 +84,6 @@ func Negotiate(local, remote Hello) (uint16, error) {
 	return v, nil
 }
 
-// HasFeature reports whether h advertises feature f.
-func (h Hello) HasFeature(f string) bool {
-	for _, x := range h.Features {
-		if x == f {
-			return true
-		}
-	}
-	return false
-}
-
 // IDs allocates request IDs for one side of a connection. Either side may
 // start calls, so the ID spaces are kept apart by parity: the plane (and a
 // supervisor) use even IDs, a node worker uses odd IDs. A receiver can tell

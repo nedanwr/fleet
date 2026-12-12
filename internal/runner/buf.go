@@ -72,12 +72,6 @@ func (b *capBuf) Bytes() []byte {
 	return append(out, tail...)
 }
 
-// TailLines returns the last n lines of output.
-func (b *capBuf) TailLines(n int) []byte {
-	all := b.Bytes()
-	return lastLines(all, n)
-}
-
 func lastLines(b []byte, n int) []byte {
 	if n <= 0 {
 		return nil

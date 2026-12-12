@@ -73,9 +73,13 @@ const MaxBinarySize = 512 << 20
 // AssetName is a binary's name in a release: fleet-node_linux_amd64, or
 // fleet-node_windows_arm64.exe.
 func AssetName(cmd, goos, goarch string) string {
-	name := cmd + "_" + goos + "_" + goarch
+	return Exe(cmd+"_"+goos+"_"+goarch, goos)
+}
+
+// Exe returns name with the executable suffix goos needs.
+func Exe(name, goos string) string {
 	if goos == "windows" {
-		name += ".exe"
+		return name + ".exe"
 	}
 	return name
 }

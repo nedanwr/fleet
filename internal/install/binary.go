@@ -11,6 +11,15 @@ import (
 	"time"
 )
 
+// Self is this executable, with symlinks resolved.
+func Self() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(exe)
+}
+
 // SystemBinary is where the node binary is installed, so the service keeps
 // working after the downloaded copy is gone: /usr/local/bin/fleet-node, or
 // %ProgramFiles%\Fleet\fleet-node.exe on Windows.

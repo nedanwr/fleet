@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/nedanwr/fleet/internal/install"
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/planesvc"
 )
@@ -125,11 +126,8 @@ func serviceInstall(args []string) error {
 		return fmt.Errorf("a plane is already running for %s (in a terminal?); stop it, then run this again", state)
 	}
 
-	exe, err := os.Executable()
+	exe, err := install.Self()
 	if err != nil {
-		return err
-	}
-	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
 	}
 	if tmp, err := filepath.EvalSymlinks(os.TempDir()); err == nil && strings.HasPrefix(exe, tmp+string(filepath.Separator)) {

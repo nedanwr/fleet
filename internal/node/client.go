@@ -307,9 +307,6 @@ func (s *Session) Err() error {
 	return s.err
 }
 
-// NodeID returns the authenticated node's ID.
-func (s *Session) NodeID() string { return s.cfg.NodeID }
-
 // Close ends the session.
 func (s *Session) Close() {
 	s.conn.Close(websocket.StatusNormalClosure, "") //nolint:errcheck

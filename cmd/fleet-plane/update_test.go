@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/nedanwr/fleet/internal/install"
 )
 
 func TestUpdatePlaneArgs(t *testing.T) {
@@ -43,7 +45,7 @@ func TestRestartSelf(t *testing.T) {
 			os.Exit(7)
 		}
 		os.Setenv("FLEET_TEST_RESTART", "1")
-		exe, err := selfPath()
+		exe, err := install.Self()
 		if err != nil {
 			os.Exit(3)
 		}

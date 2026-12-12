@@ -21,6 +21,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/nedanwr/fleet/internal/fleetcmd"
+	"github.com/nedanwr/fleet/internal/install"
 	"github.com/nedanwr/fleet/internal/mcp"
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/runner"
@@ -215,7 +216,7 @@ func serve(args []string) error {
 	log.Info(startMarker, "pid", os.Getpid())
 	// The binary to restart on after the dashboard updates the plane,
 	// resolved now: on Windows the update moves the running file aside.
-	exe, err := selfPath()
+	exe, err := install.Self()
 	if err != nil {
 		log.Warn("updating the plane from the dashboard is off: cannot find its binary", "err", err)
 		exe = ""
@@ -247,18 +248,40 @@ func serve(args []string) error {
 	return err
 }
 
-func admin(state string) (*plane.AdminClient, context.Context, context.CancelFunc) {
+// adminCmd parses args and, if between min and max arguments remain (max < 0
+// for no limit), returns a client for the plane's admin socket. Otherwise it
+// prints the usage and returns want as the error.
+func adminCmd(fs *flag.FlagSet, state *string, args []string, min, max int, want string) (*plane.AdminClient, context.Context, context.CancelFunc, error) {
+	if err := fs.Parse(args); err != nil {
+		return nil, nil, nil, err
+	}
+	if n := fs.NArg(); n < min || max >= 0 && n > max {
+		fs.Usage()
+		return nil, nil, nil, errors.New(want)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	return plane.NewAdminClient(plane.SocketPath(state)), ctx, cancel
+	return plane.NewAdminClient(plane.SocketPath(*state)), ctx, cancel, nil
+}
+
+func table(header string) *tabwriter.Writer {
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, header)
+	return tw
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 func token(args []string) error {
 	fs, state := flags("token", "")
 	ttl := fs.Duration("ttl", plane.DefaultTokenTTL, "how long the token stays valid")
-	if err := fs.Parse(args); err != nil {
+	ac, ctx, cancel, err := adminCmd(fs, state, args, 0, -1, "")
+	if err != nil {
 		return err
 	}
-	ac, ctx, cancel := admin(*state)
 	defer cancel()
 	res, err := ac.Token(ctx, *ttl)
 	if err != nil {
@@ -276,35 +299,32 @@ func token(args []string) error {
 func nodes(args []string) error {
 	fs, state := flags("nodes", "")
 	asJSON := fs.Bool("json", false, "print JSON")
-	if err := fs.Parse(args); err != nil {
+	ac, ctx, cancel, err := adminCmd(fs, state, args, 0, -1, "")
+	if err != nil {
 		return err
 	}
-	ac, ctx, cancel := admin(*state)
 	defer cancel()
 	list, err := ac.Nodes(ctx)
 	if err != nil {
 		return err
 	}
 	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(list)
+		return printJSON(list)
 	}
 	if len(list) == 0 {
 		fmt.Fprintln(os.Stderr, "No nodes paired yet. Run 'fleet plane token' to add one.")
 		return nil
 	}
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tHOSTNAME\tOS/ARCH\tSTATUS\tVERSION\tKEY")
+	tw := table("ID\tHOSTNAME\tOS/ARCH\tSTATUS\tVERSION\tKEY")
 	for _, n := range list {
 		var prof struct{ OS, Arch, Software string }
 		json.Unmarshal(n.Profile, &prof) //nolint:errcheck
 		status := "offline"
 		switch {
 		case n.Online:
-			status = "online " + ago(n.Since)
+			status = "online " + plane.Ago(time.Since(n.Since))
 		case !n.LastSeen.IsZero():
-			status = "offline, seen " + ago(n.LastSeen) + " ago"
+			status = "offline, seen " + plane.Ago(time.Since(n.LastSeen)) + " ago"
 		}
 		sw := prof.Software
 		switch {
@@ -318,30 +338,12 @@ func nodes(args []string) error {
 	return tw.Flush()
 }
 
-func ago(t time.Time) string {
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return fmt.Sprintf("%ds", int(d.Seconds()))
-	case d < time.Hour:
-		return fmt.Sprintf("%dm", int(d.Minutes()))
-	case d < 48*time.Hour:
-		return fmt.Sprintf("%dh", int(d.Hours()))
-	default:
-		return fmt.Sprintf("%dd", int(d.Hours()/24))
-	}
-}
-
 func revoke(args []string) error {
 	fs, state := flags("revoke", "<node-id>")
-	if err := fs.Parse(args); err != nil {
+	ac, ctx, cancel, err := adminCmd(fs, state, args, 1, 1, "expected one node ID")
+	if err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		fs.Usage()
-		return fmt.Errorf("expected one node ID")
-	}
-	ac, ctx, cancel := admin(*state)
 	defer cancel()
 	if err := ac.Revoke(ctx, fs.Arg(0)); err != nil {
 		return err
@@ -373,14 +375,10 @@ func note(args []string) error {
 	file := fs.String("file", "", "read the note from this `file` (- for stdin)")
 	set := fs.String("set", "", "the note `text`")
 	clear := fs.Bool("clear", false, "remove the note")
-	if err := fs.Parse(args); err != nil {
+	ac, ctx, cancel, err := adminCmd(fs, state, args, 1, 1, "expected one node")
+	if err != nil {
 		return err
 	}
-	if fs.NArg() != 1 {
-		fs.Usage()
-		return fmt.Errorf("expected one node")
-	}
-	ac, ctx, cancel := admin(*state)
 	defer cancel()
 	var text string
 	switch {
@@ -424,14 +422,10 @@ func note(args []string) error {
 
 func elevation(args []string) error {
 	fs, state := flags("elevation", "<node> always|approve|off")
-	if err := fs.Parse(args); err != nil {
+	ac, ctx, cancel, err := adminCmd(fs, state, args, 2, 2, "expected a node and a setting")
+	if err != nil {
 		return err
 	}
-	if fs.NArg() != 2 {
-		fs.Usage()
-		return fmt.Errorf("expected a node and a setting")
-	}
-	ac, ctx, cancel := admin(*state)
 	defer cancel()
 	res, err := ac.SetElevation(ctx, fs.Arg(0), fs.Arg(1))
 	if err != nil {
@@ -493,14 +487,10 @@ func pushInstall(args []string) error {
 
 func tag(args []string) error {
 	fs, state := flags("tag", "<node> [tag...]")
-	if err := fs.Parse(args); err != nil {
+	ac, ctx, cancel, err := adminCmd(fs, state, args, 1, -1, "expected a node")
+	if err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		fs.Usage()
-		return fmt.Errorf("expected a node")
-	}
-	ac, ctx, cancel := admin(*state)
 	defer cancel()
 	tags := fs.Args()[1:]
 	if err := ac.SetTags(ctx, fs.Arg(0), tags); err != nil {
@@ -519,26 +509,23 @@ func audit(args []string) error {
 	node := fs.String("node", "", "only this `node` (hostname or ID)")
 	limit := fs.Int("n", 50, "show this many entries")
 	asJSON := fs.Bool("json", false, "print JSON")
-	if err := fs.Parse(args); err != nil {
+	ac, ctx, cancel, err := adminCmd(fs, state, args, 0, -1, "")
+	if err != nil {
 		return err
 	}
-	ac, ctx, cancel := admin(*state)
 	defer cancel()
 	list, err := ac.Audit(ctx, *node, *limit)
 	if err != nil {
 		return err
 	}
 	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(list)
+		return printJSON(list)
 	}
 	if len(list) == 0 {
 		fmt.Fprintln(os.Stderr, "No tool calls recorded yet.")
 		return nil
 	}
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "TIME\tVIA\tTOOL\tNODE\tAS\tEXIT\tDURATION\tCOMMAND")
+	tw := table("TIME\tVIA\tTOOL\tNODE\tAS\tEXIT\tDURATION\tCOMMAND")
 	for i := len(list) - 1; i >= 0; i-- {
 		e := list[i]
 		exit := "-"
@@ -575,10 +562,10 @@ func mcpToken(args []string) error {
 		return fmt.Errorf("expected create, list or revoke")
 	}
 	action := args[0]
-	if err := fs.Parse(args[1:]); err != nil {
+	ac, ctx, cancel, err := adminCmd(fs, state, args[1:], 0, -1, "")
+	if err != nil {
 		return err
 	}
-	ac, ctx, cancel := admin(*state)
 	defer cancel()
 	switch action {
 	case "create":
@@ -602,12 +589,11 @@ func mcpToken(args []string) error {
 			fmt.Fprintln(os.Stderr, "No MCP tokens. Local agents need none ('fleet plane mcp').")
 			return nil
 		}
-		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "ID\tNAME\tCREATED\tLAST USED")
+		tw := table("ID\tNAME\tCREATED\tLAST USED")
 		for _, t := range list {
 			used := "never"
 			if !t.LastUsed.IsZero() {
-				used = ago(t.LastUsed) + " ago"
+				used = plane.Ago(time.Since(t.LastUsed)) + " ago"
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", t.ID, t.Name, t.Created.Local().Format("2006-01-02"), used)
 		}
@@ -658,14 +644,14 @@ func secret(args []string) error {
 	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		name, rest = rest[0], rest[1:]
 	}
-	if err := fs.Parse(rest); err != nil {
+	ac, ctx, cancel, err := adminCmd(fs, state, rest, 0, -1, "")
+	if err != nil {
 		return err
 	}
+	defer cancel()
 	if name == "" && fs.NArg() > 0 {
 		name = fs.Arg(0)
 	}
-	ac, ctx, cancel := admin(*state)
-	defer cancel()
 	switch action {
 	case "set":
 		if name == "" {
@@ -699,8 +685,7 @@ func secret(args []string) error {
 			fmt.Fprintln(os.Stderr, "No secrets. Add one with 'fleet plane secret set <name> --node <node>'.")
 			return nil
 		}
-		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tNODES\tUPDATED")
+		tw := table("NAME\tNODES\tUPDATED")
 		for _, s := range list {
 			updated := s.Updated
 			if t, err := time.Parse(time.RFC3339, s.Updated); err == nil {

@@ -2,6 +2,7 @@ package plane
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -70,7 +71,7 @@ type handler func(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Res
 
 // MCP returns the MCP server exposing Fleet's tools.
 func (p *Plane) MCP() *mcp.Server {
-	ro, no, yes := mcp.Annotations{ReadOnlyHint: ptr(true)}, ptr(false), ptr(true)
+	ro, no, yes := mcp.Annotations{ReadOnlyHint: new(true)}, new(false), new(true)
 	mutating := mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes, OpenWorldHint: yes}
 	defs := []struct {
 		name   string
@@ -106,8 +107,6 @@ func (p *Plane) MCP() *mcp.Server {
 	s.Logger = p.log
 	return s
 }
-
-func ptr[T any](v T) *T { return &v }
 
 // audited wraps a tool so every call lands in the audit log.
 func (p *Plane) audited(name string, h handler) func(context.Context, json.RawMessage) (*mcp.Result, error) {
@@ -224,14 +223,15 @@ func (p *Plane) online(ctx context.Context, a *audit, ref string) (*target, erro
 	if !t.Online {
 		seen := "never connected"
 		if !t.LastSeen.IsZero() {
-			seen = "last seen " + ago(p.now().Sub(t.LastSeen)) + " ago"
+			seen = "last seen " + Ago(p.now().Sub(t.LastSeen)) + " ago"
 		}
 		return nil, fmt.Errorf("node %s is offline (%s)", t.Hostname, seen)
 	}
 	return t, nil
 }
 
-func ago(d time.Duration) string {
+// Ago formats d briefly: 42s, 5m, 30h, 3d.
+func Ago(d time.Duration) string {
 	switch {
 	case d < time.Minute:
 		return fmt.Sprintf("%ds", int(d.Seconds()))
@@ -252,19 +252,26 @@ func decode(args json.RawMessage, v any) error {
 	return nil
 }
 
-// callErr turns a node error into a message for the agent.
+// nodeArgs decodes a single-node tool's arguments into req and resolves the
+// node they name (node points into req), which must be online.
+func (p *Plane) nodeArgs(ctx context.Context, a *audit, args json.RawMessage, req any, node *string) (*target, error) {
+	if err := decode(args, req); err != nil {
+		return nil, err
+	}
+	return p.online(ctx, a, *node)
+}
+
+// callErr turns a node error (nil included) into a message for the agent.
 func callErr(t *target, err error) error {
 	var pe *proto.Error
-	if errors.As(err, &pe) {
-		switch pe.Code {
-		case proto.CodeUnavailable:
-			return fmt.Errorf("%s: %s", t.Hostname, pe.Message)
-		case proto.CodeUnsupported:
-			return fmt.Errorf("%s: %s (the node may run an older fleet-node; update it)", t.Hostname, pe.Message)
-		}
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &pe) && pe.Code == proto.CodeUnsupported:
+		return fmt.Errorf("%s: %s (the node may run an older fleet-node; update it)", t.Hostname, pe.Message)
+	case pe != nil:
 		return fmt.Errorf("%s: %s", t.Hostname, pe.Message)
-	}
-	if errors.Is(err, context.Canceled) {
+	case errors.Is(err, context.Canceled):
 		return errors.New("cancelled")
 	}
 	return fmt.Errorf("%s: %v", t.Hostname, err)
@@ -327,7 +334,7 @@ func (p *Plane) summary(t *target) string {
 	case t.Online:
 		status = "online"
 	case !t.LastSeen.IsZero():
-		status = "offline, last seen " + ago(p.now().Sub(t.LastSeen)) + " ago"
+		status = "offline, last seen " + Ago(p.now().Sub(t.LastSeen)) + " ago"
 	}
 	parts := []string{status, pr.OS + "/" + pr.Arch}
 	if pr.OSVersion != "" {
@@ -441,10 +448,7 @@ func (p *Plane) toolSnapshot(ctx context.Context, a *audit, args json.RawMessage
 		Node    string `json:"node"`
 		Elevate bool   `json:"elevate"`
 	}
-	if err := decode(args, &req); err != nil {
-		return nil, err
-	}
-	t, err := p.online(ctx, a, req.Node)
+	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
 	}
@@ -550,10 +554,7 @@ func (p *Plane) toolExec(ctx context.Context, a *audit, args json.RawMessage) (*
 		Node string `json:"node"`
 		execArgsJSON
 	}
-	if err := decode(args, &req); err != nil {
-		return nil, err
-	}
-	t, err := p.online(ctx, a, req.Node)
+	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
 	}
@@ -607,9 +608,7 @@ func (p *Plane) toolExecMany(ctx context.Context, a *audit, args json.RawMessage
 				return
 			}
 			o := outcome{out: streams{}, res: &tools.ExecResult{}}
-			if err := p.Call(ctx, t.ID, tools.Exec, req.request(), nil, o.out.add, o.res); err != nil {
-				o.err = callErr(t, err)
-			}
+			o.err = callErr(t, p.Call(ctx, t.ID, tools.Exec, req.request(), nil, o.out.add, o.res))
 			o.dur = p.now().Sub(start).Milliseconds()
 			results[i] = o
 		})
@@ -726,10 +725,7 @@ func (p *Plane) toolJob(ctx context.Context, a *audit, args json.RawMessage) (*m
 		Wait   float64 `json:"wait_seconds"`
 		Lines  int     `json:"lines"`
 	}
-	if err := decode(args, &req); err != nil {
-		return nil, err
-	}
-	t, err := p.online(ctx, a, req.Node)
+	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
 	}
@@ -754,7 +750,7 @@ func (p *Plane) toolJob(ctx context.Context, a *audit, args json.RawMessage) (*m
 				el = " · elevated"
 			}
 			fmt.Fprintf(&w, "%s  %s · %s · started %s ago%s\n  %s\n", j.ID, status, ms(j.DurationMS),
-				ago(p.now().Sub(j.Started)), el, commandLine(j.Command))
+				Ago(p.now().Sub(j.Started)), el, commandLine(j.Command))
 		}
 		return mcp.Text(w.String()), nil
 	}
@@ -839,10 +835,7 @@ func (p *Plane) toolShell(ctx context.Context, a *audit, args json.RawMessage) (
 		Elevate bool              `json:"elevate"`
 		Reason  string            `json:"reason"`
 	}
-	if err := decode(args, &req); err != nil {
-		return nil, err
-	}
-	t, err := p.online(ctx, a, req.Node)
+	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
 	}
@@ -866,7 +859,7 @@ func (p *Plane) toolShell(ctx context.Context, a *audit, args json.RawMessage) (
 			return mcp.Textf("No open shell sessions on %s.", t.Hostname), nil
 		}
 		for _, s := range res.Sessions {
-			fmt.Fprintf(&w, "%s  %s · %s · used %s ago\n", s.ID, s.Shell, s.Cwd, ago(p.now().Sub(s.LastUsed)))
+			fmt.Fprintf(&w, "%s  %s · %s · used %s ago\n", s.ID, s.Shell, s.Cwd, Ago(p.now().Sub(s.LastUsed)))
 		}
 		return mcp.Text(w.String()), nil
 	}
@@ -901,10 +894,7 @@ func (p *Plane) toolRead(ctx context.Context, a *audit, args json.RawMessage) (*
 		Length   int64  `json:"length"`
 		Encoding string `json:"encoding"`
 	}
-	if err := decode(args, &req); err != nil {
-		return nil, err
-	}
-	t, err := p.online(ctx, a, req.Node)
+	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
 	}
@@ -990,7 +980,7 @@ func (p *Plane) toolWrite(ctx context.Context, a *audit, args json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
-	a.Command = fmt.Sprintf("write %s (%d bytes, %s)", req.Path, len(data), cmpOr(req.Mode, tools.WriteOverwrite))
+	a.Command = fmt.Sprintf("write %s (%d bytes, %s)", req.Path, len(data), cmp.Or(req.Mode, tools.WriteOverwrite))
 	var res tools.WriteResult
 	wire := tools.WriteRequest{Path: req.Path, Mode: req.Mode, Mkdirs: req.Mkdirs, Perm: req.Perm, Size: int64(len(data))}
 	if err := p.Call(ctx, t.ID, tools.Write, wire, bytes.NewReader(data), nil, &res); err != nil {
@@ -1004,13 +994,6 @@ func (p *Plane) toolWrite(ctx context.Context, a *audit, args json.RawMessage) (
 		verb = "Created"
 	}
 	return mcp.Textf("%s %s bytes to %s on %s.", verb, num(res.Bytes), res.Path, t.Hostname), nil
-}
-
-func cmpOr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 const descLs = `List a directory on a node (default the workspace): type, size, modification time and name, optionally recursive. Relative paths are under the node's workspace.`
@@ -1031,10 +1014,7 @@ func (p *Plane) toolLs(ctx context.Context, a *audit, args json.RawMessage) (*mc
 		All   bool   `json:"all"`
 		Limit int    `json:"limit"`
 	}
-	if err := decode(args, &req); err != nil {
-		return nil, err
-	}
-	t, err := p.online(ctx, a, req.Node)
+	t, err := p.nodeArgs(ctx, a, args, &req, &req.Node)
 	if err != nil {
 		return nil, err
 	}

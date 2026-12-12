@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nedanwr/fleet/internal/fleetcmd"
+	"github.com/nedanwr/fleet/internal/install"
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/planesvc"
 	"github.com/nedanwr/fleet/internal/release"
@@ -85,7 +86,7 @@ func updatePlane(args []string) error {
 	running := err == nil
 	target, runningVersion := info.Executable, info.Version
 	if !running || target == "" {
-		if target, err = selfPath(); err != nil {
+		if target, err = install.Self(); err != nil {
 			return err
 		}
 		runningVersion = version.Version
@@ -230,15 +231,6 @@ func serviceServes(state string) bool {
 	}
 	abs, err := filepath.Abs(state)
 	return err == nil && abs == rec.State
-}
-
-// selfPath is this binary, with symlinks resolved.
-func selfPath() (string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(exe)
 }
 
 // updateNodes is 'fleet node update <node>... | --all', run by the plane

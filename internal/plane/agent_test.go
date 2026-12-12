@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,8 +19,10 @@ import (
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/mcp"
 	"github.com/nedanwr/fleet/internal/plane"
+	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/runner"
 	"github.com/nedanwr/fleet/internal/store"
+	"github.com/nedanwr/fleet/internal/tools"
 )
 
 // TestMain lets the test binary stand in for the node binary's hidden
@@ -185,7 +188,7 @@ func TestAgentTools(t *testing.T) {
 	// A shell session keeps cwd and exported variables.
 	out = h.mustTool("fleet_shell", map[string]any{"node": "node-a", "command": "mkdir -p deep/er && cd deep/er && export FOO=bar"})
 	sid := match(t, sessionRE, out)
-	out = h.mustTool("fleet_shell", map[string]any{"node": "node-a", "session": sid, "command": "echo $FOO; pwd"}, "bar\n", "/deep/er\n")
+	h.mustTool("fleet_shell", map[string]any{"node": "node-a", "session": sid, "command": "echo $FOO; pwd"}, "bar\n", "/deep/er\n")
 	h.mustTool("fleet_shell", map[string]any{"node": "node-a", "action": "list"}, sid)
 	h.mustTool("fleet_shell", map[string]any{"node": "node-a", "action": "close", "session": sid}, "closed")
 
@@ -357,3 +360,28 @@ func shortSocket(t *testing.T) string {
 }
 
 var mcpRelay = mcp.Relay
+
+// TestRunnerBadParams sends each runner method a payload that cannot decode,
+// and one unknown method: each is refused before the runner does anything.
+func TestRunnerBadParams(t *testing.T) {
+	h := newHarness(t)
+	ws := h.startNode("node-b")
+	ns, _ := h.p.Nodes(context.Background())
+	for _, m := range []string{tools.Exec, tools.Job, tools.Shell, tools.Snapshot, tools.Read, tools.Write,
+		tools.Ls, tools.Sync, tools.Download} {
+		err := h.p.Call(context.Background(), ns[0].ID, m, json.RawMessage(`[1]`), nil, nil, nil)
+		var pe *proto.Error
+		if !errors.As(err, &pe) || pe.Code != proto.CodeBadRequest ||
+			!strings.HasPrefix(pe.Message, "bad "+m+" parameters: json: cannot unmarshal array into Go value of type tools.") {
+			t.Errorf("%s: %v", m, err)
+		}
+	}
+	err := h.p.Call(context.Background(), ns[0].ID, "nope", nil, nil, nil, nil)
+	var pe *proto.Error
+	if !errors.As(err, &pe) || pe.Code != proto.CodeUnsupported || pe.Message != `method "nope" not implemented by this node` {
+		t.Errorf("unknown method: %v", err)
+	}
+	if ents, _ := os.ReadDir(ws); len(ents) != 0 {
+		t.Errorf("workspace touched: %v", ents)
+	}
+}

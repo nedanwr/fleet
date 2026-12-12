@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/nedanwr/fleet/internal/release"
 )
 
 // Role is a part of Fleet that has its own binary.
@@ -42,10 +44,7 @@ func (r Role) Other() Role {
 // Binary is the role's executable name: fleet-node, or fleet-node.exe on
 // Windows.
 func (r Role) Binary() string {
-	if runtime.GOOS == "windows" {
-		return "fleet-" + string(r) + ".exe"
-	}
-	return "fleet-" + string(r)
+	return release.Exe("fleet-"+string(r), runtime.GOOS)
 }
 
 // Command is how users type the role: "fleet node".

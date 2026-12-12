@@ -208,7 +208,7 @@ func TestSecrets(t *testing.T) {
 		t.Fatalf("stored output holds the value (%v)", err)
 	}
 	// Shell sessions resolve too; reading a file holding the value is redacted.
-	out = h.mustTool("fleet_shell", map[string]any{"node": "node-a", "env": map[string]string{"TOKEN": "secret://api"},
+	h.mustTool("fleet_shell", map[string]any{"node": "node-a", "env": map[string]string{"TOKEN": "secret://api"},
 		"command": `printf '%s' "$TOKEN" > token.txt; echo ok`}, "ok")
 	h.mustTool("fleet_read", map[string]any{"node": "node-a", "path": "token.txt"}, "[redacted secret://api]")
 	if r := h.tool("fleet_read", map[string]any{"node": "node-a", "path": "token.txt", "encoding": "base64"}); strings.Contains(r.text, "aHVudGVy") {

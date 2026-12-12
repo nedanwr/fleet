@@ -331,7 +331,7 @@ func (r *Runner) runStep(ctx context.Context, j *job, s *step, st *state, env ma
 	defer j.mu.Unlock()
 	s.ended, s.running, s.exit, s.timedOut = time.Now(), false, exit, timedOut
 	if err != nil {
-		s.err = fmtErr(err)
+		s.err = err.Error()
 		if s.exit == 0 {
 			s.exit = -1
 		}

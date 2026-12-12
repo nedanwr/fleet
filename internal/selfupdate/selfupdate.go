@@ -388,12 +388,7 @@ func copyFile(src, dst string) (release.File, error) {
 	return f, err
 }
 
-func exeName(cmd string) string {
-	if runtime.GOOS == "windows" {
-		return cmd + ".exe"
-	}
-	return cmd
-}
+func exeName(cmd string) string { return release.Exe(cmd, runtime.GOOS) }
 
 func sameFile(a, b string) bool {
 	fa, err1 := os.Stat(a)

@@ -279,11 +279,8 @@ func supervise(args []string) error {
 		log = slog.New(slog.NewTextHandler(f, nil))
 	}
 	// The binary node.update replaces, and restarts from.
-	exe, err := os.Executable()
+	exe, err := install.Self()
 	if err != nil {
-		return err
-	}
-	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
 	}
 	// Nodes installed before the fleet command existed get its link on
@@ -345,11 +342,8 @@ func service(args []string) error {
 		if _, err := (node.State{Dir: *state}).LoadConfig(); err != nil {
 			return err
 		}
-		exe, err := os.Executable()
+		exe, err := install.Self()
 		if err != nil {
-			return err
-		}
-		if exe, err = filepath.EvalSymlinks(exe); err != nil {
 			return err
 		}
 		if err := supervisor.InstallService(exe, *state); err != nil {

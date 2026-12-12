@@ -71,9 +71,10 @@ func TestIDs(t *testing.T) {
 	if len(id) != 14 || id[:2] != "n-" || id == NewNodeID() {
 		t.Fatalf("bad node id %q", id)
 	}
-	k, _ := keys.Generate()
-	if PlaneID(keys.Public(k)) != PlaneID(keys.Public(k)) {
-		t.Fatal("plane id not stable")
+	k1, _ := keys.Generate()
+	k2, _ := keys.Generate()
+	if PlaneID(keys.Public(k1)) == PlaneID(keys.Public(k2)) {
+		t.Fatal("different keys share a plane id")
 	}
 }
 

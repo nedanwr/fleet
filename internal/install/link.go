@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/nedanwr/fleet/internal/release"
 )
 
 // Link makes the `fleet` command in bin's directory a symlink to bin, so
@@ -16,11 +18,7 @@ import (
 // keeps the name. A file or link Fleet did not make is left alone and
 // reported. Link reports the link's path and whether it created it.
 func Link(bin string) (string, bool, error) {
-	name := "fleet"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	link := filepath.Join(filepath.Dir(bin), name)
+	link := filepath.Join(filepath.Dir(bin), release.Exe("fleet", runtime.GOOS))
 	if fi, err := os.Lstat(link); err == nil {
 		if fi.Mode()&os.ModeSymlink == 0 {
 			return link, false, fmt.Errorf("%s exists and is not a link Fleet made; leaving it", link)

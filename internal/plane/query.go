@@ -37,7 +37,7 @@ func (q outputQuery) apply(data []byte, limit int) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("bad grep pattern: %v", err)
 		}
-		return grep(splitLines(data), re, min(max0(q.Context), 10), q.MaxMatches, limit), nil
+		return grep(splitLines(data), re, min(max(q.Context, 0), 10), q.MaxMatches, limit), nil
 
 	case q.Offset != nil:
 		off := *q.Offset
@@ -65,7 +65,7 @@ func (q outputQuery) apply(data []byte, limit int) (string, error) {
 	start := q.StartLine
 	switch {
 	case start < 0:
-		start = max0(total+start) + 1
+		start = max(total+start, 0) + 1
 	case start == 0:
 		start = 1
 	}
@@ -99,8 +99,6 @@ func (q outputQuery) apply(data []byte, limit int) (string, error) {
 	return w.String(), nil
 }
 
-func max0(n int) int { return max(n, 0) }
-
 func grep(lines [][]byte, re *regexp.Regexp, ctxLines, maxMatches, limit int) string {
 	if maxMatches <= 0 {
 		maxMatches = 100
@@ -121,7 +119,7 @@ func grep(lines [][]byte, re *regexp.Regexp, ctxLines, maxMatches, limit int) st
 		if matches >= maxMatches || capped {
 			continue
 		}
-		lo, hi := max0(i-ctxLines), min(len(lines)-1, i+ctxLines)
+		lo, hi := max(i-ctxLines, 0), min(len(lines)-1, i+ctxLines)
 		if last >= 0 && lo > last+1 && ctxLines > 0 {
 			body.WriteString("--\n")
 		}
