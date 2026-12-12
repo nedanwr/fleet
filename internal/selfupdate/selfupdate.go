@@ -48,6 +48,11 @@ type Options struct {
 	Target string
 	// Current is the version Target runs, for the downgrade check.
 	Current string
+	// TargetBroken means Target did not report a version (Installed
+	// failed: it is missing or does not run), so Current is only a guess:
+	// it still guards against downgrades, but Target is never taken to be
+	// up to date.
+	TargetBroken bool
 	// Version is the release to install; empty for the newest.
 	Version string
 	// Binary installs this local file instead of downloading a release.
@@ -64,15 +69,22 @@ type Options struct {
 	AllowDowngrade bool
 }
 
-// Installed is the version the binary at target reports, or fallback if
-// it does not say. It can differ from the running plane's version when the
-// binary was replaced without a restart (--no-restart, or a failed one).
-func Installed(ctx context.Context, target, fallback string) string {
+// Installed is the version the binary at target reports. It can differ
+// from the running plane's version when the binary was replaced without a
+// restart (--no-restart, or a failed one). When target is missing, does not
+// run or does not say, it returns fallback with the error; pass
+// Options.TargetBroken then, so the binary is replaced rather than taken to
+// be up to date.
+func Installed(ctx context.Context, target, fallback string) (string, error) {
 	line, err := release.Probe(ctx, target, PlaneCmd)
-	if f := strings.Fields(line); err == nil && len(f) > 1 {
-		return f[1]
+	if err != nil {
+		return fallback, fmt.Errorf("%s does not run: %w", target, err)
 	}
-	return fallback
+	f := strings.Fields(line)
+	if len(f) < 2 {
+		return fallback, fmt.Errorf("%s does not say its version", target)
+	}
+	return f[1], nil
 }
 
 // ErrNoKey means this build cannot check release signatures.
@@ -128,7 +140,7 @@ func Prepare(ctx context.Context, o Options) (*Staged, error) {
 			}
 			// Newer than any release (a pre-release since withdrawn, say):
 			// nothing to do unless a version is asked for.
-			if c, ok := release.Compare(s.To, o.Current); ok && c < 0 {
+			if c, ok := release.Compare(s.To, o.Current); ok && c < 0 && !o.TargetBroken {
 				s.To, s.UpToDate = o.Current, true
 				return s, nil
 			}
@@ -137,7 +149,7 @@ func Prepare(ctx context.Context, o Options) (*Staged, error) {
 			return nil, err
 		}
 		s.release = true
-		if s.To == o.Current {
+		if s.To == o.Current && !o.TargetBroken {
 			s.UpToDate = true
 			return s, nil
 		}
@@ -241,7 +253,7 @@ func (s *Staged) local() error {
 		if err != nil {
 			return err
 		}
-		if m.Version == o.Current {
+		if m.Version == o.Current && !o.TargetBroken {
 			s.UpToDate, s.To = true, m.Version
 			return nil
 		}

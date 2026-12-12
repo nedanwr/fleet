@@ -161,6 +161,13 @@ func TestUpdateFromRelease(t *testing.T) {
 			t.Fatalf("up to date at %s: %+v, %v", cur, s, err)
 		}
 	}
+	// A target that did not report its version is replaced, not taken to
+	// be up to date.
+	s, err = Prepare(ctx, Options{Target: target, Current: "v0.2.0", TargetBroken: true})
+	if err != nil || s.UpToDate || s.To != "v0.2.0" {
+		t.Fatalf("broken target: %+v, %v", s, err)
+	}
+	s.Close()
 	// A retry on the same version finishes a sibling an earlier update
 	// left behind, without staging the plane again.
 	os.WriteFile(sibling, fakeBinary(NodeCmd, "v0.1.0"), 0o755)
@@ -355,10 +362,10 @@ func TestUpdateFromLocalBinary(t *testing.T) {
 func TestInstalled(t *testing.T) {
 	skipOnWindows(t)
 	ctx := context.Background()
-	if v := Installed(ctx, installed(t, "v0.2.0"), "v0.1.0"); v != "v0.2.0" {
-		t.Errorf("installed: %q", v)
+	if v, err := Installed(ctx, installed(t, "v0.2.0"), "v0.1.0"); err != nil || v != "v0.2.0" {
+		t.Errorf("installed: %q, %v", v, err)
 	}
-	if v := Installed(ctx, filepath.Join(t.TempDir(), "missing"), "v0.1.0"); v != "v0.1.0" {
-		t.Errorf("fallback: %q", v)
+	if v, err := Installed(ctx, filepath.Join(t.TempDir(), "missing"), "v0.1.0"); err == nil || v != "v0.1.0" {
+		t.Errorf("fallback: %q, %v", v, err)
 	}
 }

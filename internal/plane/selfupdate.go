@@ -172,8 +172,11 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 	// What is installed decides what to replace and what is a downgrade:
 	// the binary may have been replaced since this plane started. From
 	// stays the running version.
-	installed := selfupdate.Installed(ctx, p.exe, version.Version)
-	s, err := selfupdate.Prepare(ctx, selfupdate.Options{Target: p.exe, Current: installed, Version: v})
+	installed, perr := selfupdate.Installed(ctx, p.exe, version.Version)
+	if perr != nil {
+		p.log.Warn("the installed plane binary did not report its version; replacing it", "err", perr)
+	}
+	s, err := selfupdate.Prepare(ctx, selfupdate.Options{Target: p.exe, Current: installed, TargetBroken: perr != nil, Version: v})
 	if err == nil {
 		defer s.Close()
 		if s.UpToDate {

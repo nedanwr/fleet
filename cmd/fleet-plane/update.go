@@ -92,7 +92,10 @@ func updatePlane(args []string) error {
 	}
 	// What is installed decides what to replace and what is a downgrade:
 	// the binary may have been replaced since the plane started.
-	current := selfupdate.Installed(ctx, target, runningVersion)
+	current, perr := selfupdate.Installed(ctx, target, runningVersion)
+	if perr != nil {
+		fmt.Fprintf(os.Stderr, "Note: %v; an update replaces it.\n", perr)
+	}
 
 	if *check {
 		latest, err := fetch.LatestPlane(ctx, current)
@@ -109,7 +112,7 @@ func updatePlane(args []string) error {
 
 	fmt.Fprintf(os.Stderr, "Updating %s (%s)...\n", target, current)
 	s, err := selfupdate.Prepare(ctx, selfupdate.Options{
-		Target: target, Current: current, Version: *want, Binary: *bin, ReleaseDir: *rel,
+		Target: target, Current: current, TargetBroken: perr != nil, Version: *want, Binary: *bin, ReleaseDir: *rel,
 		AllowUnsigned: *allowUnsigned, AllowDowngrade: *allowDowngrade,
 	})
 	if errors.Is(err, selfupdate.ErrNoKey) {
