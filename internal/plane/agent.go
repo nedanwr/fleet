@@ -176,13 +176,18 @@ func toTarget(n NodeStatus) *target {
 // resolve finds a node by ID or hostname (case-insensitive), or by a unique
 // hostname prefix.
 func (p *Plane) resolve(ctx context.Context, ref string) (*target, error) {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return nil, errors.New("node is required; call fleet_machines to list nodes")
-	}
 	nodes, err := p.Nodes(ctx)
 	if err != nil {
 		return nil, err
+	}
+	return match(nodes, ref)
+}
+
+// match is resolve over an already loaded node list.
+func match(nodes []NodeStatus, ref string) (*target, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, errors.New("node is required; call fleet_machines to list nodes")
 	}
 	var prefix []NodeStatus
 	for _, n := range nodes {
@@ -688,7 +693,7 @@ func (p *Plane) selectNodes(ctx context.Context, refs []string) ([]*target, erro
 				return nil, fmt.Errorf("no %s nodes", ref[3:])
 			}
 		default:
-			t, err := p.resolve(ctx, ref)
+			t, err := match(all, ref)
 			if err != nil {
 				return nil, err
 			}
