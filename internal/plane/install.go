@@ -141,37 +141,30 @@ func (b Binaries) cacheDir(v string) string {
 }
 
 // cached returns release v's node binary for goos/goarch from the cache,
-// or nil. Like localRelease, it needs the built-in release key to verify
-// the manifest: unsigned binaries are only handed out from Dirs or as the
-// unpinned fallback.
+// or nil; see verified.
 func (b Binaries) cached(v, goos, goarch string) *NodeBinary {
 	if b.Cache == "" || !isReleaseTag(v) {
 		return nil
 	}
-	if key, err := release.Key(); key == nil || err != nil {
-		return nil
-	}
-	path, ok := b.find([]string{b.cacheDir(v)}, goos, goarch)
-	if !ok {
-		return nil
-	}
-	nb, err := b.binaryAt(path, goos, goarch)
-	if err != nil || nb.Version != v || len(nb.ManifestSig) == 0 {
-		return nil
-	}
-	return nb
+	return b.verified([]string{b.cacheDir(v)}, v, goos, goarch)
 }
 
-// localRelease returns a node binary for goos/goarch in Defaults that a
+// localRelease returns release v's node binary for goos/goarch from
+// Defaults, or nil; see verified.
+func (b Binaries) localRelease(v, goos, goarch string) *NodeBinary {
+	return b.verified(b.Defaults, v, goos, goarch)
+}
+
+// verified returns the node binary for goos/goarch found in dirs that a
 // manifest beside it, verified with the built-in release key, says is
 // release v's, or nil. A development build has no key to verify one with,
 // so its unsigned binaries are only handed out from Dirs or as the
 // unpinned fallback.
-func (b Binaries) localRelease(v, goos, goarch string) *NodeBinary {
+func (b Binaries) verified(dirs []string, v, goos, goarch string) *NodeBinary {
 	if key, err := release.Key(); key == nil || err != nil {
 		return nil
 	}
-	path, ok := b.find(b.Defaults, goos, goarch)
+	path, ok := b.find(dirs, goos, goarch)
 	if !ok {
 		return nil
 	}

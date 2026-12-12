@@ -14,7 +14,6 @@ import (
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/release"
 	"github.com/nedanwr/fleet/internal/release/fetch"
-	"github.com/nedanwr/fleet/internal/store"
 	"github.com/nedanwr/fleet/internal/version"
 )
 
@@ -260,22 +259,9 @@ func (p *Plane) UpdateNode(ctx context.Context, ref string) (gateway.UpdateResul
 	if to == "" {
 		to = "unsigned build " + bin.File.SHA256[:12]
 	}
-	entry := store.AuditEntry{
-		At: start, Via: "dashboard", Tool: "node.update", NodeID: t.ID, Hostname: t.Hostname,
-		Command: fmt.Sprintf("update %s -> %s", t.Profile.Software, to), Duration: p.now().Sub(start).Milliseconds(),
-	}
-	var pe *proto.Error
-	if errors.As(err, &pe) && pe.Code == proto.CodeUnsupported {
-		err = &proto.Error{Code: proto.CodeUnsupported, Message: fmt.Sprintf(
-			"%s runs without a supervisor, so it cannot update itself; reinstall it from the dashboard's Add machine page", t.Hostname)}
-	}
-	if err != nil {
-		entry.Error = err.Error()
-	}
-	if aerr := p.store.AddAudit(context.WithoutCancel(ctx), entry); aerr != nil {
-		p.log.Warn("writing audit log", "err", aerr)
-	}
-	if err != nil {
+	cmd := fmt.Sprintf("update %s -> %s", t.Profile.Software, to)
+	if err := p.auditDashboard(ctx, t, "node.update", cmd, start, err,
+		"update itself; reinstall it from the dashboard's Add machine page"); err != nil {
 		return res, err
 	}
 	p.log.Info("node updating", "node", t.ID, "from", res.From, "to", to, "trust", res.Trust)

@@ -2,6 +2,9 @@ package gateway
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
@@ -133,5 +136,40 @@ func TestSignedUpdate(t *testing.T) {
 	e := SignElevation(k, "p-a", "n-b", "always", now)
 	if err := VerifyUpdate(pub, "p-a", "n-b", NodeUpdate{NodeID: "n-b", Nonce: e.Nonce, Time: e.Time, Sig: e.Sig}, now); err == nil {
 		t.Fatal("elevation signature accepted as an update")
+	}
+}
+
+// The signed bytes of plane orders are wire format: pin them, and check
+// both verifiers reject a short nonce and each other's signatures.
+func TestOrderEnvelope(t *testing.T) {
+	n := bytes.Repeat([]byte{7}, NonceSize)
+	nonce := "0707070707070707070707070707070707070707070707070707070707070707"
+	head := nonce + "0003702d6100036e2d62000000006553f100"
+	for _, c := range [][2]string{
+		{hex.EncodeToString(ElevationPayload(n, "p-a", "n-b", "always", 1700000000)), "666c6565742f76312f7365742d656c65766174696f6e00" + head + "0006616c77617973"},
+		{hex.EncodeToString(UpdatePayload(n, "p-a", "n-b", 1700000000, "abcd", 1234, "v0.1.0")), "666c6565742f76312f6e6f64652d75706461746500" + head + "000461626364000431323334000676302e312e30"},
+	} {
+		if got, want := c[0], c[1]; got != want {
+			t.Errorf("payload changed:\n got %s\nwant %s", got, want)
+		}
+	}
+
+	k := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	pub, now := keys.Public(k), time.Now()
+	e := SignElevation(k, "p-a", "n-b", "always", now)
+	u := SignUpdate(k, "p-a", "n-b", "abcd", 1234, "v0.1.0", now)
+	other, _ := keys.Generate()
+	if err := VerifyUpdate(keys.Public(other), "p-a", "n-b", u, now); err == nil {
+		t.Error("update accepted under the wrong key")
+	}
+	if err := VerifyElevation(pub, "p-a", "n-b", SetElevation{NodeID: "n-b", Nonce: u.Nonce, Time: u.Time, Sig: u.Sig}, now); err == nil {
+		t.Error("update signature accepted as an elevation")
+	}
+	e.Nonce, u.Nonce = e.Nonce[1:], u.Nonce[1:]
+	if err := VerifyElevation(pub, "p-a", "n-b", e, now); err == nil || !strings.Contains(err.Error(), "nonce") {
+		t.Errorf("short elevation nonce: %v", err)
+	}
+	if err := VerifyUpdate(pub, "p-a", "n-b", u, now); err == nil || !strings.Contains(err.Error(), "nonce") {
+		t.Errorf("short update nonce: %v", err)
 	}
 }

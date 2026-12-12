@@ -15,14 +15,7 @@ import (
 	"github.com/nedanwr/fleet/internal/release"
 )
 
-func pickLatest(list []Release, current string) string {
-	if c := Candidates(list, current, ""); len(c) > 0 {
-		return c[0]
-	}
-	return ""
-}
-
-func TestPickLatest(t *testing.T) {
+func TestCandidatesPolicy(t *testing.T) {
 	list := []Release{
 		{Tag: "v0.3.0-beta.2", Prerelease: true},
 		{Tag: "v0.4.0", Draft: true},
@@ -37,15 +30,15 @@ func TestPickLatest(t *testing.T) {
 		"dev":           "v0.10.0-rc.1", // so is a development build
 		"v0.9.0":        "v0.2.1",       // the newest; deciding on a downgrade is the caller's
 	} {
-		if got := pickLatest(list, current); got != want {
-			t.Errorf("pickLatest(%s) = %q, want %q", current, got, want)
+		if got := Candidates(list, current, ""); len(got) == 0 || got[0] != want {
+			t.Errorf("Candidates(%s) = %q, want %q first", current, got, want)
 		}
 	}
 	// Only pre-releases published: offered even to a full release.
-	if got := pickLatest([]Release{{Tag: "v0.1.0-beta.1", Prerelease: true}}, "v0.0.9"); got != "v0.1.0-beta.1" {
+	if got := Candidates([]Release{{Tag: "v0.1.0-beta.1", Prerelease: true}}, "v0.0.9", ""); !slices.Equal(got, []string{"v0.1.0-beta.1"}) {
 		t.Errorf("pre-releases only: %q", got)
 	}
-	if got := pickLatest(nil, "v1.0.0"); got != "" {
+	if got := Candidates(nil, "v1.0.0", ""); len(got) != 0 {
 		t.Errorf("no releases: %q", got)
 	}
 }

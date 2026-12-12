@@ -28,14 +28,17 @@ func fakeBinary(cmd, v string) []byte {
 // the fetch package at them.
 type fakeRelease struct {
 	dir string
+	pub ed25519.PublicKey
 	key ed25519.PrivateKey
 }
 
 // newFakeRelease lists the releases listed (published or not), with the
-// assets they have when listed.
-func newFakeRelease(t *testing.T, key ed25519.PrivateKey, listed ...string) *fakeRelease {
+// assets they have when listed, and makes its key the built-in one.
+func newFakeRelease(t *testing.T, listed ...string) *fakeRelease {
 	t.Helper()
-	r := &fakeRelease{dir: t.TempDir(), key: key}
+	r := &fakeRelease{dir: t.TempDir()}
+	r.pub, r.key, _ = ed25519.GenerateKey(rand.Reader)
+	setKey(t, r.pub)
 	mux := http.NewServeMux()
 	mux.Handle("/dl/", http.StripPrefix("/dl/", http.FileServer(http.Dir(r.dir))))
 	mux.HandleFunc("/releases", func(w http.ResponseWriter, _ *http.Request) {
@@ -119,9 +122,7 @@ func read(t *testing.T, path string) string {
 
 func TestUpdateFromRelease(t *testing.T) {
 	skipOnWindows(t)
-	pub, key, _ := ed25519.GenerateKey(rand.Reader)
-	setKey(t, pub)
-	r := newFakeRelease(t, key, "v0.2.0")
+	r := newFakeRelease(t, "v0.2.0")
 	newPlane, newNode := fakeBinary(PlaneCmd, "v0.2.0"), fakeBinary(NodeCmd, "v0.2.0")
 	r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: newPlane, NodeCmd: newNode})
 	target := installed(t, "v0.1.0")
@@ -206,9 +207,7 @@ func TestUpdateFromRelease(t *testing.T) {
 // the node binary next to the plane alone.
 func TestComponentReleases(t *testing.T) {
 	skipOnWindows(t)
-	pub, key, _ := ed25519.GenerateKey(rand.Reader)
-	setKey(t, pub)
-	r := newFakeRelease(t, key, "v0.2.0", "v0.2.1", "v0.3.0")
+	r := newFakeRelease(t, "v0.2.0", "v0.2.1", "v0.3.0")
 	r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.2.0"), NodeCmd: fakeBinary(NodeCmd, "v0.2.0")})
 	r.publish(t, "v0.2.1", map[string][]byte{NodeCmd: fakeBinary(NodeCmd, "v0.2.1")})
 	ctx := context.Background()
@@ -245,9 +244,7 @@ func TestComponentReleases(t *testing.T) {
 
 func TestUpdateRefusals(t *testing.T) {
 	skipOnWindows(t)
-	pub, key, _ := ed25519.GenerateKey(rand.Reader)
-	setKey(t, pub)
-	r := newFakeRelease(t, key, "v0.2.0")
+	r := newFakeRelease(t, "v0.2.0")
 	r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.2.0")})
 	r.publish(t, "v0.1.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.1.0")})
 	// A release whose plane binary is not the plane.
@@ -285,7 +282,7 @@ func TestUpdateRefusals(t *testing.T) {
 	check("other key", Options{Target: installed(t, "v0.0.1"), Current: "v0.0.1", Version: "v0.1.0"}, "signature")
 
 	// Allowed downgrade goes through, signed by the right key.
-	setKey(t, pub)
+	setKey(t, r.pub)
 	s, err := Prepare(ctx, Options{Target: installed(t, "v0.2.0"), Current: "v0.2.0", Version: "v0.1.0", AllowDowngrade: true})
 	if err != nil || s.To != "v0.1.0" {
 		t.Errorf("allowed downgrade: %+v, %v", s, err)
@@ -295,9 +292,8 @@ func TestUpdateRefusals(t *testing.T) {
 
 func TestUpdateWithoutKey(t *testing.T) {
 	skipOnWindows(t)
-	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	r := newFakeRelease(t, "v0.2.0")
 	setKey(t, nil)
-	r := newFakeRelease(t, key, "v0.2.0")
 	r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.2.0")})
 	target := installed(t, "dev")
 	ctx := context.Background()
@@ -316,8 +312,7 @@ func TestUpdateWithoutKey(t *testing.T) {
 
 func TestUpdateFromLocalBinary(t *testing.T) {
 	skipOnWindows(t)
-	pub, key, _ := ed25519.GenerateKey(rand.Reader)
-	setKey(t, pub)
+	r := newFakeRelease(t)
 	ctx := context.Background()
 	build := filepath.Join(t.TempDir(), "fleet-plane")
 	os.WriteFile(build, fakeBinary(PlaneCmd, "v0.3.0-dev"), 0o755)
@@ -341,7 +336,6 @@ func TestUpdateFromLocalBinary(t *testing.T) {
 
 	// A local copy of a signed release is checked like a download, and
 	// --allow-unsigned does not excuse a bad one.
-	r := &fakeRelease{dir: t.TempDir(), key: key}
 	dir := r.publish(t, "v0.4.0", map[string][]byte{PlaneCmd: fakeBinary(PlaneCmd, "v0.4.0")})
 	asset := filepath.Join(dir, release.AssetName(PlaneCmd, runtime.GOOS, runtime.GOARCH))
 	s, err = Prepare(ctx, Options{Target: target, Current: "v0.3.0", Binary: asset})

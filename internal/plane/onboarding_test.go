@@ -19,22 +19,13 @@ import (
 	"testing/fstest"
 
 	"github.com/nedanwr/fleet/internal/gateway"
-	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/release/fetch"
 	"github.com/nedanwr/fleet/internal/store"
 )
 
-func newHarnessWith(t *testing.T, extra plane.Config) *harness {
-	t.Helper()
-	key, _ := keys.Generate()
-	h := &harness{t: t, dir: t.TempDir(), key: key, dev: &device{}, extra: extra, withURL: true}
-	h.dev.set("ts-1")
-	h.start()
-	t.Cleanup(h.stop)
-	return h
-}
+func newHarnessWith(t *testing.T, extra plane.Config) *harness { return startHarness(t, extra, true) }
 
 func get(t *testing.T, url string) (int, string, http.Header) {
 	t.Helper()
@@ -271,7 +262,8 @@ func TestSetElevationUnsupervised(t *testing.T) {
 		t.Fatal("bad setting accepted")
 	}
 	entries, _ := h.st.Audit(context.Background(), store.AuditQuery{})
-	if len(entries) == 0 || entries[0].Tool != "settings.elevation" || entries[0].Via != "dashboard" {
+	if len(entries) == 0 || entries[0].Tool != "settings.elevation" || entries[0].Via != "dashboard" ||
+		entries[0].Command != "elevation off" || entries[0].Error != err.Error() {
 		t.Fatalf("audit: %+v", entries)
 	}
 }

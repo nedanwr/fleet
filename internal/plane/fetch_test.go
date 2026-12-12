@@ -90,20 +90,32 @@ func newFakeReleases(t *testing.T, plane string) *fakeReleases {
 // publish writes release v with linux/arm64 binaries of cmds, signed with
 // compat (nil for a manifest from before compat).
 func (f *fakeReleases) publish(v string, compat *release.Compat, cmds ...string) {
-	dir := filepath.Join(f.dir, v)
+	files := map[string]string{}
+	for _, c := range cmds {
+		files[release.AssetName(c, "linux", "arm64")] = c + " " + v
+	}
+	SignRelease(f.t, filepath.Join(f.dir, v), v, f.key, compat, files)
+}
+
+// SignRelease writes files (asset name to contents) into dir with release
+// v's manifest, signed by key (a fresh one if nil).
+func SignRelease(t *testing.T, dir, v string, key ed25519.PrivateKey, compat *release.Compat, files map[string]string) {
+	t.Helper()
+	if key == nil {
+		_, key, _ = ed25519.GenerateKey(rand.Reader)
+	}
 	os.MkdirAll(dir, 0o755)
 	var names []string
-	for _, c := range cmds {
-		n := release.AssetName(c, "linux", "arm64")
-		os.WriteFile(filepath.Join(dir, n), []byte(c+" "+v), 0o755)
+	for n, data := range files {
+		os.WriteFile(filepath.Join(dir, n), []byte(data), 0o755)
 		names = append(names, n)
 	}
 	manifest, _, err := release.Build(dir, v, names, compat)
 	if err != nil {
-		f.t.Fatal(err)
+		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
-	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(f.key, manifest), 0o644)
+	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(key, manifest), 0o644)
 }
 
 func compatFrom(minPlane string) *release.Compat {
@@ -369,69 +381,56 @@ func TestUpdateAvailable(t *testing.T) {
 	}
 }
 
-// A local copy is release v's only once the built-in key verifies its
-// signature; a development build has no key, so signature bytes are not
-// enough.
-func TestLocalReleaseVerifies(t *testing.T) {
+// Release v's node binary is handed out from the cache or Defaults only
+// once the built-in release key verifies a manifest beside it that names
+// release v and these bytes; a development build has no key, so signature
+// bytes are not enough.
+func TestVerifiedLookups(t *testing.T) {
 	defer func(k string) { release.PublicKey = k }(release.PublicKey)
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	dir := t.TempDir()
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
 	asset := release.AssetName("fleet-node", "linux", "arm64")
-	os.WriteFile(filepath.Join(dir, asset), []byte("node"), 0o755)
-	manifest, _, err := release.Build(dir, "v0.3.0", []string{asset}, nil)
-	if err != nil {
-		t.Fatal(err)
+	sign := func(dir, v string, key ed25519.PrivateKey) {
+		manifest, _, err := release.Build(dir, v, []string{asset}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
+		os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(key, manifest), 0o644)
 	}
-	os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
-	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(priv, manifest), 0o644)
-	b := Binaries{Defaults: []string{dir}}
-
-	release.PublicKey = ""
-	if nb := b.localRelease("v0.3.0", "linux", "arm64"); nb != nil {
-		t.Fatal("development build trusted an unverified signature")
-	}
-	other, _, _ := ed25519.GenerateKey(rand.Reader)
-	release.PublicKey = base64.StdEncoding.EncodeToString(other)
-	if nb := b.localRelease("v0.3.0", "linux", "arm64"); nb != nil {
-		t.Fatal("trusted a signature by another key")
-	}
-	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
-	if nb := b.localRelease("v0.3.0", "linux", "arm64"); nb == nil || nb.Version != "v0.3.0" {
-		t.Fatalf("verified copy: %+v", nb)
-	}
-}
-
-// A cached release, served to installers and copied to nodes, needs the
-// built-in release key to verify it, like a local one.
-func TestCachedVerifies(t *testing.T) {
-	defer func(k string) { release.PublicKey = k }(release.PublicKey)
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	cache := filepath.Join(t.TempDir(), "bin")
-	dir := filepath.Join(cache, "v0.3.0")
-	os.MkdirAll(dir, 0o755)
-	asset := release.AssetName("fleet-node", "linux", "arm64")
-	os.WriteFile(filepath.Join(dir, asset), []byte("node"), 0o755)
-	manifest, _, err := release.Build(dir, "v0.3.0", []string{asset}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
-	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(priv, manifest), 0o644)
-	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: cache}})
-
-	release.PublicKey = ""
-	if nb := p.binaries.cached("v0.3.0", "linux", "arm64"); nb != nil {
-		t.Fatal("development build trusted an unverified cached release")
-	}
-	if _, _, ok := p.releasePath("v0.3.0", "linux", "arm64"); ok {
-		t.Fatal("development build served an unverified cached release")
-	}
-	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
-	if nb := p.binaries.cached("v0.3.0", "linux", "arm64"); nb == nil || nb.Version != "v0.3.0" {
-		t.Fatalf("verified cached release: %+v", nb)
-	}
-	if _, _, ok := p.releasePath("v0.3.0", "linux", "arm64"); !ok {
-		t.Fatal("verified cached release not served")
+	for name, edit := range map[string]func(dir string){
+		"verified":          nil,
+		"development build": func(string) { release.PublicKey = "" },
+		"no signature":      func(dir string) { os.Remove(filepath.Join(dir, release.SigName)) },
+		"invalid signature": func(dir string) { os.WriteFile(filepath.Join(dir, release.SigName), []byte("bad"), 0o644) },
+		"another key":       func(dir string) { sign(dir, "v0.3.0", other) },
+		"older release":     func(dir string) { sign(dir, "v0.2.0", priv) },
+		"stale sidecar":     func(dir string) { os.WriteFile(filepath.Join(dir, asset), []byte("other node"), 0o755) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			release.PublicKey = base64.StdEncoding.EncodeToString(pub)
+			cache := filepath.Join(t.TempDir(), "bin")
+			dir := filepath.Join(cache, "v0.3.0")
+			os.MkdirAll(dir, 0o755)
+			os.WriteFile(filepath.Join(dir, asset), []byte("node"), 0o755)
+			sign(dir, "v0.3.0", priv)
+			if edit != nil {
+				edit(dir)
+			}
+			p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: cache}})
+			local := Binaries{Defaults: []string{dir}}
+			for what, nb := range map[string]*NodeBinary{
+				"cached":       p.binaries.cached("v0.3.0", "linux", "arm64"),
+				"localRelease": local.localRelease("v0.3.0", "linux", "arm64"),
+			} {
+				if (nb != nil) != (edit == nil) || nb != nil && nb.Version != "v0.3.0" {
+					t.Errorf("%s: %+v", what, nb)
+				}
+			}
+			if _, _, ok := p.releasePath("v0.3.0", "linux", "arm64"); ok != (edit == nil) {
+				t.Errorf("releasePath: %v", ok)
+			}
+		})
 	}
 }
 
@@ -450,12 +449,7 @@ func TestLocalVersionSidecars(t *testing.T) {
 	if v := r.localVersion(b, path, "linux", "arm64"); v != "" {
 		t.Fatalf("unsigned: %q", v)
 	}
-	manifest, _, err := release.Build(dir, "v0.2.1", []string{asset}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
-	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(priv, manifest), 0o644)
+	SignRelease(t, dir, "v0.2.1", priv, nil, map[string]string{asset: "node"})
 	if v := r.localVersion(b, path, "linux", "arm64"); v != "v0.2.1" {
 		t.Errorf("signed later: %q", v)
 	}

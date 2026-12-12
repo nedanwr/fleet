@@ -66,10 +66,12 @@ type harness struct {
 	withURL bool
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) *harness { return startHarness(t, plane.Config{}, false) }
+
+func startHarness(t *testing.T, extra plane.Config, withURL bool) *harness {
 	t.Helper()
 	key, _ := keys.Generate()
-	h := &harness{t: t, dir: t.TempDir(), key: key, dev: &device{}}
+	h := &harness{t: t, dir: t.TempDir(), key: key, dev: &device{}, extra: extra, withURL: withURL}
 	h.dev.set("ts-1")
 	h.start()
 	t.Cleanup(h.stop)

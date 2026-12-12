@@ -125,26 +125,21 @@ func TestUpdatePlaneFromDashboard(t *testing.T) {
 	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
 	version.Version = "v0.1.0"
 
-	fake := func(cmd, v string) []byte { return []byte("#!/bin/sh\necho '" + cmd + " " + v + "'\n") }
+	fake := func(cmd, v string) string { return "#!/bin/sh\necho '" + cmd + " " + v + "'\n" }
 	rel := filepath.Join(t.TempDir(), "v0.2.0")
-	os.MkdirAll(rel, 0o755)
-	var names []string
-	for cmd, data := range map[string][]byte{"fleet-plane": fake("fleet-plane", "v0.2.0"), "fleet-node": fake("fleet-node", "v0.2.0")} {
-		n := release.AssetName(cmd, runtime.GOOS, runtime.GOARCH)
-		os.WriteFile(filepath.Join(rel, n), data, 0o755)
-		names = append(names, n)
+	files := map[string]string{}
+	for _, cmd := range []string{"fleet-plane", "fleet-node"} {
+		files[release.AssetName(cmd, runtime.GOOS, runtime.GOARCH)] = fake(cmd, "v0.2.0")
 	}
-	manifest, _, _ := release.Build(rel, "v0.2.0", names, nil)
-	os.WriteFile(filepath.Join(rel, release.ManifestName), manifest, 0o644)
-	os.WriteFile(filepath.Join(rel, release.SigName), release.Sign(key, manifest), 0o644)
+	SignRelease(t, rel, "v0.2.0", key, nil, files)
 	srv := httptest.NewServer(http.FileServer(http.Dir(filepath.Dir(rel))))
 	defer srv.Close()
 	fetch.DownloadBase = srv.URL + "/"
 
 	bin := t.TempDir()
 	exe := filepath.Join(bin, "fleet-plane")
-	os.WriteFile(exe, fake("fleet-plane", "v0.1.0"), 0o755)
-	os.WriteFile(filepath.Join(bin, "fleet-node"), fake("fleet-node", "v0.1.0"), 0o755)
+	os.WriteFile(exe, []byte(fake("fleet-plane", "v0.1.0")), 0o755)
+	os.WriteFile(filepath.Join(bin, "fleet-node"), []byte(fake("fleet-node", "v0.1.0")), 0o755)
 	var restarted atomic.Int32
 	p, st := newTestPlane(t, Config{Executable: exe, Restart: func() { restarted.Add(1) }})
 	api := httptest.NewServer(p.AdminHandler())
