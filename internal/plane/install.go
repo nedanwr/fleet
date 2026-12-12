@@ -144,9 +144,14 @@ func (b Binaries) cacheDir(v string) string {
 }
 
 // cached returns release v's node binary for goos/goarch from the cache,
-// or nil.
+// or nil. Like localRelease, it needs the built-in release key to verify
+// the manifest: unsigned binaries are only handed out from Dirs or as the
+// unpinned fallback.
 func (b Binaries) cached(v, goos, goarch string) *NodeBinary {
 	if b.Cache == "" || !isReleaseTag(v) {
+		return nil
+	}
+	if key, err := release.Key(); key == nil || err != nil {
 		return nil
 	}
 	path, ok := b.find([]string{b.cacheDir(v)}, goos, goarch)
@@ -154,7 +159,7 @@ func (b Binaries) cached(v, goos, goarch string) *NodeBinary {
 		return nil
 	}
 	nb, err := b.binaryAt(path, goos, goarch)
-	if err != nil || nb.Version != v {
+	if err != nil || nb.Version != v || len(nb.ManifestSig) == 0 {
 		return nil
 	}
 	return nb
@@ -223,17 +228,17 @@ func (p *Plane) downloadPath(ctx context.Context, goos, goarch string) (path, ta
 }
 
 // releasePath returns the path of release v's node binary for goos/goarch
-// in the cache or, verified with the built-in release key, in Defaults: the
+// in the cache or Defaults, verified with the built-in release key: the
 // binaries cached and localRelease hand out.
 func (p *Plane) releasePath(v, goos, goarch string) (string, bool) {
 	b := p.binaries
+	if key, err := release.Key(); key == nil || err != nil {
+		return "", false
+	}
 	if b.Cache != "" && isReleaseTag(v) {
 		if path, ok := b.find([]string{b.cacheDir(v)}, goos, goarch); ok && p.nodes.localVersion(b, path, goos, goarch) == v {
 			return path, true
 		}
-	}
-	if key, err := release.Key(); key == nil || err != nil {
-		return "", false
 	}
 	if path, ok := b.find(b.Defaults, goos, goarch); ok && p.nodes.localVersion(b, path, goos, goarch) == v {
 		return path, true

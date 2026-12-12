@@ -359,6 +359,40 @@ func TestLocalReleaseVerifies(t *testing.T) {
 	}
 }
 
+// A cached release, served to installers and copied to nodes, needs the
+// built-in release key to verify it, like a local one.
+func TestCachedVerifies(t *testing.T) {
+	defer func(k string) { release.PublicKey = k }(release.PublicKey)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	cache := filepath.Join(t.TempDir(), "bin")
+	dir := filepath.Join(cache, "v0.3.0")
+	os.MkdirAll(dir, 0o755)
+	asset := release.AssetName("fleet-node", "linux", "arm64")
+	os.WriteFile(filepath.Join(dir, asset), []byte("node"), 0o755)
+	manifest, _, err := release.Build(dir, "v0.3.0", []string{asset}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, release.ManifestName), manifest, 0o644)
+	os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(priv, manifest), 0o644)
+	p, _ := newTestPlane(t, Config{Binaries: Binaries{Cache: cache}})
+
+	release.PublicKey = ""
+	if nb := p.binaries.cached("v0.3.0", "linux", "arm64"); nb != nil {
+		t.Fatal("development build trusted an unverified cached release")
+	}
+	if _, ok := p.releasePath("v0.3.0", "linux", "arm64"); ok {
+		t.Fatal("development build served an unverified cached release")
+	}
+	release.PublicKey = base64.StdEncoding.EncodeToString(pub)
+	if nb := p.binaries.cached("v0.3.0", "linux", "arm64"); nb == nil || nb.Version != "v0.3.0" {
+		t.Fatalf("verified cached release: %+v", nb)
+	}
+	if _, ok := p.releasePath("v0.3.0", "linux", "arm64"); !ok {
+		t.Fatal("verified cached release not served")
+	}
+}
+
 // A local binary's cached version follows its release files: adding a
 // manifest and signature beside an unchanged binary is noticed.
 func TestLocalVersionSidecars(t *testing.T) {
