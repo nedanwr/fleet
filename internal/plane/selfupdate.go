@@ -67,9 +67,11 @@ type PlaneUpdateResult struct {
 type selfUpdater struct {
 	mu sync.Mutex
 	// updating is set from the start of an update until the restart, or
-	// until it fails; installing only while UpdatePlane runs.
+	// until it fails; installing only while UpdatePlane runs; restarting
+	// once a restart is scheduled, so no update starts before it.
 	updating   bool
 	installing bool
+	restarting bool
 
 	latestMu  sync.Mutex
 	latest    string
@@ -146,7 +148,11 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 	}
 	u := &p.self
 	u.mu.Lock()
-	if u.updating {
+	switch {
+	case u.restarting:
+		u.mu.Unlock()
+		return res, proto.Errorf(proto.CodeUnavailable, "the plane is restarting")
+	case u.updating:
 		u.mu.Unlock()
 		return res, proto.Errorf(proto.CodeUnavailable, "the plane is already updating")
 	}
@@ -230,18 +236,24 @@ func (p *Plane) updateSibling(ctx context.Context, s *selfupdate.Staged, res *Pl
 
 // RestartPlane restarts the plane on its binary a moment from now, after
 // the current request is answered. Serve then returns ErrRestart. It is
-// refused while UpdatePlane runs: shutting down would cut it off.
+// refused while UpdatePlane runs: shutting down would cut it off. Once it
+// is scheduled, UpdatePlane is refused until the plane restarts.
 func (p *Plane) RestartPlane() error {
 	if p.restart == nil {
 		return &proto.Error{Code: proto.CodeUnsupported, Message: "this plane cannot restart itself"}
 	}
 	u := &p.self
 	u.mu.Lock()
-	installing := u.installing
-	u.mu.Unlock()
-	if installing {
+	if u.installing {
+		u.mu.Unlock()
 		return proto.Errorf(proto.CodeUnavailable, "the plane is updating and restarts once it is done")
 	}
+	if u.restarting {
+		u.mu.Unlock()
+		return nil
+	}
+	u.restarting = true
+	u.mu.Unlock()
 	p.log.Info("restarting the plane")
 	time.AfterFunc(restartDelay, p.restart)
 	return nil

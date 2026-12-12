@@ -104,6 +104,15 @@ func TestCheckPlaneUpdate(t *testing.T) {
 		t.Errorf("restart during an update: %v", err)
 	}
 	p.self.installing = false
+
+	// No update once a restart is pending.
+	if err := p.RestartPlane(); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	if _, err := p.UpdatePlane(t.Context(), ""); err == nil || !strings.Contains(err.Error(), "restarting") {
+		t.Errorf("update during a restart: %v", err)
+	}
+	p.self.restarting = false
 }
 
 func TestUpdatePlaneFromDashboard(t *testing.T) {
