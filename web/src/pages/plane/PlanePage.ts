@@ -11,8 +11,7 @@ import {
   PlaneTag,
   type PlaneUpdateStatus
 } from "../../domain/Fleet.ts"
-import { GetPlane } from "../../queries/GetPlane.ts"
-import { GetPlaneUpdate } from "../../queries/GetPlaneUpdate.ts"
+import { GetPlane, GetPlaneUpdate } from "../../queries.ts"
 import { AppRoute } from "../../routes.ts"
 import { FleetApi } from "../../services/FleetApi.ts"
 
