@@ -7,7 +7,9 @@ name: Release
 #
 # Needs the repository variable FLEET_RELEASE_PUBKEY (the base64 public key
 # from 'fleet-release keygen', built into the binaries so nodes can verify
-# updates) and the secret FLEET_RELEASE_KEY (the private key file's PEM text).
+# updates) and the secret FLEET_RELEASE_KEY (the private key file's PEM text)
+# in the release environment. Only the publish job, which runs no dependency
+# or test code, gets the key.
 
 on:
   push:
@@ -20,10 +22,11 @@ concurrency:
   group: release-${{ github.ref }}
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write # create the release
+    outputs:
+      component: ${{ steps.component.outputs.component }}
+      min_plane: ${{ steps.component.outputs.min_plane }}
     env:
       VERSION: ${{ github.ref_name }}
       RELEASE_PUBKEY: ${{ vars.FLEET_RELEASE_PUBKEY }}
@@ -54,6 +57,7 @@ jobs:
       #   min-plane: v0.2.0           (default: the release itself)
       # A lightweight tag is a release of everything.
       - name: release component
+        id: component
         run: |
           git fetch --force origin "refs/tags/$VERSION:refs/tags/$VERSION"
           component=all min_plane=
@@ -83,13 +87,11 @@ jobs:
           echo "Releasing $component${min_plane:+, nodes for planes from $min_plane}"
           echo "COMPONENT=$component" >> "$GITHUB_ENV"
           echo "MIN_PLANE=$min_plane" >> "$GITHUB_ENV"
+          printf 'component=%s\nmin_plane=%s\n' "$component" "$min_plane" >> "$GITHUB_OUTPUT"
       - run: go test ./...
       - if: env.COMPONENT != 'node'
         run: make web
-      - name: build and sign
-        env:
-          FLEET_RELEASE_KEY: ${{ secrets.FLEET_RELEASE_KEY }}
-        run: make release VERSION="$VERSION" RELEASE_PUBKEY="$RELEASE_PUBKEY" COMPONENTS="$COMPONENT" MIN_PLANE="$MIN_PLANE"
+      - run: make release-build VERSION="$VERSION" RELEASE_PUBKEY="$RELEASE_PUBKEY" COMPONENTS="$COMPONENT"
       - name: smoke test
         run: |
           if [ "$COMPONENT" != plane ]; then
@@ -98,6 +100,36 @@ jobs:
           if [ "$COMPONENT" != node ]; then
             dist/release/fleet-plane_linux_amd64 version | tee /dev/stderr | grep -q "ui embedded"
           fi
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: release
+          path: dist/release/
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write # create the release
+    env:
+      VERSION: ${{ github.ref_name }}
+      RELEASE_PUBKEY: ${{ vars.FLEET_RELEASE_PUBKEY }}
+      COMPONENT: ${{ needs.build.outputs.component }}
+      MIN_PLANE: ${{ needs.build.outputs.min_plane }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: release
+          path: dist/release
+      - name: sign
+        env:
+          FLEET_RELEASE_KEY: ${{ secrets.FLEET_RELEASE_KEY }}
+        run: make release-sign VERSION="$VERSION" RELEASE_PUBKEY="$RELEASE_PUBKEY" COMPONENTS="$COMPONENT" MIN_PLANE="$MIN_PLANE"
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}

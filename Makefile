@@ -23,7 +23,7 @@ RELEASE_CMDS := $(if $(filter node,$(COMPONENTS)),fleet-node,$(if $(filter plane
 
 export CGO_ENABLED := 0
 
-.PHONY: all build build-all release web test vet fmt-check check clean
+.PHONY: all build build-all release release-build release-sign web test vet fmt-check check clean
 
 all: check build
 
@@ -49,7 +49,12 @@ build-all:
 ## RELEASE_PUBKEY, and the private key in RELEASE_KEY (a file) or
 ## $$FLEET_RELEASE_KEY. Build the dashboard first ('make web') unless
 ## COMPONENTS=node. For COMPONENTS (node|plane|all) and MIN_PLANE see above.
-release:
+## release-build and release-sign are its two halves, so CI can sign in a
+## job that runs no dependency code.
+release: release-build
+	@$(MAKE) --no-print-directory release-sign
+
+release-build:
 	@[ -n "$(RELEASE_PUBKEY)" ] || { echo "RELEASE_PUBKEY is not set"; exit 1; }
 	@case "$(COMPONENTS)" in node|plane|all) ;; *) echo "COMPONENTS must be node, plane or all"; exit 1 ;; esac
 	@rm -rf dist/release && mkdir -p dist/release
@@ -60,6 +65,8 @@ release:
 	    GOOS=$$os GOARCH=$$arch go build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o dist/release/$${c}_$${os}_$${arch}$$ext ./cmd/$$c || exit 1; \
 	  done; \
 	done
+
+release-sign:
 	go run ./cmd/fleet-release sign -dir dist/release -version $(VERSION) -component $(COMPONENTS) \
 	  $(if $(MIN_PLANE),-min-plane $(MIN_PLANE)) $(if $(RELEASE_KEY),-key $(RELEASE_KEY))
 	go run ./cmd/fleet-release verify -dir dist/release -pubkey $(RELEASE_PUBKEY)
