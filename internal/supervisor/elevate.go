@@ -68,14 +68,15 @@ func (s *Supervisor) runElevated(ctx context.Context, call *ipc.Call, req *Eleva
 		return nil, proto.Errorf(proto.CodeBadRequest, "starting %s: %v", req.Argv[0], err)
 	}
 	res.ExitCode = cmd.ProcessState.ExitCode()
-	if ctx.Err() != nil {
-		return nil, &proto.Error{Code: proto.CodeCancelled, Message: "cancelled"}
-	}
 	res.TimedOut = errors.Is(tctx.Err(), context.DeadlineExceeded)
+	cancelled := ctx.Err() != nil
 	// The node's own record; the plane's audit log tags these calls as
 	// elevated too.
 	s.log().Info("elevated command", "argv", req.Argv, "cwd", req.Cwd, "env", keys, "peer", call.Peer,
-		"exit_code", res.ExitCode, "timed_out", res.TimedOut, "duration_ms", res.Duration)
+		"exit_code", res.ExitCode, "timed_out", res.TimedOut, "cancelled", cancelled, "duration_ms", res.Duration)
+	if cancelled {
+		return nil, &proto.Error{Code: proto.CodeCancelled, Message: "cancelled"}
+	}
 	return res, nil
 }
 
@@ -128,6 +129,7 @@ func (s *Supervisor) awaitApproval(ctx context.Context, peer ipc.Peer, req *Elev
 		s.log().Warn("elevated command not approved in time", "id", a.ID)
 		return proto.Errorf(proto.CodeDenied, "elevation was not approved within %s", wait)
 	case <-ctx.Done():
+		s.log().Warn("elevated command cancelled while awaiting approval", "id", a.ID)
 		return &proto.Error{Code: proto.CodeCancelled, Message: "cancelled while awaiting approval"}
 	}
 }
