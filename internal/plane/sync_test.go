@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,6 +142,38 @@ func TestSyncSeveralNodes(t *testing.T) {
 	src := t.TempDir()
 	writeFile(t, src, "f.txt", "x")
 	h.mustTool("fleet_sync", map[string]any{"source": src, "nodes": []string{"all"}}, "node-a: synced", "node-b: synced")
+}
+
+// A node that asks for a path the manifest does not list gets nothing.
+func TestSyncRefusesUnlistedNeed(t *testing.T) {
+	h := newHarness(t)
+	var extra atomic.Pointer[string]
+	var applied atomic.Bool
+	h.startNodeWith("node-a", func(c *node.Client) {
+		inner := c.Handler
+		c.Handler = func(ctx context.Context, call *node.Call) (any, error) {
+			var req tools.SyncRequest
+			if call.Method == tools.Sync && call.Decode(&req) == nil && req.Action == tools.SyncApply {
+				applied.Store(true)
+			}
+			v, err := inner(ctx, call)
+			if plan, ok := v.(*tools.SyncPlanResult); ok {
+				plan.Need = append(plan.Need, *extra.Load())
+			}
+			return v, err
+		}
+	})
+	dir := t.TempDir()
+	writeFile(t, dir, "secret.txt", "outside")
+	src := filepath.Join(dir, "a", "proj")
+	writeFile(t, src, ".gitignore", ".env\n")
+	writeFile(t, src, ".env", "TOKEN=x")
+	for _, rel := range []string{"../../secret.txt", ".env"} {
+		extra.Store(&rel)
+		if r := h.tool("fleet_sync", map[string]any{"source": src, "node": "node-a"}); !r.isError || !strings.Contains(r.text, "not in the source") || applied.Load() {
+			t.Fatalf("%s: node got an unlisted path (applied %v):\n%s", rel, applied.Load(), r.text)
+		}
+	}
 }
 
 // TestSyncSpeed checks that re-syncing a one-file change in a
