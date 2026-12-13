@@ -341,7 +341,8 @@ func TestElevate(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			if len(pending) != 1 || pending[0].Reason != "install package" {
+			if len(pending) != 1 || pending[0].Reason != "install package" ||
+				strings.Join(pending[0].EnvNames, ",") != helperEnv+",HELPER_OUT" || strings.Contains(fmt.Sprint(pending[0]), "ran") {
 				t.Fatalf("pending = %+v", pending)
 			}
 			lvl.Store(int32(levelAdmin))

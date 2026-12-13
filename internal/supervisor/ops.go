@@ -185,6 +185,7 @@ type Pending struct {
 	ID        string    `json:"id"`
 	Argv      []string  `json:"argv"`
 	Cwd       string    `json:"cwd,omitempty"`
+	EnvNames  []string  `json:"env_names,omitempty"` // sorted; values can be secrets
 	Reason    string    `json:"reason,omitempty"`
 	Peer      string    `json:"peer"`
 	Requested time.Time `json:"requested"`

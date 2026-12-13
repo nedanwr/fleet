@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -73,7 +74,7 @@ func (s *Supervisor) runElevated(ctx context.Context, call *ipc.Call, req *Eleva
 	res.TimedOut = errors.Is(tctx.Err(), context.DeadlineExceeded)
 	// The node's own record; the plane's audit log tags these calls as
 	// elevated too.
-	s.log().Info("elevated command", "argv", req.Argv, "cwd", req.Cwd, "peer", call.Peer,
+	s.log().Info("elevated command", "argv", req.Argv, "cwd", req.Cwd, "env", keys, "peer", call.Peer,
 		"exit_code", res.ExitCode, "timed_out", res.TimedOut, "duration_ms", res.Duration)
 	return res, nil
 }
@@ -89,7 +90,8 @@ func (s *Supervisor) awaitApproval(ctx context.Context, peer ipc.Peer, req *Elev
 	b := make([]byte, 4)
 	rand.Read(b) //nolint:errcheck // never fails
 	a := &approval{
-		Pending: Pending{ID: hex.EncodeToString(b), Argv: req.Argv, Cwd: req.Cwd, Reason: req.Reason, Peer: peer.String(), Requested: time.Now()},
+		Pending: Pending{ID: hex.EncodeToString(b), Argv: req.Argv, Cwd: req.Cwd, EnvNames: slices.Sorted(maps.Keys(req.Env)),
+			Reason: req.Reason, Peer: peer.String(), Requested: time.Now()},
 		decided: make(chan bool, 1),
 	}
 	s.mu.Lock()
@@ -112,8 +114,8 @@ func (s *Supervisor) awaitApproval(ctx context.Context, peer ipc.Peer, req *Elev
 	if wait <= 0 {
 		wait = DefaultApprovalWait
 	}
-	s.log().Warn("elevated command awaiting approval", "id", a.ID, "argv", req.Argv, "reason", req.Reason,
-		"peer", peer, "approve_with", "fleet node approvals approve "+a.ID)
+	s.log().Warn("elevated command awaiting approval", "id", a.ID, "argv", req.Argv, "env", a.EnvNames,
+		"reason", req.Reason, "peer", peer, "approve_with", "fleet node approvals approve "+a.ID)
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
