@@ -326,19 +326,17 @@ func service(args []string) error {
 		fmt.Fprintf(fs.Output(), "Usage: fleet node service install|uninstall [flags]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
-	if len(args) == 0 {
+	if len(args) == 0 || args[0] != "install" && args[0] != "uninstall" {
 		fs.Usage()
 		return errUsage
 	}
-	action := args[0]
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	if !node.Privileged() {
 		return errors.New("run this as root (an elevated administrator on Windows)")
 	}
-	switch action {
-	case "install":
+	if args[0] == "install" {
 		if _, err := (node.State{Dir: *state}).LoadConfig(); err != nil {
 			return err
 		}
@@ -350,15 +348,12 @@ func service(args []string) error {
 			return err
 		}
 		fmt.Fprintf(os.Stderr, "Service %s installed and started. Check it with 'fleet node status'.\n", supervisor.ServiceName)
-	case "uninstall":
-		if err := supervisor.UninstallService(); err != nil {
-			return err
-		}
-		fmt.Fprintf(os.Stderr, "Service %s removed.\n", supervisor.ServiceName)
-	default:
-		fs.Usage()
-		return errUsage
+		return nil
 	}
+	if err := supervisor.UninstallService(); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "Service %s removed.\n", supervisor.ServiceName)
 	return nil
 }
 
@@ -577,15 +572,15 @@ func approvals(args []string) error {
 	}
 	socket := socketFlag(fs)
 	var action, id string
-	if len(args) > 0 && (args[0] == "approve" || args[0] == "deny") {
-		if len(args) < 2 {
-			fs.Usage()
-			return errUsage
-		}
+	if len(args) > 1 && (args[0] == "approve" || args[0] == "deny") {
 		action, id, args = args[0], args[1], args[2:]
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 { // an unknown action, or one after the flags
+		fs.Usage()
+		return errUsage
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
