@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -140,6 +141,18 @@ func flags(name string) (*flag.FlagSet, *string) {
 	return fs, state
 }
 
+// secureState checks an elevated Windows command's state folder before it is
+// used: any user can create the system one in ProgramData beforehand.
+func secureState(dir string) error {
+	if runtime.GOOS != "windows" || !node.Privileged() {
+		return nil
+	}
+	if err := (node.State{Dir: dir}).Secure(); err != nil {
+		return fmt.Errorf("securing %s: %w", dir, err)
+	}
+	return nil
+}
+
 func logger(verbose bool) *slog.Logger {
 	level := slog.LevelInfo
 	if verbose {
@@ -186,6 +199,9 @@ func runNode(args []string) error {
 	if u, err := user.Current(); err == nil {
 		me = u.Username
 	}
+	if err := secureState(*state); err != nil {
+		return err
+	}
 	c := &node.Client{State: node.State{Dir: *state}, Logger: log, Handler: r.Handle,
 		Profile: func() gateway.Profile {
 			p := node.CollectProfile()
@@ -199,6 +215,9 @@ func runNode(args []string) error {
 func rotateKey(args []string) error {
 	fs, state := flags("rotate-key")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := secureState(*state); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -268,6 +287,10 @@ func supervise(args []string) error {
 	}
 	log := logger(*verbose)
 	var out io.Writer = os.Stderr
+	// The service's log goes in the state folder, so check the folder first.
+	if err := secureState(*state); err != nil {
+		return err
+	}
 	if supervisor.IsService() {
 		// The Windows service manager discards stderr.
 		f, err := os.OpenFile(filepath.Join(*state, "fleet-node.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -368,6 +391,12 @@ func config(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *lock && *unlock {
+		return errors.New("pass --lock or --unlock, not both")
+	}
+	if err := secureState(*state); err != nil {
+		return err
+	}
 	set, err := supervisor.LoadSettings(*state)
 	if err != nil {
 		return err
@@ -379,9 +408,6 @@ func config(args []string) error {
 		}
 		fmt.Printf("run as:    %s\nelevation: %s%s\n", set.RunAs.Name(), set.Elevation, locked)
 		return nil
-	}
-	if *lock && *unlock {
-		return errors.New("pass --lock or --unlock, not both")
 	}
 	if !node.Privileged() {
 		return errors.New("changing settings needs root (an elevated administrator on Windows)")

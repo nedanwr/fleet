@@ -111,7 +111,7 @@ func (f *fakeSSH) Run(ctx context.Context, target, command string, out io.Writer
 	case strings.Contains(command, "install"):
 		tok := tokenRE.FindString(command)
 		fmt.Fprintf(out, "==> Pairing (token %s)\n", tok)
-		st := node.State{Dir: f.h.t.TempDir()}
+		st := newState(f.h.t)
 		if _, err := node.Pair(ctx, st, f.h.url(), tok, nil); err != nil {
 			fmt.Fprintln(out, err)
 			return errors.New("exit status 1")
@@ -245,7 +245,7 @@ func TestLocalNodeIdentityNotReachableFromTailnet(t *testing.T) {
 	// in-memory connection carries it.
 	h := newHarnessWith(t, plane.Config{})
 	h.dev.set("")
-	_, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), h.token(), nil)
+	_, err := node.Pair(context.Background(), newState(t), h.url(), h.token(), nil)
 	if err == nil || !strings.Contains(err.Error(), "not a tailnet peer") {
 		t.Fatalf("pairing from outside the tailnet: %v", err)
 	}

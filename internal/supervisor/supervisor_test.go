@@ -417,7 +417,7 @@ func TestSupervisedWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := node.State{Dir: t.TempDir()}
+	st := node.State{Dir: filepath.Join(t.TempDir(), "state")} // Pair refuses an existing one on Windows
 	cfg, err := node.Pair(context.Background(), st, url, tok, nil)
 	if err != nil {
 		t.Fatal(err)

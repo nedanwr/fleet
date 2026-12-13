@@ -60,6 +60,9 @@ func installNode(args []string) error {
 	step := func(format string, args ...any) { fmt.Fprintf(out, "==> "+format+"\n", args...) }
 
 	st := node.State{Dir: *state}
+	if err := secureState(*state); err != nil {
+		return err
+	}
 	cfg, err := st.LoadConfig()
 	paired := err == nil
 	if err != nil && !errors.Is(err, node.ErrNotPaired) {
