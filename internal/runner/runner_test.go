@@ -203,6 +203,22 @@ func TestElevationUnavailable(t *testing.T) {
 	if !strings.Contains(steps[0].err, "supervisor") {
 		t.Fatalf("err %q", steps[0].err)
 	}
+
+	// An elevated step still running at the job's deadline timed out; it ran.
+	r.elevator = hangingElevator{}
+	steps, _ = r.buildSteps(tools.ExecRequest{Command: "sudo id"})
+	j = r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, 50*time.Millisecond, true, nil, "")
+	<-j.done
+	if steps[0].err != "" || !steps[0].timedOut {
+		t.Fatalf("err %q timed out %v", steps[0].err, steps[0].timedOut)
+	}
+}
+
+type hangingElevator struct{}
+
+func (hangingElevator) Elevate(ctx context.Context, _ ElevateRequest, _, _ io.Writer) (int, bool, error) {
+	<-ctx.Done()
+	return -1, false, ctx.Err()
 }
 
 func TestPath(t *testing.T) {

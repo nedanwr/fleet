@@ -32,6 +32,9 @@ func Privileged() bool { return nodestate.Privileged() }
 // DefaultDir is the state directory to use; see nodestate.DefaultDir.
 func DefaultDir() string { return nodestate.DefaultDir() }
 
+// SystemDir is the supervisor's state directory.
+func SystemDir() string { return nodestate.SystemDir() }
+
 // Keys gives a Client the node's pairing record and proves possession of the
 // node key without handing the key over.
 type Keys interface {

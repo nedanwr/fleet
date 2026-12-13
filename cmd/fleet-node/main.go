@@ -238,6 +238,12 @@ func status(args []string) error {
 	}
 	st := node.State{Dir: *state}
 	cfg, err := st.LoadConfig()
+	if errors.Is(err, node.ErrNotPaired) && !node.Privileged() && *state == node.DefaultDir() {
+		// The service keeps its pairing where only an administrator can look.
+		if _, serr := os.Stat(node.SystemDir()); !errors.Is(serr, os.ErrNotExist) {
+			return fmt.Errorf("no pairing found for this user; run this as an administrator (or root) to check for the service's pairing in %s", node.SystemDir())
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -619,7 +625,7 @@ func approvals(args []string) error {
 		if err := sc.Decide(ctx, id, action == "approve"); err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "Request %s %sd.\n", id, action)
+		fmt.Fprintf(os.Stderr, "Request %s %s.\n", id, map[string]string{"approve": "approved", "deny": "denied"}[action])
 		return nil
 	}
 	list, err := sc.Pending(ctx)

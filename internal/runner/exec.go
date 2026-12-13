@@ -387,6 +387,9 @@ func (r *Runner) runElevated(ctx context.Context, sh shell, st *state, s *step, 
 	exit, timedOut, err := r.elevator.Elevate(ctx, ElevateRequest{
 		Argv: sh.direct(s.command), Cwd: st.cwd, Env: env, Timeout: timeout, Reason: reason,
 	}, s.stdout, s.stderr)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return -1, true, nil // the job's deadline passed while the supervisor had it
+	}
 	if err != nil {
 		var pe *proto.Error
 		if errors.As(err, &pe) {

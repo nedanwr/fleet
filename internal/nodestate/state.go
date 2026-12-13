@@ -47,7 +47,7 @@ func (s State) PendingKeyPath() string { return filepath.Join(s.Dir, "node.key.n
 // otherwise (an unsupervised node).
 func DefaultDir() string {
 	if Privileged() {
-		return systemDir()
+		return SystemDir()
 	}
 	if d, err := os.UserConfigDir(); err == nil {
 		return filepath.Join(d, "fleet-node")

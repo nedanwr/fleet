@@ -13,7 +13,8 @@ import (
 // administrator.
 func Privileged() bool { return windows.GetCurrentProcessToken().IsElevated() }
 
-func systemDir() string {
+// SystemDir is the supervisor's state directory.
+func SystemDir() string {
 	base := os.Getenv("ProgramData")
 	if base == "" {
 		base = `C:\ProgramData`
