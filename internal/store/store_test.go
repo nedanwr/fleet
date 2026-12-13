@@ -144,8 +144,11 @@ func TestNotesTagsOutputsAudit(t *testing.T) {
 	if n.Note != "never touch /data" || len(n.Tags) != 2 || n.Tags[1] != "web" {
 		t.Fatalf("node %+v", n)
 	}
-	if err := s.SetNote(ctx, "nope", "x"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("note on missing node: %v", err)
+	for i, err := range []error{s.SetNote(ctx, "nope", "x"), s.SetTags(ctx, "nope", nil),
+		s.DeleteSecret(ctx, "nope"), s.DeleteMCPToken(ctx, "nope")} {
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("missing row %d: %v", i, err)
+		}
 	}
 
 	if err := s.PutOutput(ctx, "o-1", "n1", []byte("full"), now, now.Add(time.Hour)); err != nil {

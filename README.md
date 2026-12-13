@@ -22,11 +22,14 @@ Both are typed as one command, `fleet`: `fleet plane …` for the control plane 
 
 ## Try it
 
-On the main machine, start the plane. It joins your tailnet as `fleet`, opens the dashboard at http://localhost:7700, and adds the main machine itself as a node:
+On the main machine, start the plane. It joins your tailnet as `fleet`, opens the dashboard at http://localhost:7700, and adds the main machine itself as a node. The install scripts start it as a background service for you, and restart it on the new binary when they upgrade it; otherwise:
 
 ```sh
-fleet plane serve
+fleet plane service install   # in the background, at login or boot; prints the Tailscale login link on first start
+fleet plane serve             # or in the foreground, in this terminal
 ```
+
+The service runs as you (a launchd agent on macOS, a systemd user unit on Linux, a Scheduled Task on Windows, registered from an elevated PowerShell), so the main machine's local node runs agent commands as you, as `serve` would. `install` takes `serve`'s flags; run it again to restart the service, keeping its flags unless you give new ones. `fleet plane service status` shows whether it is running and where it logs, and `fleet plane service uninstall` removes it. The scripts leave the service alone when run as root, from an unelevated PowerShell, or with `FLEET_NO_SERVICE=1`. They install the newest full release that has a `fleet-plane` for the machine (pre-releases with `FLEET_PRERELEASE=1`, or while no full release exists; a given one with `FLEET_VERSION=vX.Y.Z`).
 
 Add other machines on the tailnet from the dashboard's **Add machine** page, either with a one-line install command it generates:
 
@@ -56,15 +59,42 @@ fleet plane secret set prod-db --node vps1   # value read from stdin, never the 
 
 Release binaries are signed: each GitHub release carries `manifest.json` (every binary's SHA-256 under the release version), its Ed25519 signature `manifest.json.sig`, and `SHA256SUMS`. Release builds embed the public key, and a node only installs an update the release key signed, for a version no older than its own. Verify a download by hand with `shasum -a 256 -c SHA256SUMS --ignore-missing`.
 
-Update nodes from a machine's dashboard page, or:
+Update the plane from the dashboard's **Plane** page (it shows when a newer release is out), or:
 
 ```sh
-fleet plane update --all      # or name nodes
+fleet plane update               # the newest release; --version vX.Y.Z for another, --check to only look
 ```
 
-The plane streams its node binary for each machine's platform (from `--node-binaries`, or fetched once from its own release) with an order signed by the plane's key. The node's supervisor checks that signature, the release signature and the hash, makes sure the binary runs, installs it and restarts. A development build without a release signature is accepted only where the node's elevation setting is `always`, since the plane can already run anything as root there; an admin on the node can also run `fleet node update <binary>`. To update the plane, replace `fleet-plane` and restart it.
+It downloads the release's `fleet-plane` for this machine, checks it against the signed manifest the same way nodes check theirs (signature, hash, no downgrade without `--allow-downgrade`), makes sure it runs, swaps it in for the binary the plane runs, and restarts the plane in place: the background service keeps its flags, and a plane in a terminal restarts in that terminal. A `fleet-node` next to `fleet-plane` is updated to the same release, if that release has one. Releases without this platform's `fleet-plane` (node-only releases) are never offered as plane updates. For a development build, pass the file: `fleet plane update --binary ./bin/fleet-plane --allow-unsigned`.
 
-Maintainers cut a release by pushing a version tag; the release workflow builds, signs (`cmd/fleet-release`) and publishes it. `make release` does the same locally.
+Then update nodes from the **Machines** page (**Update all**, or a machine's own page), or where the plane runs:
+
+```sh
+fleet node update --all          # or name nodes: fleet node update web-1 db-1
+```
+
+The plane streams the node binary it hands out for each machine's platform with an order signed by the plane's key: from `--node-binaries` if set, else the newest node release that works with this plane (see below), downloaded once into its state directory's `bin/<version>/`. The node's supervisor checks that signature, the release signature and the hash, makes sure the binary runs, installs it and restarts. A development build without a release signature is accepted only where the node's elevation setting is `always`, since the plane can already run anything as root there; an admin on any node can install one with `fleet node update --binary <file> --allow-unsigned`. A signed release binary needs no flag: put its `manifest.json` and `manifest.json.sig` next to it, or point `--release` at their directory. `fleet node update` with node names talks to the plane, so it runs where `fleet-plane` is installed; with `--binary` it works on any node.
+
+The plane's own machine is the exception: its node runs inside the plane, so it updates only with `fleet plane update`.
+
+### Node releases and compatibility
+
+Releases share one tag stream (`vX.Y.Z[-pre]`), but a release can carry only node binaries (a node fix without a plane update) or only the plane's. Each manifest has a signed `compat` statement: `min_plane`, the oldest plane that may hand out its node binaries (by default the release itself), and `proto`, the plane-node protocol range its binaries speak. A release plane hands nodes the newest release that has a node binary for their platform and whose compat accepts it (pre-releases only if the plane is one, or none other exists), checking GitHub every few hours; offline, it keeps the one it found last, or its own release's. Older manifests without `compat` go with their own plane only, and nodes of any version still verify the new manifests. A node is offered an update only to a newer version, so nodes may run newer than the plane.
+
+Pin it with `fleet plane serve --node-release`: `latest` (default), `own` (the plane's own release, as before), or a version such as `v0.2.1`. `--node-binaries <dir>` overrides both.
+
+### Cutting a release
+
+Maintainers push a version tag; the release workflow builds, signs (`cmd/fleet-release`) and publishes it. An annotated tag can narrow it:
+
+```sh
+git tag -a v0.2.1 -m "Fix the node's file sync
+
+component: node
+min-plane: v0.2.0"
+```
+
+`component:` is `node`, `plane` or `all` (the default, and what a lightweight tag gets); `min-plane:` defaults to the release itself, so set it to ship a node fix to planes already out. Raise it (or change the protocol range) whenever new nodes need a newer plane. `make release COMPONENTS=node MIN_PLANE=v0.2.0` does the same locally.
 
 ## License
 

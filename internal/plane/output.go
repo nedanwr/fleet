@@ -7,6 +7,7 @@ import (
 	"encoding/base32"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -101,14 +102,19 @@ func cutTail(b []byte, n int) []byte {
 	return t
 }
 
-// renderStream formats one output stream for an agent. Over the limit, the
-// full stream is stored (if keep) and only its head and tail are shown.
-func (p *Plane) renderStream(ctx context.Context, w *strings.Builder, nodeID, label string, data []byte, keep bool) {
-	p.renderStreamLimit(ctx, w, nodeID, label, data, keep, p.limit)
-}
-
-func (p *Plane) renderStreamLimit(ctx context.Context, w *strings.Builder, nodeID, label string, data []byte, keep bool, limit int) {
-	data = p.scrub(ctx, clean(data)) // before trimming, so no value is cut in half, and before storing
+// renderStreamLimit formats one output stream for an agent. Over limit, the
+// full stream is stored (if keep) and only its head and tail are shown. cut
+// says where data may stop partway through a secret value, and gap where
+// the node dropped its middle (StepResult.StdoutGap).
+func (p *Plane) renderStreamLimit(ctx context.Context, w *strings.Builder, nodeID, label string, data []byte, keep bool, limit, cut int, gap []int) {
+	// Redact before trimming, so no value is cut in half, and before storing.
+	// Pieces around a gap are scrubbed alone, then again joined, in case the
+	// gap split a value too finely for either.
+	if len(gap) == 2 && 0 <= gap[0] && gap[0] <= gap[1] && gap[1] <= len(data) {
+		data = slices.Concat(p.scrubCut(ctx, clean(data[:gap[0]]), cut&cutStart|cutEnd),
+			p.scrubCut(ctx, data[gap[0]:gap[1]], cutStart|cutEnd), p.scrubCut(ctx, clean(data[gap[1]:]), cut&cutEnd|cutStart))
+	}
+	data = p.scrubCut(ctx, clean(data), cut)
 	if len(data) == 0 {
 		return
 	}
@@ -177,6 +183,7 @@ func (s streams) get(ch proto.Channel) []byte {
 // output. Running jobs show only recent output and store nothing.
 func (p *Plane) renderExec(ctx context.Context, w *strings.Builder, nodeID string, res *tools.ExecResult, out streams) {
 	keep := res.State != tools.JobRunning && res.Tail == 0
+	cut := execCut(res)
 	switch {
 	case res.Job != "" && res.State == tools.JobRunning:
 		fmt.Fprintf(w, "job %s: still running after %s. Check it with fleet_job (action \"wait\", id %q); it keeps running meanwhile.\n",
@@ -187,7 +194,7 @@ func (p *Plane) renderExec(ctx context.Context, w *strings.Builder, nodeID strin
 		fmt.Fprintf(w, "%s after %s\n", stateText(res.State), ms(res.DurationMS))
 	}
 	for i, s := range res.Steps {
-		fmt.Fprintf(w, "$ %s\n", commandLine(s.Command))
+		fmt.Fprintf(w, "$ %s\n", p.commandLine(ctx, s.Command))
 		fmt.Fprintf(w, "→ %s\n", stepStatus(s))
 		label := func(name string) string {
 			if res.Tail > 0 {
@@ -200,8 +207,8 @@ func (p *Plane) renderExec(ctx context.Context, w *strings.Builder, nodeID strin
 		}
 		stdout := out.get(proto.StepChannel(proto.ChannelStdout, i))
 		stderr := out.get(proto.StepChannel(proto.ChannelStderr, i))
-		p.renderStream(ctx, w, nodeID, label("stdout"), stdout, keep)
-		p.renderStream(ctx, w, nodeID, label("stderr"), stderr, keep)
+		p.renderStreamLimit(ctx, w, nodeID, label("stdout"), stdout, keep, p.limit, cut, s.StdoutGap)
+		p.renderStreamLimit(ctx, w, nodeID, label("stderr"), stderr, keep, p.limit, cut, s.StderrGap)
 		if i < len(res.Steps)-1 {
 			w.WriteByte('\n')
 		}
@@ -242,9 +249,22 @@ func stepStatus(s tools.StepResult) string {
 	return strings.Join(parts, " · ")
 }
 
-// commandLine shortens a command for a status line.
-func commandLine(c string) string {
-	c = strings.TrimSpace(c)
+// execCut says where a command's output may stop partway through a value.
+func execCut(res *tools.ExecResult) int {
+	cut := 0
+	if res.Tail > 0 {
+		cut |= cutStart
+	}
+	if res.State != tools.JobDone { // running, killed, or timed out
+		cut |= cutEnd
+	}
+	return cut
+}
+
+// commandLine shortens a command for a status line, redacting it first so
+// no value is cut in half.
+func (p *Plane) commandLine(ctx context.Context, c string) string {
+	c = strings.TrimSpace(p.scrubString(ctx, c))
 	first, rest, multi := strings.Cut(c, "\n")
 	if len(first) > 300 {
 		first = first[:300] + "…"

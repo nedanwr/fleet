@@ -7,10 +7,10 @@ import (
 	"os/signal"
 )
 
-// execRole runs path as a child with this console and returns its exit code;
+// Exec runs path as a child with this console and returns its exit code;
 // Windows cannot replace a process. Ctrl+C reaches the child through the
 // shared console, so this process only waits for it.
-func execRole(path string, args []string) (int, error) {
+func Exec(path string, args []string) (int, error) {
 	signal.Ignore(os.Interrupt)
 	cmd := exec.Command(path, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

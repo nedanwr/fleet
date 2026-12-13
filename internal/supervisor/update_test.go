@@ -38,10 +38,6 @@ func TestUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	asset := release.AssetName("fleet-node", runtime.GOOS, runtime.GOARCH)
-	signedRelease := func(ver, name string, key ed25519.PrivateKey) ([]byte, []byte) {
-		m, _ := json.Marshal(release.Manifest{Version: ver, Files: map[string]release.File{name: f}})
-		return m, release.Sign(key, m)
-	}
 
 	type setup struct {
 		s         *Supervisor
@@ -68,6 +64,16 @@ func TestUpdate(t *testing.T) {
 	order := func(ver string) gateway.UpdateRequest {
 		return gateway.UpdateRequest{Update: gateway.SignUpdate(planeKey, planeID, "n-test", f.SHA256, f.Size, ver, time.Now())}
 	}
+	// signed orders ver with a manifest of manVer listing name, signed by key.
+	signed := func(ver, manVer, name string, key ed25519.PrivateKey) func() gateway.UpdateRequest {
+		return func() gateway.UpdateRequest {
+			r := order(ver)
+			r.Manifest, _ = json.Marshal(release.Manifest{Version: manVer, Files: map[string]release.File{name: f}})
+			r.ManifestSig = release.Sign(key, r.Manifest)
+			return r
+		}
+	}
+	_, otherKey, _ := ed25519.GenerateKey(rand.Reader)
 	ctx := context.Background()
 	installedNew := func(t *testing.T, path string) bool {
 		t.Helper()
@@ -77,8 +83,7 @@ func TestUpdate(t *testing.T) {
 
 	t.Run("signed release", func(t *testing.T) {
 		u := start(t, ElevationOff)
-		req := order("v0.2.0")
-		req.Manifest, req.ManifestSig = signedRelease("v0.2.0", asset, relKey)
+		req := signed("v0.2.0", "v0.2.0", asset, relKey)()
 		res, err := u.c.Update(ctx, NodeUpdate{Path: newBin, Request: req})
 		if err != nil {
 			t.Fatal(err)
@@ -108,27 +113,10 @@ func TestUpdate(t *testing.T) {
 			r.Update.Sig = bytes.Repeat([]byte{1}, ed25519.SignatureSize)
 			return r
 		}, newBin, false, proto.CodeUnauthorized},
-		"signed by another release key": {ElevationOff, func() gateway.UpdateRequest {
-			_, other, _ := ed25519.GenerateKey(rand.Reader)
-			r := order("v0.2.0")
-			r.Manifest, r.ManifestSig = signedRelease("v0.2.0", asset, other)
-			return r
-		}, newBin, false, proto.CodeDenied},
-		"release for another platform": {ElevationOff, func() gateway.UpdateRequest {
-			r := order("v0.2.0")
-			r.Manifest, r.ManifestSig = signedRelease("v0.2.0", "fleet-node_plan9_386", relKey)
-			return r
-		}, newBin, false, proto.CodeDenied},
-		"downgrade": {ElevationAlways, func() gateway.UpdateRequest {
-			r := order("v0.0.9")
-			r.Manifest, r.ManifestSig = signedRelease("v0.0.9", asset, relKey)
-			return r
-		}, newBin, false, proto.CodeDenied},
-		"plane signed another version": {ElevationOff, func() gateway.UpdateRequest {
-			r := order("v0.3.0")
-			r.Manifest, r.ManifestSig = signedRelease("v0.2.0", asset, relKey)
-			return r
-		}, newBin, false, proto.CodeBadRequest},
+		"signed by another release key": {ElevationOff, signed("v0.2.0", "v0.2.0", asset, otherKey), newBin, false, proto.CodeDenied},
+		"release for another platform":  {ElevationOff, signed("v0.2.0", "v0.2.0", "fleet-node_plan9_386", relKey), newBin, false, proto.CodeDenied},
+		"downgrade":                     {ElevationAlways, signed("v0.0.9", "v0.0.9", asset, relKey), newBin, false, proto.CodeDenied},
+		"plane signed another version":  {ElevationOff, signed("v0.3.0", "v0.2.0", asset, relKey), newBin, false, proto.CodeBadRequest},
 		"hash mismatch": {ElevationAlways, func() gateway.UpdateRequest {
 			return gateway.UpdateRequest{Update: gateway.SignUpdate(planeKey, planeID, "n-test", f.SHA256, f.Size+1, "", time.Now())}
 		}, newBin, false, proto.CodeBadRequest},

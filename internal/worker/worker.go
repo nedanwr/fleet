@@ -77,8 +77,12 @@ func Run(ctx context.Context, socket string, log *slog.Logger) error {
 		},
 	}
 	err = c.Run(ctx)
-	if parent.Err() == nil && isDone(cl.Done()) {
-		return errors.New("lost the connection to the supervisor")
+	select {
+	case <-cl.Done():
+		if parent.Err() == nil {
+			return errors.New("lost the connection to the supervisor")
+		}
+	default:
 	}
 	return err
 }
@@ -141,13 +145,4 @@ func update(ctx context.Context, cl *supervisor.Client, call *node.Call, log *sl
 		return nil, err
 	}
 	return res, nil
-}
-
-func isDone(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
 }

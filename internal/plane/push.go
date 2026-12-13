@@ -353,10 +353,12 @@ func (p *Plane) pushInstall(ctx context.Context, j *installJob, req InstallReque
 	j.mu.Unlock()
 	fmt.Fprintf(j, "    %s/%s\n", goos, goarch)
 
-	bin, err := p.binaries.Find(goos, goarch)
+	nb, _, err := p.nodeBinary(ctx, goos, goarch)
 	if err != nil {
 		return "", err
 	}
+	defer nb.Release()
+	bin := nb.Path
 	remote := ".fleet-node-install"
 	if goos == "windows" {
 		remote = "fleet-node-install.exe"

@@ -1,0 +1,651 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "tools": [
+      {
+        "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "List the machines (nodes) in the fleet: online status, OS and version, arch, shell, run identity, toolchains, tags and each node's FLEET.md note from the user. Answered from cached profiles, so it is instant. Call this first, and read the notes before acting on a node.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "tag": {
+              "type": "string",
+              "description": "Only nodes with this tag"
+            },
+            "online_only": {
+              "type": "boolean",
+              "description": "Only nodes that are connected now"
+            }
+          },
+          "additionalProperties": false
+        },
+        "name": "fleet_machines"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "Return one node's full profile (OS, kernel, CPUs, shell, workspace, run identity and elevation setting, package managers, toolchains, running services) and its complete FLEET.md note. Answered from the plane's cache.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            }
+          },
+          "required": [
+            "node"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_context"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "One-call health overview of a node: uptime and load, memory, disk and inodes, top processes, failed services, listening ports, recent OOM kills and the last error log lines. Start here when diagnosing a machine. Some sections (the system journal, other users' processes) need elevate=true to be complete.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "elevate": {
+              "type": "boolean",
+              "description": "Run the probes as root/SYSTEM for complete results"
+            }
+          },
+          "required": [
+            "node"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_snapshot"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "openWorldHint": true
+        },
+        "description": "Run a command, a list of commands, or a script on one node, and get exit codes and output per step. Batch related commands into one call (commands list or script) instead of calling repeatedly. Steps share a shell, so cd and export carry over; with stop_on_error (default) a failing step skips the rest. Output over 8 KB per stream is trimmed to head and tail with a handle for fleet_output. For builds, tests and anything slow, pass background=true and use fleet_job; a foreground call still running after wait_seconds returns a job ID instead of failing. Runs as the node's unprivileged user in its workspace unless elevate=true.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "command": {
+              "type": "string",
+              "description": "One command line"
+            },
+            "commands": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Commands run in order in one shell (cd and export carry over); results per step"
+            },
+            "script": {
+              "type": "string",
+              "description": "A multi-line script run as one step"
+            },
+            "shell": {
+              "type": "string",
+              "enum": [
+                "bash",
+                "zsh",
+                "sh",
+                "dash",
+                "powershell",
+                "pwsh"
+              ],
+              "description": "Default: bash (else sh) on Unix, pwsh (else Windows PowerShell) on Windows"
+            },
+            "cwd": {
+              "type": "string",
+              "description": "Working directory; relative paths are under the node's workspace (the default)"
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Extra environment variables"
+            },
+            "stop_on_error": {
+              "type": "boolean",
+              "description": "Stop a command list at the first failing step (default true)"
+            },
+            "background": {
+              "type": "boolean",
+              "description": "Return a job ID at once; collect the result later with fleet_job"
+            },
+            "wait_seconds": {
+              "type": "number",
+              "description": "Foreground only: how long to wait before handing back a job ID (default 50, max 600). The command keeps running either way."
+            },
+            "timeout_seconds": {
+              "type": "number",
+              "description": "Kill the command after this long (default 1800, max 86400)"
+            },
+            "elevate": {
+              "type": "boolean",
+              "description": "Run as root/SYSTEM through the node supervisor; no password needed. A step starting with sudo is elevated on its own."
+            },
+            "reason": {
+              "type": "string",
+              "description": "Why elevation is needed, shown if the node requires approval"
+            }
+          },
+          "required": [
+            "node"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_exec"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "openWorldHint": true
+        },
+        "description": "Run the same command (or command list, or script) on several nodes in parallel and get one combined result, waiting once for all of them. Target nodes by hostname or ID, \"all\", \"tag:\u003ctag\u003e\" or \"os:\u003clinux|darwin|windows\u003e\". Same options as fleet_exec.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "nodes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Hostnames or IDs, \"all\", \"tag:\u003ctag\u003e\" or \"os:\u003cos\u003e\""
+            },
+            "command": {
+              "type": "string",
+              "description": "One command line"
+            },
+            "commands": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Commands run in order in one shell (cd and export carry over); results per step"
+            },
+            "script": {
+              "type": "string",
+              "description": "A multi-line script run as one step"
+            },
+            "shell": {
+              "type": "string",
+              "enum": [
+                "bash",
+                "zsh",
+                "sh",
+                "dash",
+                "powershell",
+                "pwsh"
+              ],
+              "description": "Default: bash (else sh) on Unix, pwsh (else Windows PowerShell) on Windows"
+            },
+            "cwd": {
+              "type": "string",
+              "description": "Working directory; relative paths are under the node's workspace (the default)"
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Extra environment variables"
+            },
+            "stop_on_error": {
+              "type": "boolean",
+              "description": "Stop a command list at the first failing step (default true)"
+            },
+            "background": {
+              "type": "boolean",
+              "description": "Return a job ID at once; collect the result later with fleet_job"
+            },
+            "wait_seconds": {
+              "type": "number",
+              "description": "Foreground only: how long to wait before handing back a job ID (default 50, max 600). The command keeps running either way."
+            },
+            "timeout_seconds": {
+              "type": "number",
+              "description": "Kill the command after this long (default 1800, max 86400)"
+            },
+            "elevate": {
+              "type": "boolean",
+              "description": "Run as root/SYSTEM through the node supervisor; no password needed. A step starting with sudo is elevated on its own."
+            },
+            "reason": {
+              "type": "string",
+              "description": "Why elevation is needed, shown if the node requires approval"
+            }
+          },
+          "required": [
+            "nodes"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_exec_many"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "openWorldHint": true
+        },
+        "description": "Manage background jobs on a node (from fleet_exec with background=true, or a foreground call that outlived wait_seconds). Actions: \"list\" running and recent jobs; \"status\" (output so far, or the full result once finished); \"wait\" until it finishes or wait_seconds pass; \"tail\" the last lines of output; \"cancel\" (kills it). Finished output is trimmed like fleet_exec, with handles for fleet_output.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "list",
+                "status",
+                "wait",
+                "tail",
+                "cancel"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "description": "Job ID, e.g. j-1a2b3c4d (all actions but list)"
+            },
+            "wait_seconds": {
+              "type": "number",
+              "description": "wait: how long to wait (default 50, max 600)"
+            },
+            "lines": {
+              "type": "integer",
+              "description": "tail: how many lines per stream (default 50)"
+            }
+          },
+          "required": [
+            "node",
+            "action"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_job"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "Fetch more of a trimmed result's full output by its handle (kept for 24 hours): a line range, a byte range, or the lines matching a regular expression with optional context. Use it instead of rerunning a command.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "handle": {
+              "type": "string",
+              "description": "Handle from a trimmed result, e.g. o-abc123"
+            },
+            "start_line": {
+              "type": "integer",
+              "description": "First line to return (1-based; negative counts from the end, so -100 is the last 100 lines)"
+            },
+            "end_line": {
+              "type": "integer",
+              "description": "Last line to return (inclusive)"
+            },
+            "offset": {
+              "type": "integer",
+              "description": "Byte offset (instead of lines)"
+            },
+            "length": {
+              "type": "integer",
+              "description": "Bytes to return from offset"
+            },
+            "grep": {
+              "type": "string",
+              "description": "Regular expression (RE2); returns matching lines with line numbers"
+            },
+            "context": {
+              "type": "integer",
+              "description": "grep: lines of context around each match (default 0, max 10)"
+            },
+            "max_matches": {
+              "type": "integer",
+              "description": "grep: stop after this many matches (default 100)"
+            }
+          },
+          "required": [
+            "handle"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_output"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "openWorldHint": true
+        },
+        "description": "Run a command in a persistent shell session on a node, which keeps its working directory and exported environment between calls (useful for toolchain activation such as a virtualenv). Omit session to open a new one; the result gives its ID. Each command runs in a fresh process, so shell functions, aliases and unexported variables do not carry over, and commands must not wait for input. Actions: run (default), list, close. Default timeout 50 seconds; use fleet_exec with background=true for long tasks.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "run",
+                "list",
+                "close"
+              ],
+              "description": "Default run"
+            },
+            "session": {
+              "type": "string",
+              "description": "Session ID from an earlier call; omit to open a new session"
+            },
+            "command": {
+              "type": "string",
+              "description": "Command to run"
+            },
+            "cwd": {
+              "type": "string",
+              "description": "New sessions: starting directory (default: the workspace)"
+            },
+            "shell": {
+              "type": "string",
+              "enum": [
+                "bash",
+                "zsh",
+                "sh",
+                "dash",
+                "powershell",
+                "pwsh"
+              ],
+              "description": "New sessions: which shell"
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Variables to set in the session before running"
+            },
+            "timeout_seconds": {
+              "type": "number",
+              "description": "Kill the command after this long (default 50, max 3600)"
+            },
+            "elevate": {
+              "type": "boolean",
+              "description": "Run this command as root/SYSTEM (it does not change the session's state)"
+            },
+            "reason": {
+              "type": "string",
+              "description": "Why elevation is needed"
+            }
+          },
+          "required": [
+            "node"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_shell"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "Read a file on a node (default the first 64 KB; use offset and length for more, up to 4 MB per call). Relative paths are under the node's workspace; ~ is the run identity's home. Binary files are refused unless encoding is \"base64\".",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "path": {
+              "type": "string"
+            },
+            "offset": {
+              "type": "integer",
+              "description": "Byte offset to start at"
+            },
+            "length": {
+              "type": "integer",
+              "description": "Bytes to read (default 65536, max 4194304)"
+            },
+            "encoding": {
+              "type": "string",
+              "enum": [
+                "text",
+                "base64"
+              ],
+              "description": "Default text"
+            }
+          },
+          "required": [
+            "node",
+            "path"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_read"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true
+        },
+        "description": "Write a file on a node: overwrite (atomically, keeping the existing permissions), append, or create (fails if the file exists). Relative paths are under the node's workspace. Content is text, or base64 for binary data.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "path": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "encoding": {
+              "type": "string",
+              "enum": [
+                "text",
+                "base64"
+              ],
+              "description": "Encoding of content (default text)"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "overwrite",
+                "append",
+                "create"
+              ],
+              "description": "Default overwrite"
+            },
+            "mkdirs": {
+              "type": "boolean",
+              "description": "Create missing parent directories"
+            },
+            "perm": {
+              "type": "string",
+              "description": "Octal permissions for a new file, e.g. 0755 (default 0644)"
+            }
+          },
+          "required": [
+            "node",
+            "path",
+            "content"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_write"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "List a directory on a node (default the workspace): type, size, modification time and name, optionally recursive. Relative paths are under the node's workspace.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "path": {
+              "type": "string",
+              "description": "Directory (default: the workspace)"
+            },
+            "depth": {
+              "type": "integer",
+              "description": "Levels to descend (default 1, max 6)"
+            },
+            "all": {
+              "type": "boolean",
+              "description": "Include dotfiles"
+            },
+            "limit": {
+              "type": "integer",
+              "description": "Maximum entries (default 500, max 5000)"
+            }
+          },
+          "required": [
+            "node"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_ls"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true
+        },
+        "description": "Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default the destination mirrors the source: files the source no longer has are deleted, but only in a destination fleet_sync created, and never ones the ignore rules cover (build output on the node is kept). The default destination is the node's workspace/\u003csource directory name\u003e. source is a path on this machine; local agents only.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "description": "Absolute local directory to push"
+            },
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "nodes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Several nodes at once: hostnames or IDs, \"all\", \"tag:\u003ctag\u003e\" or \"os:\u003cos\u003e\""
+            },
+            "dest": {
+              "type": "string",
+              "description": "Destination directory on the node; relative paths are under its workspace (default: workspace/\u003csource name\u003e)"
+            },
+            "delete": {
+              "type": "boolean",
+              "description": "Delete files the source no longer has (default true)"
+            },
+            "exclude": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Extra gitignore-style patterns to leave out"
+            },
+            "dry_run": {
+              "type": "boolean",
+              "description": "Report what would change without changing anything"
+            }
+          },
+          "required": [
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_sync"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true
+        },
+        "description": "Pull a file or directory from a node to this machine, such as build artifacts, test reports or logs. A directory is copied recursively into dest (existing files there are overwritten, others kept); a file is written to dest, or into dest if it is an existing directory. dest is an absolute path on this machine; local agents only. Relative node paths are under the node's workspace.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "path": {
+              "type": "string",
+              "description": "File or directory on the node"
+            },
+            "dest": {
+              "type": "string",
+              "description": "Absolute local path to write to"
+            },
+            "exclude": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Gitignore-style patterns to leave out of a directory"
+            },
+            "max_mb": {
+              "type": "number",
+              "description": "Fail if the content exceeds this many MB (default 1024, max 16384)"
+            }
+          },
+          "required": [
+            "node",
+            "path",
+            "dest"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_download"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "List the secrets (names only) a node may use. Values are never shown. Pass one to a command through its environment as a reference, e.g. env {\"PGPASSWORD\": \"secret://prod-db\"} on fleet_exec, fleet_exec_many or fleet_shell: the node fills in the value when the command starts, and the value is redacted from any output. Without node, lists every secret and which nodes may use it. The user adds secrets with 'fleet plane secret set'.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID (omit for every secret)"
+            }
+          },
+          "additionalProperties": false
+        },
+        "name": "fleet_secrets_list"
+      }
+    ]
+  }
+}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -64,12 +65,17 @@ type harness struct {
 	// address when withURL is set.
 	extra   plane.Config
 	withURL bool
+	// streamCap, if set, is the head and tail kept of each output stream
+	// on nodes from startNode.
+	streamCap int
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) *harness { return startHarness(t, plane.Config{}, false) }
+
+func startHarness(t *testing.T, extra plane.Config, withURL bool) *harness {
 	t.Helper()
 	key, _ := keys.Generate()
-	h := &harness{t: t, dir: t.TempDir(), key: key, dev: &device{}}
+	h := &harness{t: t, dir: t.TempDir(), key: key, dev: &device{}, extra: extra, withURL: withURL}
 	h.dev.set("ts-1")
 	h.start()
 	t.Cleanup(h.stop)
@@ -237,6 +243,55 @@ func TestJoinTokenSingleUse(t *testing.T) {
 	h.dev.set("")
 	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), h.token(), nil); err == nil {
 		t.Fatal("off-tailnet pairing accepted")
+	}
+}
+
+// TestJoinTokenRace races concurrent pairings on one fresh token: exactly one
+// wins, every other is refused for the token (not the device, which would
+// mean the token was consumed twice), and the token stays spent.
+func TestJoinTokenRace(t *testing.T) {
+	const n = 8
+	h := newHarness(t)
+	tok := h.token()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	start := make(chan struct{})
+	cfgs := make([]*node.Config, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		dir := t.TempDir()
+		wg.Go(func() {
+			<-start
+			cfgs[i], errs[i] = node.Pair(ctx, node.State{Dir: dir}, h.url(), tok, nil)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	var winner *node.Config
+	for i, err := range errs {
+		switch {
+		case err == nil && winner != nil:
+			t.Fatal("token accepted more than once")
+		case err == nil:
+			winner = cfgs[i]
+		case !strings.Contains(err.Error(), "join token is invalid"):
+			t.Errorf("attempt %d: %v, want token refusal", i, err)
+		}
+	}
+	if winner == nil {
+		t.Fatal("no attempt succeeded")
+	}
+	if ns, err := h.p.Nodes(ctx); err != nil || len(ns) != 1 || ns[0].ID != winner.NodeID {
+		t.Fatalf("store holds %+v (err %v), want only node %s", ns, err, winner.NodeID)
+	}
+
+	// A different device cannot reuse the spent token either.
+	h.dev.set("ts-2")
+	if _, err := node.Pair(ctx, node.State{Dir: t.TempDir()}, h.url(), tok, nil); err == nil || !strings.Contains(err.Error(), "join token is invalid") {
+		t.Fatalf("reuse after race: %v, want token refusal", err)
 	}
 }
 
@@ -514,5 +569,90 @@ func TestAdminSocket(t *testing.T) {
 	}
 	if err := ac.Revoke(ctx, cfg.NodeID); err == nil {
 		t.Fatal("revoking a missing node succeeded")
+	}
+}
+
+// zeros is endless input that closes full once the node's input queue (16
+// frames) must be full and its read loop waiting on it.
+type zeros struct {
+	n    *atomic.Int32
+	full chan struct{}
+}
+
+func (z zeros) Read(p []byte) (int, error) {
+	if z.n.Add(1) == 20 {
+		close(z.full)
+	}
+	clear(p)
+	return len(p), nil
+}
+
+// A call whose consumer stops reading its stream, on either side, is aborted
+// alone; other calls on the connection keep working.
+func TestStalledStreamDoesNotBlockSession(t *testing.T) {
+	old := gateway.StallTimeout
+	gateway.StallTimeout = 100 * time.Millisecond
+	defer func() { gateway.StallTimeout = old }()
+
+	h := newHarness(t)
+	st, cfg := h.pair()
+	c := h.client(st)
+	sunk := make(chan struct{})
+	c.Handler = func(ctx context.Context, call *node.Call) (any, error) {
+		switch call.Method {
+		case "push": // floods the plane, whose caller never reads
+			for ctx.Err() == nil {
+				call.Stream(ctx, proto.ChannelData, []byte("x")) //nolint:errcheck
+			}
+		case "sink": // never reads the plane's input
+			<-ctx.Done()
+			close(sunk)
+		}
+		return "ok", ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	waitFor(t, "node online", func() bool {
+		ns, _ := h.p.Nodes(context.Background())
+		return len(ns) == 1 && ns[0].Online
+	})
+
+	release, stuck := make(chan struct{}), make(chan struct{}, 1)
+	errs := make(chan error, 1)
+	go func() {
+		errs <- h.p.Call(ctx, cfg.NodeID, "push", nil, nil, func(proto.Channel, []byte) {
+			select {
+			case stuck <- struct{}{}:
+			default:
+			}
+			<-release
+		}, nil)
+	}()
+	<-stuck
+
+	// The sink's input fills its queue on the node, then it is cancelled
+	// through the session.
+	sctx, scancel := context.WithCancel(ctx)
+	in := zeros{new(atomic.Int32), make(chan struct{})}
+	go h.p.Call(sctx, cfg.NodeID, "sink", nil, in, nil, nil) //nolint:errcheck
+	<-in.full
+	scancel()
+	select {
+	case <-sunk:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sink call never saw its cancel")
+	}
+
+	cctx, ccancel := context.WithTimeout(ctx, 5*time.Second)
+	defer ccancel()
+	var got string
+	if err := h.p.Call(cctx, cfg.NodeID, "echo", nil, nil, nil, &got); err != nil || got != "ok" {
+		t.Fatalf("echo during stalled streams: %q, %v", got, err)
+	}
+	close(release)
+	if err := <-errs; err == nil {
+		t.Error("stalled call succeeded")
 	}
 }

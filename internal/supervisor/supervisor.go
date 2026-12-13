@@ -393,11 +393,7 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 		return nil, nil
 
 	case MethodWorkerSpawn:
-		var req WorkerSpawn
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		return s.spawn(call, req)
+		return on(call, func(req WorkerSpawn) (any, error) { return s.spawn(call, req) })
 
 	case MethodElevateExec:
 		return s.elevate(ctx, call)
@@ -406,14 +402,12 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 		return s.pending(), nil
 
 	case MethodElevateDecide:
-		var req Decide
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		if !approvalIDRE.MatchString(req.ID) {
-			return nil, badRequest(fmt.Errorf("invalid request id %q", req.ID))
-		}
-		return nil, s.decide(req, call.Peer)
+		return on(call, func(req Decide) (any, error) {
+			if !approvalIDRE.MatchString(req.ID) {
+				return nil, badRequest(fmt.Errorf("invalid request id %q", req.ID))
+			}
+			return nil, s.decide(req, call.Peer)
+		})
 
 	case MethodWorkerInit:
 		cfg, err := s.State.LoadConfig()
@@ -424,21 +418,19 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 		return WorkerInit{Config: *cfg, RunAs: set.RunAs.Name(), Elevation: set.Elevation}, nil
 
 	case MethodSignProof:
-		var req SignProof
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		cfg, err := s.State.LoadConfig()
-		if err != nil {
-			return nil, err
-		}
-		sig, err := s.State.SignProof(cfg, req.Nonce, req.Time, req.Pending)
-		if errors.Is(err, nodestate.ErrNoPendingKey) {
-			return nil, &proto.Error{Code: proto.CodeNotFound, Message: err.Error()}
-		} else if err != nil {
-			return nil, badRequest(err)
-		}
-		return Signature{Sig: sig}, nil
+		return on(call, func(req SignProof) (any, error) {
+			cfg, err := s.State.LoadConfig()
+			if err != nil {
+				return nil, err
+			}
+			sig, err := s.State.SignProof(cfg, req.Nonce, req.Time, req.Pending)
+			if errors.Is(err, nodestate.ErrNoPendingKey) {
+				return nil, &proto.Error{Code: proto.CodeNotFound, Message: err.Error()}
+			} else if err != nil {
+				return nil, badRequest(err)
+			}
+			return Signature{Sig: sig}, nil
+		})
 
 	case MethodHasPendingKey:
 		ok, err := nodestate.LocalKeys{State: s.State}.HasPendingKey(ctx)
@@ -455,22 +447,23 @@ func (s *Supervisor) handle(ctx context.Context, call *ipc.Call) (any, error) {
 		return s.status(), nil
 
 	case MethodSetElevation:
-		var req gateway.SetElevation
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		return s.setElevation(call, req)
+		return on(call, func(req gateway.SetElevation) (any, error) { return s.setElevation(call, req) })
 
 	case MethodNodeUpdate:
-		var req NodeUpdate
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		return s.update(ctx, call, req)
+		return on(call, func(req NodeUpdate) (any, error) { return s.update(ctx, call, req) })
 	case MethodServiceInstall:
 		return nil, proto.Errorf(proto.CodeUnsupported, "use `fleet node service install` as an administrator")
 	}
 	return nil, proto.Errorf(proto.CodeUnsupported, "unknown method %q", call.Method)
+}
+
+// on decodes call's parameters into a T and passes them to f.
+func on[T any](call *ipc.Call, f func(T) (any, error)) (any, error) {
+	var req T
+	if err := call.Decode(&req); err != nil {
+		return nil, err
+	}
+	return f(req)
 }
 
 // spawn records a new run identity, if one is given, and restarts the worker

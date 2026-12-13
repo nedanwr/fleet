@@ -1,0 +1,112 @@
+import { Query } from "@effect/ui"
+import { AsyncResult } from "effect/reactivity"
+import { Effect, Schema } from "effect"
+import {
+  ApiError,
+  AuditEntry,
+  AuditTag,
+  Device,
+  InstallJob,
+  McpToken,
+  McpTokensTag,
+  NodeStatus,
+  NodesTag,
+  PlaneInfo,
+  PlaneTag,
+  PlaneUpdateStatus
+} from "./domain/Fleet.ts"
+import { FleetApi } from "./services/FleetApi.ts"
+
+export class GetPlane extends Query.Service<GetPlane>()("fleet/GetPlane", {
+  success: PlaneInfo,
+  error: ApiError,
+  staleTime: "1 minute",
+  tags: [PlaneTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return () => api.plane
+  }))
+}
+
+// Whether a newer plane release is out. The plane asks GitHub at most every
+// few hours; the Plane page's "Check now" makes it ask again.
+export class GetPlaneUpdate extends Query.Service<GetPlaneUpdate>()("fleet/GetPlaneUpdate", {
+  success: PlaneUpdateStatus,
+  error: ApiError,
+  staleTime: "10 minutes",
+  tags: [PlaneTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return () => api.planeUpdate(false)
+  }))
+}
+
+// Polled, so machines going on- and offline show without a reload.
+export class ListNodes extends Query.Service<ListNodes>()("fleet/ListNodes", {
+  success: Schema.Array(NodeStatus),
+  error: ApiError,
+  staleTime: "2 seconds",
+  refetchInterval: "3 seconds",
+  tags: [NodesTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return () => api.nodes
+  }))
+}
+
+export class ListDevices extends Query.Service<ListDevices>()("fleet/ListDevices", {
+  success: Schema.Array(Device),
+  error: ApiError,
+  staleTime: "10 seconds",
+  tags: [NodesTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return () => api.devices
+  }))
+}
+
+// A push install's progress, polled every second until it finishes.
+export class GetInstall extends Query.Service<GetInstall>()("fleet/GetInstall", {
+  args: { id: Schema.String },
+  success: InstallJob,
+  error: ApiError,
+  staleTime: 0,
+  refetchInterval: (result) =>
+    AsyncResult.isSuccess(result) && result.value.state !== "running" ? undefined : "1 second"
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ id }) => api.install(id)
+  }))
+}
+
+// The newest entries first; node "" means every node.
+export class ListAudit extends Query.Service<ListAudit>()("fleet/ListAudit", {
+  args: { node: Schema.String, limit: Schema.Number },
+  success: Schema.Array(AuditEntry),
+  error: ApiError,
+  staleTime: "2 seconds",
+  refetchInterval: "5 seconds",
+  tags: [AuditTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ limit, node }) => api.audit(node, limit)
+  }))
+}
+
+export class ListMcpTokens extends Query.Service<ListMcpTokens>()("fleet/ListMcpTokens", {
+  success: Schema.Array(McpToken),
+  error: ApiError,
+  staleTime: "10 seconds",
+  tags: [McpTokensTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return () => api.mcpTokens
+  }))
+}

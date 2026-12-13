@@ -30,16 +30,30 @@ main() {
 		fail "needs sha256sum or shasum"
 	fi
 
-	version=${FLEET_VERSION:-}
-	if [ -z "$version" ]; then
-		version=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=1" |
-			sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1) ||
-			fail "could not look up the newest release"
-		[ -n "$version" ] || fail "no release found at https://github.com/$REPO/releases"
-	fi
-
 	dir=${FLEET_INSTALL_DIR:-$HOME/.local/bin}
 	asset=fleet-plane_${os}_${arch}
+
+	version=${FLEET_VERSION:-}
+	if [ -z "$version" ]; then
+		# Page through the releases (newest first) until one has the
+		# plane, falling back to a pre-release only after the last page.
+		releases=
+		page=1
+		while :; do
+			batch=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=100&page=$page") ||
+				fail "could not look up the newest release"
+			releases="$releases
+$batch"
+			version=$(printf '%s\n' "$releases" | pick_release "$asset" "${FLEET_PRERELEASE:-}" full)
+			[ -z "$version" ] || break
+			# shellcheck disable=SC2020 # both characters become newlines
+			n=$(printf '%s\n' "$batch" | tr ',{' '\n\n' | awk '/"tag_name"[[:space:]]*:/ { n++ } END { print n + 0 }')
+			[ "$n" -ge 100 ] && [ "$page" -lt 10 ] || break
+			page=$((page + 1))
+		done
+		[ -n "$version" ] || version=$(printf '%s\n' "$releases" | pick_release "$asset" "${FLEET_PRERELEASE:-}")
+		[ -n "$version" ] || fail "no release with $asset found at https://github.com/$REPO/releases"
+	fi
 	base=https://github.com/$REPO/releases/download/$version
 
 	tmp=$(mktemp -d)
@@ -67,9 +81,67 @@ main() {
 	*) say "" && say "Add $dir to your PATH, for example:" && say "  export PATH=\"$dir:\$PATH\"" ;;
 	esac
 
+	start_service "$dir/fleet-plane"
+}
+
+# pick_release reads GitHub's release list (JSON, newest first) and prints
+# the newest release that has the asset $1: releases may carry only node
+# binaries. Pre-releases count only if $2 is set (FLEET_PRERELEASE=1), or
+# while no full release has the asset, unless $3 is set.
+pick_release() {
+	# Each listed character becomes a newline; the repeats are deliberate.
+	# shellcheck disable=SC2020
+	tr ',{}[]' '\n\n\n\n\n' | awk -v want="$1" -v pre="$2" -v fullonly="${3:-}" '
+		/"tag_name"[[:space:]]*:/ {
+			tag = $0; sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", tag); sub(/".*/, "", tag)
+			ispre = (tag ~ /-/); done = 0; next
+		}
+		/"prerelease"[[:space:]]*:[[:space:]]*true/ { ispre = 1; next }
+		/"name"[[:space:]]*:/ && tag != "" && !done {
+			n = $0; sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", n); sub(/".*/, "", n)
+			if (n != want) next
+			done = 1
+			if (!ispre || pre != "") { if (full == "") full = tag }
+			else if (anypre == "") anypre = tag
+		}
+		END { if (full != "") print full; else if (anypre != "" && fullonly == "") print anypre }
+	'
+}
+
+# start_service runs the plane as a background service: installed on a first
+# install, restarted on the new binary (keeping its flags) on an upgrade. It
+# leaves that to the user as root (agent commands on this machine would run
+# as root) or when FLEET_NO_SERVICE is set. Without a terminal (an agent
+# running this), 'service install' prints the Tailscale login link and
+# returns rather than waiting for it to be approved.
+start_service() {
+	bin=$1
+	why=
+	if [ -n "${FLEET_NO_SERVICE:-}" ]; then
+		why="FLEET_NO_SERVICE is set"
+	elif [ "$(id -u)" -eq 0 ]; then
+		why="running as root; run it as the user agent commands should run as"
+	fi
+	tty=/dev/null
+	if (: </dev/tty) 2>/dev/null; then
+		tty=/dev/tty
+	fi
+	if [ -z "$why" ]; then
+		say ""
+		say "Starting the plane in the background (it joins your tailnet as 'fleet')."
+		if "$bin" service install <"$tty"; then
+			say ""
+			say "Open http://localhost:7700 to add machines and connect your agent."
+			return 0
+		fi
+		say ""
+		say "The plane is not running yet; see above, and check it with 'fleet plane service status'."
+		return 0
+	fi
 	say ""
-	say "Next, start the plane (it joins your tailnet as 'fleet'):"
-	say "  fleet plane serve"
+	say "Not starting the plane: $why. Start it with:"
+	say "  fleet plane service install   # in the background, at login or boot"
+	say "  fleet plane serve             # or in this terminal"
 	say "then open http://localhost:7700 to add machines and connect your agent."
 }
 

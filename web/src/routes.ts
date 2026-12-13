@@ -7,6 +7,7 @@ export const AppRoute = Route.union({
   Add: Route.make("/add"),
   Audit: Route.make("/audit"),
   Connect: Route.make("/connect"),
+  Plane: Route.make("/plane"),
   NotFound: Route.make("/*")
 })
 export type AppRoute = typeof AppRoute.Type

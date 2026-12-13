@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -142,6 +143,56 @@ func TestHTTP(t *testing.T) {
 	}
 }
 
+func TestHTTPCancel(t *testing.T) {
+	started := make(chan struct{})
+	srv := httptest.NewServer(NewServer("t", "1", "", []Tool{{Name: "slow", Handler: func(ctx context.Context, _ json.RawMessage) (*Result, error) {
+		close(started)
+		<-ctx.Done()
+		return Text("cancelled"), nil
+	}}}).HTTPHandler())
+	defer srv.Close()
+	ctx, abort := context.WithTimeout(context.Background(), 5*time.Second)
+	defer abort() // runs before srv.Close, so a stuck call cannot hang it
+	post := func(sid, body string) (*http.Response, string) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, strings.NewReader(body))
+		req.Header.Set("Mcp-Session-Id", sid)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, err.Error()
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res, string(b)
+	}
+	res, _ := post("", `{"jsonrpc":"2.0","id":0,"method":"initialize"}`)
+	sid := res.Header.Get("Mcp-Session-Id")
+	if sid == "" {
+		t.Fatal("initialize gave no session ID")
+	}
+	const slow = `{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"slow"}}`
+	done := make(chan string, 1)
+	go func() { _, b := post(sid, slow); done <- b }()
+	select {
+	case <-started:
+	case b := <-done:
+		t.Fatalf("slow call returned early: %s", b)
+	case <-ctx.Done():
+		t.Fatal("slow call never started")
+	}
+	if _, b := post(sid, slow); !strings.Contains(b, "already in use") {
+		t.Fatalf("duplicate ID: %s", b)
+	}
+	post(sid, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"\u0061"}}`)
+	select {
+	case b := <-done:
+		if !strings.Contains(b, `"text":"cancelled"`) {
+			t.Fatalf("slow call: %s", b)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("notifications/cancelled did not cancel the call")
+	}
+}
+
 func TestStdioCancel(t *testing.T) {
 	s := testServer()
 	inR, inW := io.Pipe()
@@ -162,6 +213,45 @@ func TestStdioCancel(t *testing.T) {
 	}
 	if strings.Contains(out.String(), `"id":1`) {
 		t.Fatalf("cancelled call was answered: %s", out.String())
+	}
+}
+
+// An idle client that keeps its input open must not hold up shutdown.
+func TestStdioContextCancelIdleInput(t *testing.T) {
+	inR, _ := io.Pipe()
+	defer inR.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- testServer().ServeStdio(ctx, inR, io.Discard) }()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeStdio blocked on idle input after cancellation")
+	}
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// A failed write ends the relay even while the client keeps its input open.
+func TestStdioWriteErrorIdleInput(t *testing.T) {
+	inR, inW := io.Pipe()
+	defer inR.Close()
+	done := make(chan error, 1)
+	go func() { done <- testServer().ServeStdio(context.Background(), inR, failWriter{}) }()
+	io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n")
+	select {
+	case err := <-done:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("err = %v, want the write error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeStdio blocked on idle input after a write error")
 	}
 }
 
@@ -190,5 +280,28 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("timed out")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRelayRefusesExcessRequests(t *testing.T) {
+	inR, inW := io.Pipe()
+	var out syncBuf
+	gate := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Relay(context.Background(), inR, &out, func(ctx context.Context, msg []byte) ([]byte, error) {
+			<-gate
+			return nil, nil
+		})
+	}()
+	for i := range maxInflight {
+		fmt.Fprintf(inW, `{"jsonrpc":"2.0","id":%d,"method":"ping"}`+"\n", i)
+	}
+	io.WriteString(inW, `{"jsonrpc":"2.0","id":"extra","method":"ping"}`+"\n")
+	waitFor(t, func() bool { return strings.Contains(out.String(), `"id":"extra","error":{"code":-32603`) })
+	close(gate)
+	inW.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

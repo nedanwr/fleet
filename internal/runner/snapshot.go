@@ -153,6 +153,7 @@ func (r *Runner) snapshot(ctx context.Context, call *node.Call, req tools.Snapsh
 	defer cancel()
 	j := &job{sh: sh, started: time.Now(), cancel: cancel, done: make(chan struct{}),
 		steps: []*step{s}, state: tools.JobRunning}
+	defer r.track(j)()
 	reason := req.Reason
 	if reason == "" {
 		reason = "health snapshot requested by an agent through Fleet"

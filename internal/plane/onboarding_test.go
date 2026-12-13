@@ -14,25 +14,18 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
 	"github.com/nedanwr/fleet/internal/gateway"
-	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/plane"
+	"github.com/nedanwr/fleet/internal/release/fetch"
 	"github.com/nedanwr/fleet/internal/store"
 )
 
-func newHarnessWith(t *testing.T, extra plane.Config) *harness {
-	t.Helper()
-	key, _ := keys.Generate()
-	h := &harness{t: t, dir: t.TempDir(), key: key, dev: &device{}, extra: extra, withURL: true}
-	h.dev.set("ts-1")
-	h.start()
-	t.Cleanup(h.stop)
-	return h
-}
+func newHarnessWith(t *testing.T, extra plane.Config) *harness { return startHarness(t, extra, true) }
 
 func get(t *testing.T, url string) (int, string, http.Header) {
 	t.Helper()
@@ -269,12 +262,23 @@ func TestSetElevationUnsupervised(t *testing.T) {
 		t.Fatal("bad setting accepted")
 	}
 	entries, _ := h.st.Audit(context.Background(), store.AuditQuery{})
-	if len(entries) == 0 || entries[0].Tool != "settings.elevation" || entries[0].Via != "dashboard" {
+	if len(entries) == 0 || entries[0].Tool != "settings.elevation" || entries[0].Via != "dashboard" ||
+		entries[0].Command != "elevation off" || entries[0].Error != err.Error() {
 		t.Fatalf("audit: %+v", entries)
 	}
 }
 
 func TestDashboard(t *testing.T) {
+	// The update check reads releases from a local fixture, not GitHub.
+	var lists atomic.Int32
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lists.Add(1)
+		io.WriteString(w, "[]")
+	}))
+	defer gh.Close()
+	api, base := fetch.ReleasesAPI, fetch.DownloadBase
+	t.Cleanup(func() { fetch.ReleasesAPI, fetch.DownloadBase = api, base })
+	fetch.ReleasesAPI, fetch.DownloadBase = gh.URL+"/releases", gh.URL+"/dl/"
 	h := newHarness(t)
 	ui := fstest.MapFS{
 		"index.html":       {Data: []byte("<!doctype html><title>Fleet</title>")},
@@ -332,6 +336,17 @@ func TestDashboard(t *testing.T) {
 	if code, body := do("POST", "/admin/tokens", "", "http://"+strings.TrimPrefix(srv.URL, "http://"), true, ""); code != 200 || !strings.Contains(body, "fleet_jt_") {
 		t.Fatalf("POST from the dashboard: %d %s", code, body)
 	}
+	// A refreshed update check calls GitHub, so it is guarded too; a plain
+	// one is not.
+	if code, _ := do("GET", "/admin/plane/update?refresh=1", "", "", false, ""); code != 403 {
+		t.Fatalf("refresh without the UI header: %d", code)
+	}
+	if code, _ := do("GET", "/admin/plane/update?refresh=1", "", "http://evil.example", true, ""); code != 403 {
+		t.Fatalf("refresh from another origin: %d", code)
+	}
+	if code, _ := do("GET", "/admin/plane/update", "", "", false, ""); code != 200 || lists.Load() == 0 {
+		t.Fatalf("update check: %d, %d fixture lookups", code, lists.Load())
+	}
 	if code, _ := do("POST", "/mcp", "", "", true, "{}"); code != 404 {
 		t.Fatalf("MCP on the dashboard: %d", code)
 	}
@@ -350,5 +365,49 @@ func TestBinariesFind(t *testing.T) {
 	}
 	if _, err := b.Find("linux", "s390x"); err == nil {
 		t.Fatal("unsupported platform found")
+	}
+}
+
+func TestAdminErrors(t *testing.T) {
+	h := newHarness(t)
+	h.startNode("plain")
+	srv := httptest.NewServer(h.p.AdminHandler())
+	defer srv.Close()
+	do := func(method, path, body string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+	for _, c := range []struct{ method, path, body string }{
+		{"DELETE", "/admin/mcp-tokens/nope", `{"error":"no such token"}` + "\n"},
+		{"DELETE", "/admin/secrets/NOPE", `{"error":"no such secret"}` + "\n"},
+		{"DELETE", "/admin/nodes/nope", `{"error":"no such node"}` + "\n"},
+	} {
+		if code, body := do(c.method, c.path, ""); code != 404 || body != c.body {
+			t.Errorf("%s %s: %d %q", c.method, c.path, code, body)
+		}
+	}
+	if code, body := do("PUT", "/admin/secrets/KEY", `{"value":"value","scope":["*"]}`); code != 204 || body != "" {
+		t.Fatalf("set secret: %d %q", code, body)
+	}
+	if code, body := do("DELETE", "/admin/secrets/KEY", ""); code != 204 || body != "" {
+		t.Fatalf("delete secret: %d %q", code, body)
+	}
+	// Protocol failures carry the message without the code prefix.
+	if code, body := do("PUT", "/admin/nodes/plain/elevation", `{"elevation":"off"}`); code != 501 ||
+		body != `{"error":"plain runs without a supervisor, so it cannot elevate"}`+"\n" {
+		t.Fatalf("elevation: %d %q", code, body)
+	}
+	if code, body := do("POST", "/admin/nodes/nope/update", ""); code != 404 || strings.Contains(body, "not_found") {
+		t.Fatalf("update: %d %q", code, body)
+	}
+	if code, body := do("PUT", "/admin/nodes/plain/tags", `{`); code != 400 || body != `{"error":"bad request body"}`+"\n" {
+		t.Fatalf("tags: %d %q", code, body)
 	}
 }

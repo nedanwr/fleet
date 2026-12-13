@@ -42,16 +42,20 @@ func (c *Client) call(ctx context.Context, method string, params, result any) er
 	return c.c.Call(ctx, method, params, result, nil)
 }
 
+// call sends params and decodes the answer as a T.
+func call[T any](c *Client, ctx context.Context, method string, params any) (*T, error) {
+	var res T
+	return &res, c.call(ctx, method, params, &res)
+}
+
 // WorkerInit fetches what the worker needs to connect to the plane.
 func (c *Client) WorkerInit(ctx context.Context) (*WorkerInit, error) {
-	var res WorkerInit
-	return &res, c.call(ctx, MethodWorkerInit, nil, &res)
+	return call[WorkerInit](c, ctx, MethodWorkerInit, nil)
 }
 
 // Status reports the supervisor's identity, worker and elevation setting.
 func (c *Client) Status(ctx context.Context) (*Status, error) {
-	var res Status
-	return &res, c.call(ctx, MethodStatus, nil, &res)
+	return call[Status](c, ctx, MethodStatus, nil)
 }
 
 // Elevate runs a command as root/SYSTEM, copying its output to stdout and
@@ -86,27 +90,23 @@ func (c *Client) Decide(ctx context.Context, id string, approve bool) error {
 // SetElevation changes the elevation setting. A worker passes the request the
 // plane signed; an admin may pass an unsigned one.
 func (c *Client) SetElevation(ctx context.Context, req gateway.SetElevation) (*Status, error) {
-	var res Status
-	return &res, c.call(ctx, MethodSetElevation, req, &res)
+	return call[Status](c, ctx, MethodSetElevation, req)
 }
 
 // Update installs a new node binary staged at req.Path; the supervisor
 // restarts on it shortly after replying.
 func (c *Client) Update(ctx context.Context, req NodeUpdate) (*gateway.UpdateResult, error) {
-	var res gateway.UpdateResult
-	return &res, c.call(ctx, MethodNodeUpdate, req, &res)
+	return call[gateway.UpdateResult](c, ctx, MethodNodeUpdate, req)
 }
 
 // SpawnWorker restarts the worker, optionally as a new run identity.
 func (c *Client) SpawnWorker(ctx context.Context, req WorkerSpawn) (*WorkerInfo, error) {
-	var res WorkerInfo
-	return &res, c.call(ctx, MethodWorkerSpawn, req, &res)
+	return call[WorkerInfo](c, ctx, MethodWorkerSpawn, req)
 }
 
 // CreateUser creates a local user if it does not exist.
 func (c *Client) CreateUser(ctx context.Context, req UserCreate) (*UserInfo, error) {
-	var res UserInfo
-	return &res, c.call(ctx, MethodUserCreate, req, &res)
+	return call[UserInfo](c, ctx, MethodUserCreate, req)
 }
 
 // DeleteUser deletes a local user.

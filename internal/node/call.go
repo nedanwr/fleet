@@ -3,10 +3,10 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
-	"sync"
+	"time"
 
+	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/proto"
 )
 
@@ -18,16 +18,16 @@ type Handler func(ctx context.Context, call *Call) (any, error)
 // streamChunk bounds the payload of stream frames a node sends.
 const streamChunk = 256 << 10
 
-// Call is one request from the plane being served.
+// Call is one request from the plane being served. Its Stream sends data on a
+// channel ahead of the final response, checking ctx between frames only.
 type Call struct {
 	ID     uint64
 	Method string
+	*proto.Streamer
 
 	body json.RawMessage
 	s    *Session
-
-	mu  sync.Mutex
-	seq map[proto.Channel]uint64
+	ctx  context.Context // ends when the call is cancelled or the session drops
 
 	// input carries stream frames the plane sends after its request (file
 	// contents for a write); closed at EOF.
@@ -48,35 +48,20 @@ func (c *Call) Decode(v any) error {
 	return nil
 }
 
-// Stream sends data on channel ch ahead of the final response. It is safe for
-// concurrent use; frames on one channel keep their order.
-func (c *Call) Stream(ctx context.Context, ch proto.Channel, data []byte) error {
-	for len(data) > 0 {
-		n := min(len(data), streamChunk)
-		c.mu.Lock()
-		if c.seq == nil {
-			c.seq = map[proto.Channel]uint64{}
-		}
-		c.seq[ch]++
-		err := c.s.conn.Send(ctx, proto.Chunk(c.ID, ch, c.seq[ch], data[:n], false))
-		c.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		data = data[n:]
-	}
-	return nil
-}
-
 // Read reads the input the plane streams after the request. It returns
-// io.EOF once the plane has sent its last frame.
+// io.EOF once the plane has sent its last frame, or the context's error if the
+// call is cancelled or the session drops first.
 func (c *Call) Read(p []byte) (int, error) {
 	for len(c.rest) == 0 {
-		b, ok := <-c.input
-		if !ok {
-			return 0, io.EOF
+		select {
+		case b, ok := <-c.input:
+			if !ok {
+				return 0, io.EOF
+			}
+			c.rest = b
+		case <-c.ctx.Done():
+			return 0, c.ctx.Err()
 		}
-		c.rest = b
 	}
 	n := copy(p, c.rest)
 	c.rest = c.rest[n:]
@@ -84,30 +69,43 @@ func (c *Call) Read(p []byte) (int, error) {
 }
 
 // deliver hands an input frame to the call. It blocks while the handler is
-// behind, which pauses the read loop briefly; a handler that has returned
-// drops the frame. Only the read loop calls it.
-func (c *Call) deliver(f *proto.Frame) {
-	if c.eof {
-		return
+// behind, which pauses the read loop briefly; a handler that has returned or
+// been cancelled drops the frame. It reports false when the handler took
+// nothing for gateway.StallTimeout, for the read loop to cancel the call.
+// Only the read loop calls it.
+func (c *Call) deliver(f *proto.Frame) bool {
+	if c.eof || c.ctx.Err() != nil {
+		return true
 	}
 	if len(f.Payload) > 0 {
 		select {
 		case c.input <- f.Payload:
-		case <-c.gone:
-			return
+		default:
+			t := time.NewTimer(gateway.StallTimeout)
+			defer t.Stop()
+			select {
+			case c.input <- f.Payload:
+			case <-c.gone:
+				return true
+			case <-c.ctx.Done():
+				return true
+			case <-t.C:
+				return false
+			}
 		}
 	}
 	if f.EOF {
 		c.eof = true
 		close(c.input)
 	}
+	return true
 }
 
 // serveCall runs the handler for one request and sends its answer.
 func (s *Session) serveCall(ctx context.Context, f *proto.Frame) {
-	call := &Call{ID: f.ID, Method: f.Method, body: f.Body, s: s,
-		input: make(chan []byte, 16), gone: make(chan struct{})}
 	ctx, cancel := context.WithCancel(ctx)
+	call := &Call{ID: f.ID, Method: f.Method, Streamer: proto.NewStreamer(f.ID, streamChunk, s.write),
+		body: f.Body, s: s, ctx: ctx, input: make(chan []byte, 16), gone: make(chan struct{})}
 
 	s.mu.Lock()
 	if _, dup := s.inbound[f.ID]; dup || s.handler == nil {
@@ -131,36 +129,20 @@ func (s *Session) serveCall(ctx context.Context, f *proto.Frame) {
 		s.mu.Lock()
 		delete(s.inbound, f.ID)
 		s.mu.Unlock()
-		s.reply(ctx, call, res, err)
+		reply := proto.Reply(f.ID, res, err)
+		if len(reply.Body) > proto.MaxBody {
+			if call.Stream(context.Background(), proto.ChannelResult, reply.Body) != nil {
+				return
+			}
+			reply.Body = nil
+		}
+		s.send(reply)
 	}()
 }
 
 type inbound struct {
 	call   *Call
 	cancel context.CancelFunc
-}
-
-func (s *Session) reply(ctx context.Context, call *Call, res any, err error) {
-	if err != nil {
-		var pe *proto.Error
-		if !errors.As(err, &pe) {
-			pe = proto.Errorf(proto.CodeInternal, "%v", err)
-		}
-		s.send(proto.Fail(call.ID, pe))
-		return
-	}
-	body, err := json.Marshal(res)
-	if err != nil {
-		s.send(proto.Fail(call.ID, proto.Errorf(proto.CodeInternal, "encoding result: %v", err)))
-		return
-	}
-	if len(body) > proto.MaxBody {
-		if err := call.Stream(context.WithoutCancel(ctx), proto.ChannelResult, body); err != nil {
-			return
-		}
-		body = nil
-	}
-	s.send(&proto.Frame{Header: proto.Header{Kind: proto.KindResponse, ID: call.ID, Body: body}})
 }
 
 // CallPlane sends a request to the plane on the call's session, for what a

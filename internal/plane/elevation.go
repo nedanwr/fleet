@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -32,22 +31,7 @@ func (p *Plane) SetElevation(ctx context.Context, ref, elevation string) (gatewa
 	start := p.now()
 	req := gateway.SignElevation(p.key, p.id, t.ID, e, start)
 	err = p.Call(ctx, t.ID, gateway.MethodSetElevation, req, nil, nil, &res)
-	entry := store.AuditEntry{
-		At: start, Via: "dashboard", Tool: "settings.elevation", NodeID: t.ID, Hostname: t.Hostname,
-		Command: "elevation " + e, Duration: p.now().Sub(start).Milliseconds(),
-	}
-	var pe *proto.Error
-	if errors.As(err, &pe) && pe.Code == proto.CodeUnsupported {
-		err = &proto.Error{Code: proto.CodeUnsupported,
-			Message: fmt.Sprintf("%s runs without a supervisor, so it cannot elevate", t.Hostname)}
-	}
-	if err != nil {
-		entry.Error = err.Error()
-	}
-	if aerr := p.store.AddAudit(context.WithoutCancel(ctx), entry); aerr != nil {
-		p.log.Warn("writing audit log", "err", aerr)
-	}
-	if err != nil {
+	if err := p.auditDashboard(ctx, t, "settings.elevation", "elevation "+e, start, err, "elevate"); err != nil {
 		return res, err
 	}
 	p.log.Info("elevation setting changed", "node", t.ID, "elevation", res.Elevation)
@@ -64,6 +48,28 @@ func (p *Plane) SetElevation(ctx context.Context, ref, elevation string) (gatewa
 		}
 	}
 	return res, nil
+}
+
+// auditDashboard records a dashboard action on t, started at start, in
+// the audit log. A node without a supervisor answers unsupported; that
+// error becomes a message saying it cannot do what (e.g. "elevate"). It
+// returns err, translated.
+func (p *Plane) auditDashboard(ctx context.Context, t *target, tool, command string, start time.Time, err error, what string) error {
+	entry := store.AuditEntry{
+		At: start, Via: "dashboard", Tool: tool, NodeID: t.ID, Hostname: t.Hostname,
+		Command: command, Duration: p.now().Sub(start).Milliseconds(),
+	}
+	var pe *proto.Error
+	if errors.As(err, &pe) && pe.Code == proto.CodeUnsupported {
+		err = &proto.Error{Code: proto.CodeUnsupported, Message: t.Hostname + " runs without a supervisor, so it cannot " + what}
+	}
+	if err != nil {
+		entry.Error = err.Error()
+	}
+	if aerr := p.store.AddAudit(context.WithoutCancel(ctx), entry); aerr != nil {
+		p.log.Warn("writing audit log", "err", aerr)
+	}
+	return err
 }
 
 // elevationTimeout bounds a SetElevation round trip.

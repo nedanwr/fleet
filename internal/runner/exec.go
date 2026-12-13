@@ -105,15 +105,6 @@ func (r *Runner) newStep(command, display string, elevate bool) *step {
 	return s
 }
 
-func scriptDisplay(script string) string {
-	n := strings.Count(strings.TrimRight(script, "\n"), "\n") + 1
-	first, _, _ := strings.Cut(strings.TrimSpace(script), "\n")
-	if len(first) > 80 {
-		first = first[:80] + "…"
-	}
-	return fmt.Sprintf("script (%d lines): %s", n, first)
-}
-
 // buildSteps validates an ExecRequest and turns it into steps.
 func (r *Runner) buildSteps(req tools.ExecRequest) ([]*step, error) {
 	set := 0
@@ -130,7 +121,7 @@ func (r *Runner) buildSteps(req tools.ExecRequest) ([]*step, error) {
 	case req.Command != "":
 		steps = append(steps, r.newStep(req.Command, req.Command, req.Elevate))
 	case req.Script != "":
-		steps = append(steps, r.newStep(req.Script, scriptDisplay(req.Script), req.Elevate))
+		steps = append(steps, r.newStep(req.Script, req.Script, req.Elevate))
 	default:
 		if len(req.Commands) > 100 {
 			return nil, badRequest("at most 100 commands per call")
@@ -212,12 +203,68 @@ func (r *Runner) startJob(sh shell, steps []*step, st *state, timeout time.Durat
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	j := &job{id: newID("j-"), sh: sh, started: time.Now(), cancel: cancel, done: make(chan struct{}),
 		steps: steps, state: tools.JobRunning}
-	r.register(j)
+	// Admission, registration and running.Add happen under one lock, so
+	// Close either sees the job (and cancels it) or the job sees closed.
+	r.mu.Lock()
+	closed := r.closed
+	if !closed {
+		r.running.Add(1)
+	}
+	r.registerLocked(j)
+	r.mu.Unlock()
+	if closed {
+		// Closing: the job ends at once, cancelled, without running.
+		j.stop()
+		r.runJob(ctx, j, st, stopOnError, env, reason)
+		return j
+	}
 	go func() {
+		defer r.running.Done()
 		defer cancel()
 		r.runJob(ctx, j, st, stopOnError, env, reason)
 	}()
 	return j
+}
+
+// track admits a job that its handler runs itself (shell and snapshot), so
+// Close can cancel it and wait for the handler. The handler defers release.
+// After Close the job is stopped at once, so it ends cancelled without running.
+func (r *Runner) track(j *job) (release func()) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		j.stop()
+		return func() {}
+	}
+	r.running.Add(1)
+	r.inline[j] = struct{}{}
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		delete(r.inline, j)
+		r.mu.Unlock()
+		r.running.Done()
+	}
+}
+
+// Close cancels the running jobs and inline commands and waits until they,
+// their commands and their handlers have ended. Jobs started afterwards are
+// cancelled before they run.
+func (r *Runner) Close() {
+	r.mu.Lock()
+	r.closed = true
+	jobs := make([]*job, 0, len(r.jobs)+len(r.inline))
+	for _, j := range r.jobs {
+		jobs = append(jobs, j)
+	}
+	for j := range r.inline {
+		jobs = append(jobs, j)
+	}
+	r.mu.Unlock()
+	for _, j := range jobs {
+		j.stop()
+	}
+	r.running.Wait()
 }
 
 func (r *Runner) runJob(ctx context.Context, j *job, st *state, stopOnError bool, env map[string]string, reason string) {
@@ -275,7 +322,7 @@ func (r *Runner) runStep(ctx context.Context, j *job, s *step, st *state, env ma
 	defer j.mu.Unlock()
 	s.ended, s.running, s.exit, s.timedOut = time.Now(), false, exit, timedOut
 	if err != nil {
-		s.err = fmtErr(err)
+		s.err = err.Error()
 		if s.exit == 0 {
 			s.exit = -1
 		}
@@ -384,14 +431,22 @@ func (r *Runner) result(ctx context.Context, call *node.Call, j *job, tail int) 
 		for _, o := range []struct {
 			ch  proto.Channel
 			buf *capBuf
-		}{{proto.ChannelStdout, s.stdout}, {proto.ChannelStderr, s.stderr}} {
+			gap *[]int
+		}{{proto.ChannelStdout, s.stdout, &res.Steps[i].StdoutGap}, {proto.ChannelStderr, s.stderr, &res.Steps[i].StderrGap}} {
 			if o.buf.Len() == 0 {
 				continue
 			}
-			data := o.buf.Bytes()
+			data, gap := o.buf.Bytes()
 			if tail > 0 {
-				data = lastLines(data, tail)
+				kept := lastLines(data, tail)
+				if cut := len(data) - len(kept); gap != nil && gap[1] > cut {
+					gap = []int{max(gap[0]-cut, 0), gap[1] - cut}
+				} else {
+					gap = nil // the lines sent are all after it
+				}
+				data = kept
 			}
+			*o.gap = gap
 			if err := call.Stream(ctx, proto.StepChannel(o.ch, i), data); err != nil {
 				return nil, err
 			}
@@ -408,9 +463,9 @@ const (
 	maxSessions  = 32
 )
 
-func (r *Runner) register(j *job) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// registerLocked adds j to the job table, pruning old finished jobs. The
+// caller holds r.mu.
+func (r *Runner) registerLocked(j *job) {
 	var finished []*job
 	for id, o := range r.jobs {
 		if !o.finished() {

@@ -42,8 +42,6 @@ package proto
 import (
 	"encoding/json"
 	"fmt"
-	"strconv"
-	"strings"
 )
 
 // Protocol versions this build speaks. Bump Version when the message
@@ -96,20 +94,6 @@ const (
 // StepChannel names channel ch for step i of a multi-step call, e.g.
 // "stdout.2".
 func StepChannel(ch Channel, i int) Channel { return Channel(fmt.Sprintf("%s.%d", ch, i)) }
-
-// ParseStepChannel splits a channel made by StepChannel.
-func ParseStepChannel(c Channel) (Channel, int, bool) {
-	s := string(c)
-	dot := strings.LastIndexByte(s, '.')
-	if dot <= 0 {
-		return c, 0, false
-	}
-	i, err := strconv.Atoi(s[dot+1:])
-	if err != nil || i < 0 {
-		return c, 0, false
-	}
-	return Channel(s[:dot]), i, true
-}
 
 // MaxBody is the largest response body a sender puts in the header; larger
 // results go on ChannelResult.

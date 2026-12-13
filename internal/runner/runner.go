@@ -73,6 +73,9 @@ type Runner struct {
 	mu       sync.Mutex
 	jobs     map[string]*job
 	sessions map[string]*session
+	inline   map[*job]struct{} // shell and snapshot commands, run in their handlers
+	closed   bool              // Close was called
+	running  sync.WaitGroup    // background job goroutines and inline commands
 }
 
 // New returns a Runner, creating the workspace if needed.
@@ -80,7 +83,7 @@ func New(o Options) *Runner {
 	r := &Runner{
 		workspace: o.Workspace, self: o.Self, elevator: o.Elevator, log: o.Logger,
 		headCap: o.HeadCap, tailCap: o.TailCap,
-		jobs: map[string]*job{}, sessions: map[string]*session{},
+		jobs: map[string]*job{}, sessions: map[string]*session{}, inline: map[*job]struct{}{},
 	}
 	if r.log == nil {
 		r.log = slog.Default()
@@ -126,35 +129,15 @@ func (r *Runner) Decorate(p *gateway.Profile) {
 func (r *Runner) Handle(ctx context.Context, call *node.Call) (any, error) {
 	switch call.Method {
 	case tools.Exec:
-		var req tools.ExecRequest
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		return r.exec(ctx, call, req)
+		return on(ctx, call, r.exec)
 	case tools.Job:
-		var req tools.JobRequest
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		return r.job(ctx, call, req)
+		return on(ctx, call, r.job)
 	case tools.Shell:
-		var req tools.ShellRequest
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		return r.shell(ctx, call, req)
+		return on(ctx, call, r.shell)
 	case tools.Snapshot:
-		var req tools.SnapshotRequest
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		return r.snapshot(ctx, call, req)
+		return on(ctx, call, r.snapshot)
 	case tools.Read:
-		var req tools.ReadRequest
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		return r.read(ctx, call, req)
+		return on(ctx, call, r.read)
 	case tools.Write:
 		var req tools.WriteRequest
 		if err := call.Decode(&req); err != nil {
@@ -168,19 +151,20 @@ func (r *Runner) Handle(ctx context.Context, call *node.Call) (any, error) {
 		}
 		return r.ls(req)
 	case tools.Sync:
-		var req tools.SyncRequest
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		return r.sync(ctx, call, req)
+		return on(ctx, call, r.sync)
 	case tools.Download:
-		var req tools.DownloadRequest
-		if err := call.Decode(&req); err != nil {
-			return nil, err
-		}
-		return r.download(ctx, call, req)
+		return on(ctx, call, r.download)
 	}
 	return nil, proto.Errorf(proto.CodeUnsupported, "method %q not implemented by this node", call.Method)
+}
+
+// on decodes call's parameters into a T and passes them to f.
+func on[T, R any](ctx context.Context, call *node.Call, f func(context.Context, *node.Call, T) (R, error)) (any, error) {
+	var req T
+	if err := call.Decode(&req); err != nil {
+		return nil, err
+	}
+	return f(ctx, call, req)
 }
 
 // path resolves p against the workspace, expanding a leading ~.
@@ -215,27 +199,14 @@ func (r *Runner) env(sh shell) []string {
 	if err != nil {
 		env = os.Environ()
 	}
-	env = slicesDeleteTransient(env)
+	// Copy first (never nil, so the env is never inherited) and drop the
+	// shell's bookkeeping variables.
+	env = slices.DeleteFunc(append([]string{}, env...), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return slices.ContainsFunc(transientEnv, func(t string) bool { return envKeyEqual(t, k) })
+	})
 	r.baseEnv, r.envFor, r.envAt = env, sh.Path, time.Now()
 	return env
-}
-
-func slicesDeleteTransient(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		k, _, _ := strings.Cut(kv, "=")
-		keep := true
-		for _, t := range transientEnv {
-			if envKeyEqual(t, k) {
-				keep = false
-				break
-			}
-		}
-		if keep {
-			out = append(out, kv)
-		}
-	}
-	return out
 }
 
 // resolveSecrets returns env with every secret:// reference replaced by the
@@ -319,5 +290,3 @@ func (r *Runner) dir(p string) (string, error) {
 	}
 	return d, nil
 }
-
-func fmtErr(err error) string { return err.Error() }

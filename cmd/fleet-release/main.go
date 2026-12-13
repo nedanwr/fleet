@@ -2,9 +2,14 @@
 // part of a release: 'make release' and the release workflow run it.
 //
 //	fleet-release keygen -out release.key        # once; prints the public key to build in
-//	fleet-release sign -dir dist/release -version v0.1.0-beta.1
+//	fleet-release sign -dir dist/release -version v0.2.0
+//	fleet-release sign -dir dist/release -version v0.2.1 -component node -min-plane v0.2.0
 //	fleet-release verify -dir dist/release -pubkey <base64>
 //
+// A release signs whichever binaries are in the directory: all of them, or
+// only the nodes' (a node-only release) or only the plane's. Its manifest
+// says which planes may hand its node binaries out: -min-plane, by default
+// the release itself, and the protocol range this build speaks (-proto).
 // The private key is read from the file given with -key, or from
 // $FLEET_RELEASE_KEY (the key file's PEM text) in CI.
 package main
@@ -18,9 +23,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/nedanwr/fleet/internal/keys"
+	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/release"
 )
 
@@ -28,7 +35,8 @@ const usage = `fleet-release: sign and verify Fleet releases
 
 Usage:
   fleet-release keygen -out <file>
-  fleet-release sign -dir <dir> -version <version> [-key <file>]
+  fleet-release sign -dir <dir> -version <version> [-key <file>] [-component node|plane|all]
+                    [-min-plane <version>] [-proto <min>-<max>]
   fleet-release verify -dir <dir> [-pubkey <base64>]
 `
 
@@ -127,16 +135,75 @@ func assets(dir string) ([]string, error) {
 	return names, nil
 }
 
+// Release components: which binaries a release carries.
+const (
+	componentNode  = "node"
+	componentPlane = "plane"
+	componentAll   = "all"
+)
+
+// components says which binaries names hold: node, plane or all.
+func components(names []string) string {
+	var node, plane bool
+	for _, n := range names {
+		node = node || strings.HasPrefix(n, "fleet-node_")
+		plane = plane || strings.HasPrefix(n, "fleet-plane_")
+	}
+	switch {
+	case node && plane:
+		return componentAll
+	case node:
+		return componentNode
+	default:
+		return componentPlane
+	}
+}
+
+// parseProto reads a protocol range: "1-2", or "1" for 1-1.
+func parseProto(s string) ([2]uint16, error) {
+	lo, hi, found := strings.Cut(s, "-")
+	if !found {
+		hi = lo
+	}
+	a, err1 := strconv.ParseUint(lo, 10, 16)
+	b, err2 := strconv.ParseUint(hi, 10, 16)
+	if err1 != nil || err2 != nil || a == 0 || a > b {
+		return [2]uint16{}, fmt.Errorf("-proto %q is not a protocol range like 1-2", s)
+	}
+	return [2]uint16{uint16(a), uint16(b)}, nil
+}
+
 func sign(args []string) error {
 	fs := flag.NewFlagSet("sign", flag.ContinueOnError)
 	dir := fs.String("dir", "dist/release", "release `directory`")
 	ver := fs.String("version", "", "release `version`, e.g. v0.1.0-beta.1 (required)")
 	keyPath := fs.String("key", "", "private key `file` (default $FLEET_RELEASE_KEY)")
+	component := fs.String("component", "", "check the directory holds exactly these binaries: `node`, plane or all (default: whatever is there)")
+	minPlane := fs.String("min-plane", "", "oldest plane `version` that may hand out this release's node binaries (default: this release)")
+	protoRange := fs.String("proto", fmt.Sprintf("%d-%d", proto.MinVersion, proto.Version), "plane-node protocol `range` the binaries speak")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if _, ok := release.Compare(*ver, *ver); !ok {
 		return fmt.Errorf("-version %q is not a release version (vMAJOR.MINOR.PATCH[-PRERELEASE])", *ver)
+	}
+	compat := &release.Compat{MinPlane: *minPlane}
+	if compat.MinPlane == "" {
+		compat.MinPlane = *ver
+	}
+	if c, ok := release.Compare(compat.MinPlane, *ver); !ok {
+		return fmt.Errorf("-min-plane %q is not a release version", compat.MinPlane)
+	} else if c > 0 {
+		return fmt.Errorf("-min-plane %s is newer than the release %s", compat.MinPlane, *ver)
+	}
+	var err error
+	if compat.Proto, err = parseProto(*protoRange); err != nil {
+		return err
+	}
+	switch *component {
+	case "", componentNode, componentPlane, componentAll:
+	default:
+		return fmt.Errorf("-component %q: want node, plane or all", *component)
 	}
 	key, err := loadKey(*keyPath)
 	if err != nil {
@@ -146,7 +213,11 @@ func sign(args []string) error {
 	if err != nil {
 		return err
 	}
-	manifest, sums, err := release.Build(*dir, *ver, names)
+	has := components(names)
+	if *component != "" && *component != has {
+		return fmt.Errorf("-component is %s, but %s holds the binaries of %s", *component, *dir, describe(has))
+	}
+	manifest, sums, err := release.Build(*dir, *ver, names, compat)
 	if err != nil {
 		return err
 	}
@@ -159,8 +230,19 @@ func sign(args []string) error {
 			return err
 		}
 	}
-	fmt.Fprintf(os.Stderr, "Signed %d binaries as %s with key %s.\n", len(names), *ver, keys.Fingerprint(keys.Public(key)))
+	fmt.Fprintf(os.Stderr, "Signed %d binaries (%s) as %s with key %s; nodes go to planes %s and newer, protocol %d-%d.\n",
+		len(names), describe(has), *ver, keys.Fingerprint(keys.Public(key)), compat.MinPlane, compat.Proto[0], compat.Proto[1])
 	return nil
+}
+
+func describe(component string) string {
+	switch component {
+	case componentNode:
+		return "nodes only"
+	case componentPlane:
+		return "the plane only"
+	}
+	return "the plane and nodes"
 }
 
 func verify(args []string) error {
@@ -205,6 +287,15 @@ func verify(args []string) error {
 	if len(names) != len(m.Files) {
 		return fmt.Errorf("the manifest lists %d files but %s has %d", len(m.Files), *dir, len(names))
 	}
-	fmt.Fprintf(os.Stderr, "%s: %d binaries verified for %s.\n", *dir, len(names), m.Version)
+	compat := "no compat statement: its nodes go with its own plane only"
+	if c := m.Compat; c != nil {
+		from := c.MinPlane
+		if from == "" {
+			from = "any plane"
+		}
+		compat = fmt.Sprintf("nodes for planes from %s, protocol %d-%d", from, c.Proto[0], c.Proto[1])
+	}
+	fmt.Fprintf(os.Stderr, "%s: %d binaries verified for %s: %s (component %s); %s.\n",
+		*dir, len(names), m.Version, describe(components(names)), components(names), compat)
 	return nil
 }

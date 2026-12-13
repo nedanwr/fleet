@@ -135,11 +135,8 @@ func installNode(args []string) error {
 		fmt.Fprintf(out, "    on tailnet %s as %s\n", tst.Tailnet, tst.DNSName)
 	}
 
-	exe, err := os.Executable()
+	exe, err := install.Self()
 	if err != nil {
-		return err
-	}
-	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
 	}
 	bin := install.SystemBinary()

@@ -293,7 +293,7 @@ func (r *Runner) download(ctx context.Context, call *node.Call, req tools.Downlo
 		return nil, badRequest("exclude: %v", err)
 	}
 	res := &tools.DownloadResult{Path: p, Dir: fi.IsDir()}
-	bw := bufio.NewWriterSize(&streamWriter{ctx: ctx, call: call}, 256<<10)
+	bw := bufio.NewWriterSize(call.Writer(ctx, proto.ChannelData), 256<<10)
 	pk, err := xfer.NewPacker(bw, tools.DownloadHeader{Path: p, Dir: res.Dir})
 	if err != nil {
 		return nil, err
@@ -343,22 +343,4 @@ func (r *Runner) download(ctx context.Context, call *node.Call, req tools.Downlo
 		return nil, fileError(err)
 	}
 	return res, nil
-}
-
-// streamWriter sends what is written to it as data stream frames.
-type streamWriter struct {
-	ctx  context.Context
-	call *node.Call
-	err  error
-}
-
-func (w *streamWriter) Write(p []byte) (int, error) {
-	if w.err != nil {
-		return 0, w.err
-	}
-	if err := w.call.Stream(w.ctx, proto.ChannelData, p); err != nil {
-		w.err = err
-		return 0, err
-	}
-	return len(p), nil
 }

@@ -1,6 +1,11 @@
 name: Marketing
 
+# PRs from develop that touch the site get a build and a dry-run deploy;
+# pushes to master deploy it.
 on:
+  pull_request:
+    branches: [master]
+    paths: ["marketing/**", ".github/workflows/marketing.yml"]
   push:
     branches: [master]
     paths: ["marketing/**", ".github/workflows/marketing.yml"]
@@ -9,12 +14,40 @@ on:
 permissions:
   contents: read
 
+# PR checks must not take a deploy's place in the queue.
 concurrency:
-  group: marketing-deploy
-  cancel-in-progress: false
+  group: marketing-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  check:
+    name: marketing
+    if: github.event_name == 'pull_request' && github.head_ref == 'develop'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: marketing
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: marketing/package.json
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: marketing/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: check install scripts
+        working-directory: marketing/public
+        run: |
+          shellcheck install
+          pwsh -NoProfile -Command '$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("install.ps1", [ref]$null, [ref]$e); if ($e) { $e; exit 1 }'
+      - run: pnpm build
+      - run: pnpm exec wrangler deploy --dry-run
+
   deploy:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
       name: marketing

@@ -1,10 +1,18 @@
 package plane
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"github.com/nedanwr/fleet/internal/mcp"
+	"github.com/nedanwr/fleet/internal/store"
+	"github.com/nedanwr/fleet/internal/tools"
 )
 
 func TestCutHeadTail(t *testing.T) {
@@ -72,5 +80,112 @@ func TestNum(t *testing.T) {
 		if got := num(in); got != want {
 			t.Errorf("num(%d) = %q", in, got)
 		}
+	}
+}
+
+// A vault that cannot be read withholds output instead of passing a secret
+// through unredacted.
+func TestScrubWithheldWhenVaultUnreadable(t *testing.T) {
+	p, st := newTestPlane(t, Config{})
+	ctx := context.Background()
+	const value = "hunter2-very-secret"
+	if err := p.SetSecret(ctx, "api", []byte(value), []string{"*"}); err != nil {
+		t.Fatal(err)
+	}
+	// A tool error carrying the value is redacted, in the reply and in every
+	// audit entry, the per-node ones included.
+	fail := p.audited("t", func(_ context.Context, a *audit, _ json.RawMessage) (*mcp.Result, error) {
+		a.extra = []store.AuditEntry{{Hostname: "n1", Error: "n1: " + value}}
+		return nil, errors.New("token is " + value)
+	})
+	_, err := fail(ctx, nil)
+	if err == nil || strings.Contains(err.Error(), value) || !strings.Contains(err.Error(), "[redacted secret://api]") {
+		t.Fatalf("error not redacted: %v", err)
+	}
+	p.audited("t", func(context.Context, *audit, json.RawMessage) (*mcp.Result, error) {
+		return nil, errors.New("token is " + value)
+	})(ctx, nil)
+	entries, err := st.Audit(ctx, store.AuditQuery{Limit: 10})
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("audit %d entries (%v)", len(entries), err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Error, value) || !strings.Contains(e.Error, "[redacted secret://api]") {
+			t.Fatalf("audit error not redacted: %q", e.Error)
+		}
+	}
+	// A secret the vault key cannot open withholds output too: its value may
+	// already be on a node.
+	sec, err := st.Secret(ctx, "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec.Name, sec.Sealed = "broken", append([]byte{^sec.Sealed[0]}, sec.Sealed[1:]...)
+	if err := st.PutSecret(ctx, sec, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	p.secretsChanged()
+	if out := p.scrubString(ctx, "token is "+value); strings.Contains(out, value) || !strings.Contains(out, "withheld") {
+		t.Fatalf("output with an unreadable secret: %q", out)
+	}
+	st.Close() // every read now fails
+	if out := p.scrubString(ctx, "token is "+value); strings.Contains(out, value) {
+		t.Fatalf("value leaked: %q", out)
+	}
+	if _, err := fail(ctx, nil); err == nil || strings.Contains(err.Error(), value) {
+		t.Fatalf("error leaked: %v", err)
+	}
+}
+
+// Overlapping values are redacted as one, and a value cut at an edge of the
+// output leaves no fragment there. Large inputs check that scrubbing stays
+// linear for dense and near-miss repetitive values.
+func TestScrubOverlapsAndCuts(t *testing.T) {
+	p, _ := newTestPlane(t, Config{})
+	ctx := context.Background()
+	zz, qx := strings.Repeat("z", 32<<10), strings.Repeat("q", 32<<10)+"x"
+	for name, v := range map[string]string{"long": "sk-live-ABCDEFGH-xyz", "short": "ABCDEFGH", "ov1": "1111-2222", "ov2": "2222-3333",
+		"rep": "abcdeabcde", "zz": zz, "zz2": zz, "qx": qx} {
+		if err := p.SetSecret(ctx, name, []byte(v), []string{"*"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manyQ := strings.Repeat("q", 1<<20) + "y"
+	manyCuts := strings.Repeat("…", 1<<20)
+	for _, c := range []struct {
+		in   string
+		cut  int
+		want string
+	}{
+		{"x sk-live-ABCDEFGH-xyz y ABCDEFGH", 0, "x [redacted secret://long] y [redacted secret://short]"},
+		{"1111-2222-3333 or 2222-3333", 0, "[redacted secret://ov1] or [redacted secret://ov2]"},
+		{"abcdeabcdeabcde!", 0, "[redacted secret://rep]!"}, // matches overlap themselves
+		{"out sk-live-ABC", execCut(&tools.ExecResult{State: tools.JobTimedOut}), "out [redacted secret://long]"},
+		{"-3333 tail", cutStart, "[redacted secret://ov2] tail"},
+		{"live-AB", cutStart | cutEnd, "[redacted secret://long]"}, // a byte range inside a value
+		{"out sk-live-ABC", 0, "out sk-live-ABC"},                  // not cut: ordinary text
+		{"out sk-", cutEnd | cutStart, "out sk-"},                  // too short to matter
+		{strings.Repeat("z", 4<<20), 0, "[redacted secret://zz]"},  // dense matches, one value per byte
+		{manyQ, cutEnd | cutStart, manyQ},                          // near misses at both cuts
+		{manyCuts, 0, manyCuts},                                    // bounded work per cut
+	} {
+		if got := string(p.scrubCut(ctx, []byte(c.in), c.cut)); got != c.want {
+			t.Errorf("scrubCut(%.80q, %d)\n got %.200q\nwant %.200q", c.in, c.cut, got, c.want)
+		}
+	}
+	// A node's gap that splits a value is no hiding place for its pieces.
+	for in, gap := range map[string][]int{"x sk-live-ABCDEFGH-xyz": {6, 14}, "ABCDEFGH": {3, 6}} {
+		var w strings.Builder
+		p.renderStreamLimit(ctx, &w, "n", "", []byte(in), false, 1<<10, 0, gap)
+		if strings.Contains(w.String(), "ABCD") {
+			t.Errorf("value split by gap %v: %q", gap, w.String())
+		}
+	}
+	// More values than a 16-bit index holds.
+	for i := range 1 << 16 {
+		p.redact.values = append(p.redact.values, newSecretValue(fmt.Sprint("n", i), fmt.Appendf(nil, "value-%06d", i)))
+	}
+	if got := p.scrubString(ctx, "x value-065535 y"); got != "x [redacted secret://n65535] y" {
+		t.Errorf("last of many values: %q", got)
 	}
 }

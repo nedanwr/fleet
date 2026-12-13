@@ -6,8 +6,7 @@ import { AsyncResult } from "effect/reactivity"
 import { CopyField } from "../../components/CopyField.ts"
 import { ago, failureMessage, formatTime } from "../../components/view.ts"
 import { McpTokenCreated, McpTokensTag } from "../../domain/Fleet.ts"
-import { GetPlane } from "../../queries/GetPlane.ts"
-import { ListMcpTokens } from "../../queries/ListMcpTokens.ts"
+import { GetPlane, ListMcpTokens } from "../../queries.ts"
 import { FleetApi } from "../../services/FleetApi.ts"
 
 const Agent = Schema.Literals(["claude", "codex", "cursor"])

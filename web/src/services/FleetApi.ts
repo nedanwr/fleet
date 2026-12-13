@@ -12,6 +12,8 @@ import {
   McpTokenCreated,
   NodeStatus,
   PlaneInfo,
+  PlaneUpdateResult,
+  PlaneUpdateStatus,
   UpdateResult
 } from "../domain/Fleet.ts"
 
@@ -20,6 +22,8 @@ import {
 // carry X-Fleet-UI, which the plane requires so other sites can't forge them.
 export class FleetApi extends Context.Service<FleetApi, {
   readonly plane: Effect.Effect<PlaneInfo, ApiError>
+  planeUpdate(refresh: boolean): Effect.Effect<PlaneUpdateStatus, ApiError>
+  readonly updatePlane: Effect.Effect<PlaneUpdateResult, ApiError>
   readonly nodes: Effect.Effect<ReadonlyArray<NodeStatus>, ApiError>
   audit(node: string, limit: number): Effect.Effect<ReadonlyArray<AuditEntry>, ApiError>
   readonly devices: Effect.Effect<ReadonlyArray<Device>, ApiError>
@@ -74,6 +78,8 @@ export class FleetApi extends Context.Service<FleetApi, {
 
       return FleetApi.of({
         plane: getJson("/admin/plane", PlaneInfo),
+        planeUpdate: (refresh) => getJson(`/admin/plane/update${refresh ? "?refresh=1" : ""}`, PlaneUpdateStatus),
+        updatePlane: send(withBody("post", "/admin/plane/update", {})).pipe(Effect.flatMap(decode(PlaneUpdateResult))),
         nodes: getJson("/admin/nodes", Schema.NullOr(Schema.Array(NodeStatus))).pipe(
           Effect.map((nodes) => nodes ?? [])
         ),
