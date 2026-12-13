@@ -432,7 +432,7 @@ func (p *Plane) detect(ctx context.Context, target string) (string, string, erro
 	}
 	first := strings.TrimSpace(out.String())
 	out.Reset()
-	if err := p.ssh.Run(ctx, target, powershell(`$env:PROCESSOR_ARCHITECTURE`), &out); err == nil {
+	if err := p.ssh.Run(ctx, target, powershell(`(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE`), &out); err == nil {
 		switch strings.ToUpper(strings.TrimSpace(lastLine(out.String()))) {
 		case "AMD64":
 			return "windows", "amd64", nil

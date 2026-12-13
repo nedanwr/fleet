@@ -3,10 +3,12 @@ function Install-Fleet {
     $ProgressPreference = 'SilentlyContinue'
     $repo = 'nedanwr/fleet'
 
-    $arch = switch ($env:PROCESSOR_ARCHITECTURE) {
+    # The machine's architecture: an x64 PowerShell on ARM64 reports AMD64 in $env.
+    $machine = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+    $arch = switch ($machine) {
         'AMD64' { 'amd64' }
         'ARM64' { 'arm64' }
-        default { throw "fleet install: unsupported architecture $env:PROCESSOR_ARCHITECTURE" }
+        default { throw "fleet install: unsupported architecture $machine" }
     }
 
     $dir = $env:FLEET_INSTALL_DIR

@@ -429,8 +429,8 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw "Run this in an elevated PowerShell (right-click, Run as administrator)."
 }
-$arch = $env:PROCESSOR_ARCHITECTURE
-if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
+# The machine's architecture: an x64 PowerShell on ARM64 reports AMD64 in $env.
+$arch = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
 switch ($arch) {
   'AMD64' { $arch = 'amd64' }
   'ARM64' { $arch = 'arm64' }
