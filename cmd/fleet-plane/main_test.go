@@ -35,6 +35,7 @@ func TestSecretCLI(t *testing.T) {
 	for _, c := range []struct{ args, stdin, want string }{
 		{"set API_KEY --node x --state $S", "v\n", `PUT /admin/secrets/API_KEY {"scope":["x"],"value":"v"}`},
 		{"set --state $S --node x API_KEY", "v\r\n", `PUT /admin/secrets/API_KEY {"scope":["x"],"value":"v"}`},
+		{"set API_KEY --state $S --node x", "v", `PUT /admin/secrets/API_KEY {"scope":["x"],"value":"v"}`},
 		{"set API_KEY --tag db --all --state $S", "v\n\n", `PUT /admin/secrets/API_KEY {"scope":["tag:db","*"],"value":"v\n"}`},
 		{"rm API_KEY --state $S", "", "DELETE /admin/secrets/API_KEY "},
 		{"delete API_KEY --state $S", "", "DELETE /admin/secrets/API_KEY "},

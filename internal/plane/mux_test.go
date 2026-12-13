@@ -37,6 +37,16 @@ func muxHandler(ctx context.Context, call *node.Call) (any, error) {
 				}
 			}
 		}
+	case "big": // a result of n sequential ints
+		var p struct{ N int }
+		if err := call.Decode(&p); err != nil {
+			return nil, err
+		}
+		seq := make([]int, p.N)
+		for i := range seq {
+			seq[i] = i
+		}
+		return seq, nil
 	case "read":
 		if _, err := io.Copy(io.Discard, call); err != nil {
 			return nil, err
@@ -198,4 +208,42 @@ func waitDone(t *testing.T, wg *sync.WaitGroup) {
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 	recv(t, (<-chan struct{})(done))
+}
+
+// A result too big for one frame arrives whole and in order; one over the
+// plane's cap fails cleanly and leaves the session serving calls.
+func TestBigResult(t *testing.T) {
+	h := newHarness(t)
+	id, sessions := h.runNode(nil)
+	s, pending := recv(t, sessions), h.p.PendingCalls(id)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var seq []int
+	if err := h.p.Call(ctx, id, "big", map[string]int{"n": 500_000}, nil, nil, &seq); err != nil {
+		t.Fatal(err)
+	}
+	if len(seq) != 500_000 { // ~3.3 MB of JSON: several result chunks
+		t.Fatalf("got %d ints", len(seq))
+	}
+	for i, v := range seq {
+		if v != i {
+			t.Fatalf("seq[%d] = %d", i, v)
+		}
+	}
+	// ~20 MB of JSON, past the 16 MiB cap.
+	err := h.p.Call(ctx, id, "big", map[string]int{"n": 2_500_000}, nil, nil, &seq)
+	if pe := (*proto.Error)(nil); !errors.As(err, &pe) || pe.Code != proto.CodeInternal || !strings.Contains(pe.Message, "exceeds") {
+		t.Fatalf("result over the cap: %v", err)
+	}
+	if n := pending(); n != 0 {
+		t.Fatalf("%d calls left pending", n)
+	}
+	if err := h.p.Call(ctx, id, "echo", nil, nil, nil, nil); err != nil {
+		t.Fatalf("call after an oversized result: %v", err)
+	}
+	select {
+	case <-s.Done():
+		t.Fatal("the oversized result cost the session")
+	default:
+	}
 }

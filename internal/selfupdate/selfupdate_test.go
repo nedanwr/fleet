@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nedanwr/fleet/internal/release"
 	"github.com/nedanwr/fleet/internal/release/fetch"
@@ -361,5 +363,104 @@ func TestInstalled(t *testing.T) {
 	}
 	if v, err := Installed(ctx, filepath.Join(t.TempDir(), "missing"), "v0.1.0"); err == nil || v != "v0.1.0" {
 		t.Errorf("fallback: %q, %v", v, err)
+	}
+}
+
+// A node binary that fails its checks leaves the one next to the plane, and
+// the plane, byte for byte as they were, with nothing staged left behind;
+// a retry against a good release then finishes the update.
+func TestSiblingUpdateFailures(t *testing.T) {
+	skipOnWindows(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	newPlane, newNode, oldNode := fakeBinary(PlaneCmd, "v0.2.0"), fakeBinary(NodeCmd, "v0.2.0"), fakeBinary(NodeCmd, "v0.1.0")
+	nodeAsset := release.AssetName(NodeCmd, runtime.GOOS, runtime.GOARCH)
+	for _, tc := range []struct {
+		name, want string
+		retry      bool // the plane is already at the release: only the sibling is fetched
+		corrupt    func(t *testing.T, r *fakeRelease, dir string)
+	}{
+		{name: "tampered", want: "does not match", corrupt: func(t *testing.T, _ *fakeRelease, dir string) {
+			os.WriteFile(filepath.Join(dir, nodeAsset), fakeBinary(NodeCmd, "v0.2.1"), 0o755) // same length: only the digest differs
+		}},
+		{name: "truncated file", want: "does not match", corrupt: func(t *testing.T, _ *fakeRelease, dir string) {
+			os.WriteFile(filepath.Join(dir, nodeAsset), newNode[:len(newNode)/2], 0o755)
+		}},
+		{name: "cut-off download", want: "unexpected EOF", corrupt: func(t *testing.T, r *fakeRelease, _ string) {
+			// Promises the whole node binary, sends half and hangs up.
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				data, err := os.ReadFile(filepath.Join(r.dir, req.URL.Path))
+				if err != nil {
+					http.NotFound(w, req)
+					return
+				}
+				if filepath.Base(req.URL.Path) == nodeAsset {
+					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+					data = data[:len(data)/2]
+				}
+				w.Write(data)
+			}))
+			t.Cleanup(srv.Close)
+			fetch.DownloadBase = srv.URL + "/"
+		}},
+		{name: "wrong program", want: "it is not fleet-node", corrupt: func(t *testing.T, r *fakeRelease, _ string) {
+			r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: newPlane, NodeCmd: newPlane})
+		}},
+		{name: "other key", want: "does not verify", retry: true, corrupt: func(t *testing.T, _ *fakeRelease, dir string) {
+			_, other, _ := ed25519.GenerateKey(rand.Reader)
+			manifest := []byte(read(t, filepath.Join(dir, release.ManifestName)))
+			os.WriteFile(filepath.Join(dir, release.SigName), release.Sign(other, manifest), 0o644)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newFakeRelease(t, "v0.2.0")
+			good := fetch.DownloadBase
+			dir := r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: newPlane, NodeCmd: newNode})
+			tc.corrupt(t, r, dir)
+			current := "v0.1.0"
+			if tc.retry {
+				current = "v0.2.0"
+			}
+			target := installed(t, current)
+			sibling := filepath.Join(filepath.Dir(target), "fleet-node")
+			os.WriteFile(sibling, oldNode, 0o755)
+			// Only the plane and its sibling, unchanged by the sibling step.
+			intact := func(plane, node []byte) {
+				t.Helper()
+				if read(t, target) != string(plane) || read(t, sibling) != string(node) {
+					t.Errorf("binaries changed:\nplane %q\nnode %q", read(t, target), read(t, sibling))
+				}
+				entries, _ := os.ReadDir(filepath.Dir(target))
+				if len(entries) != 2 {
+					t.Errorf("install directory holds %v", entries)
+				}
+			}
+
+			s, err := Prepare(ctx, Options{Target: target, Current: current})
+			if err != nil || s.UpToDate != tc.retry {
+				t.Fatalf("prepare: %+v, %v", s, err)
+			}
+			if err := s.Install(); err != nil {
+				t.Fatal(err)
+			}
+			plane := []byte(read(t, target))
+			if _, err := s.UpdateSibling(ctx); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("sibling update: %v; want %q", err, tc.want)
+			}
+			s.Close()
+			intact(plane, oldNode)
+
+			fetch.DownloadBase = good
+			r.publish(t, "v0.2.0", map[string][]byte{PlaneCmd: newPlane, NodeCmd: newNode})
+			s, err = Prepare(ctx, Options{Target: target, Current: "v0.2.0"})
+			if err != nil || !s.UpToDate {
+				t.Fatalf("retry: %+v, %v", s, err)
+			}
+			if _, err := s.UpdateSibling(ctx); err != nil {
+				t.Errorf("retry: %v", err)
+			}
+			s.Close()
+			intact(newPlane, newNode)
+		})
 	}
 }
