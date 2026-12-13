@@ -2,7 +2,7 @@
 
 Instructions for a coding agent (Claude Code, Codex, Cursor, …) setting up Fleet for its user. Follow the steps in order. Each one says how to check it worked; do not move on until it has. Steps marked **(user)** need the person at the keyboard: ask them, and wait.
 
-Fleet gives you, the agent, tools on the user's other machines over their Tailscale tailnet. You stay on this machine (the *main machine*); each other machine runs a small node. You never get remote credentials or secret values.
+Fleet gives you, the agent, tools on the user's other machines over their Tailscale tailnet. You stay on this machine (the *main machine*); each other machine runs a small node. You never get remote credentials, and secret values are filled in on the node and redacted from what you see.
 
 ## 0. Before you start
 
@@ -25,18 +25,14 @@ You need:
 
 ## 1. Install the plane
 
-Download `fleet-plane` for this machine from the newest release that has it at <https://github.com/nedanwr/fleet/releases> (pre-releases included; assets are named `fleet-plane_<os>_<arch>`, for example `fleet-plane_darwin_arm64`; some releases carry only node binaries). Verify it against the release's `SHA256SUMS`, then put it on `PATH`:
+Run the install script. It installs the newest full release that has a `fleet-plane` for this machine (a pre-release only while no full release exists, or with `FLEET_PRERELEASE=1`; a given one with `FLEET_VERSION=vX.Y.Z`), checks it against the release's `SHA256SUMS`, and puts `fleet-plane` and the `fleet` link in `~/.local/bin` (or `$FLEET_INSTALL_DIR`):
 
 ```sh
-os=$(uname -s | tr A-Z a-z); arch=$(uname -m); [ "$arch" = x86_64 ] && arch=amd64; [ "$arch" = aarch64 ] && arch=arm64
-ver=$(curl -fsSL https://api.github.com/repos/nedanwr/fleet/releases | tr ',' '\n' |
-  awk -F'"' -v a="fleet-plane_${os}_${arch}" '/"tag_name"/ { t = $4 } /"name"/ && $4 == a { print t; exit }')
-base=https://github.com/nedanwr/fleet/releases/download/$ver
-curl -fsSLO "$base/fleet-plane_${os}_${arch}" && curl -fsSLO "$base/SHA256SUMS"
-grep " fleet-plane_${os}_${arch}\$" SHA256SUMS | shasum -a 256 -c -
-install -m 755 "fleet-plane_${os}_${arch}" ~/.local/bin/fleet-plane   # or /usr/local/bin with sudo
-[ -e ~/.local/bin/fleet ] || ln -s fleet-plane ~/.local/bin/fleet         # the fleet command, in the same directory
+curl -fsSL https://fleet.nedanwr.dev/install | sh     # Linux, macOS
+irm https://fleet.nedanwr.dev/install.ps1 | iex       # Windows PowerShell
 ```
+
+It then starts the plane as a background service, which is step 2; set `FLEET_NO_SERVICE=1` to skip that. If it prints a Tailscale login URL, handle it as step 2 says.
 
 To build from source instead (Go and pnpm needed): `make web build`, then use `bin/fleet` (linked to `bin/fleet-plane`), and `make build-all` so the plane has node binaries to hand out.
 
@@ -108,7 +104,7 @@ You do not change these yourself; tell the user they exist and where:
 
 - **FLEET.md**, per machine (dashboard, or `fleet plane note <machine> --set "…"`): a note you read before acting there, such as "build box; never touch /data". Offer to draft one from what you learn about each machine.
 - **Elevation**, per machine (dashboard, or `fleet plane elevation <machine> always|approve|off`): whether commands you run with `elevate: true` (or `sudo …`) run as root. `always` is the default; `approve` makes each one wait for an admin on that machine (`fleet node approvals`); `off` refuses them.
-- **Secrets** (`fleet plane secret set <name> --node <machine>`, value read from stdin): you pass them as `env: {"NAME": "secret://<name>"}` and never see the value. Ask the user to set them; never ask them to paste a secret to you.
+- **Secrets** (`fleet plane secret set <name> --node <machine>`, value read from stdin): you pass them as `env: {"NAME": "secret://<name>"}`; the node fills in the value and it is redacted from the output you get. Redaction guards against accidents, not against a command that prints the value in another form (encoded, say), so do not run one. Ask the user to set them; never ask them to paste a secret to you.
 
 ## 6. Keep Fleet up to date
 

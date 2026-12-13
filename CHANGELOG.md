@@ -4,7 +4,18 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 
 ## Unreleased
 
-Nothing yet.
+### Upgrading from beta.2
+
+- Run `fleet plane update` (or use the dashboard's Plane page), then `fleet node update --all`.
+
+### Fixed
+
+- `fleet_sync` refuses a node's request for a path that is not in the source manifest. Before, a compromised node could ask for any file the plane's user can read.
+
+### Changed
+
+- FLEET_SETUP.md installs the plane with the install script, and says what secret redaction does and doesn't guard against.
+- Release notes on GitHub include the release's section of this file.
 
 ## v0.1.0-beta.2 (2026-12-13)
 

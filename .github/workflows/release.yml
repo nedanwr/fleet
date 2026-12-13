@@ -141,5 +141,10 @@ jobs:
             plane) notes="**Plane-only release**: fleet-plane binaries only. Update the plane with 'fleet plane update'; nodes keep the newest node release that works with it." ;;
             *) notes="Plane and node release." ;;
           esac
+          # This version's CHANGELOG.md section, when it has one.
+          log=$(awk -v v="## $VERSION" 'index($0 " ", v " ") == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md)
+          [ -z "$log" ] || notes="$notes
+
+          $log"
           gh release create "$VERSION" dist/release/* --verify-tag --generate-notes $pre \
             --title "Fleet $VERSION" --notes "$notes"
