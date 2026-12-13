@@ -243,7 +243,6 @@ func TestServerGoneEndsCalls(t *testing.T) {
 // midway: calls work until then, fail cleanly after, and no goroutine leaks.
 func TestCallLoad(t *testing.T) {
 	addr, _ := serve(t, handler)
-	base := runtime.NumGoroutine()
 	c, blocked := dial(t, addr), blocking.Load()
 	var ok, streamed atomic.Int32
 	var wg sync.WaitGroup
@@ -280,7 +279,23 @@ func TestCallLoad(t *testing.T) {
 	if err := c.Call(context.Background(), "echo", "x", nil, nil); err == nil || !strings.Contains(err.Error(), "connection closed") {
 		t.Fatalf("call after close: %v", err)
 	}
-	eventually(t, "goroutines to settle", func() bool { return runtime.NumGoroutine() <= base })
+	eventually(t, "ipc goroutines to end", func() bool { return ipcGoroutines() == 0 })
+}
+
+// ipcGoroutines counts goroutines running or started by ipc code. Counting
+// every goroutine would also catch the named-pipe library's own, which come
+// and go on Windows.
+func ipcGoroutines() (n int) {
+	buf := make([]byte, 1<<20)
+	for runtime.Stack(buf, true) == len(buf) {
+		buf = make([]byte, 2*len(buf))
+	}
+	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if strings.Contains(g, "fleet/internal/ipc.") {
+			n++
+		}
+	}
+	return n
 }
 
 func eventually(t *testing.T, what string, cond func() bool) {
