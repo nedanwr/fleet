@@ -370,6 +370,7 @@ func TestSessionDiesDuringSecretLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitFor(t, "the session to register", func() bool { return h.p.Online(cfg.NodeID) })
 	errs := make(chan error, 1)
 	go func() {
 		// Background: a job started in error stays listed after it ends.
@@ -387,11 +388,12 @@ func TestSessionDiesDuringSecretLookup(t *testing.T) {
 	if _, err := dial(t, c); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	var jobs tools.JobList
-	if err := h.p.Call(ctx, cfg.NodeID, tools.Job, tools.JobRequest{Action: "list"}, nil, nil, &jobs); err != nil || len(jobs.Jobs) > 0 {
-		t.Fatalf("jobs after the session died: %v %+v", err, jobs)
+	waitFor(t, "the node to answer again", func() bool {
+		return h.p.Call(context.Background(), cfg.NodeID, tools.Job, tools.JobRequest{Action: "list"}, nil, nil, &jobs) == nil
+	})
+	if len(jobs.Jobs) > 0 {
+		t.Fatalf("jobs after the session died: %+v", jobs)
 	}
 }
 
