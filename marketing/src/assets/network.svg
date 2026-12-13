@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 454" fill="#ffffff" stroke="#161616" stroke-width="2" stroke-linejoin="round">
+  <defs>
+    <radialGradient id="fade">
+      <stop offset=".5" stop-color="white"/><stop offset="1" stop-color="black"/>
+    </radialGradient>
+    <mask id="field"><rect width="540" height="454" fill="url(#fade)" stroke="none"/></mask>
+    <pattern id="hatch" width="4" height="4" patternUnits="userSpaceOnUse">
+      <path d="M-1 1l2-2M0 4l4-4M3 5l2-2" stroke-width=".8" stroke="currentColor"/>
+    </pattern>
+    <pattern id="grid" width="32" height="16" patternUnits="userSpaceOnUse" stroke="none" fill="currentColor">
+      <circle cx="8" cy="4" r="1"/><circle cx="24" cy="12" r="1"/>
+    </pattern>
+    <pattern id="vents" width="5" height="20" patternUnits="userSpaceOnUse">
+      <path d="M2 0v20"/>
+    </pattern>
+    <pattern id="keys" width="12" height="10" patternUnits="userSpaceOnUse">
+      <rect x="1" y="1" width="10" height="8" rx="1" stroke="none" fill="#262626"/>
+    </pattern>
+    <g id="server">
+      <path fill="#c6c6c3" d="M0 0v30l78 39 74-37V2Z"/>
+      <path d="M0 0l78 39v30L0 30Z"/>
+      <path d="M0 0l74-37 78 39-74 37Z"/>
+      <g transform="matrix(1 .5 0 1 0 0)">
+        <rect x="7" y="8" width="39" height="14" rx="3" fill="#262626"/>
+        <path stroke="#ffffff" d="M12 15h19"/>
+        <circle cx="57" cy="15" r="3" fill="#ffca38"/><circle cx="67" cy="15" r="3" fill="#ffffff"/>
+      </g>
+      <path transform="matrix(1 -.5 0 1 89 42)" fill="url(#vents)" stroke="none" d="M0 0h45v13H0z"/>
+    </g>
+  </defs>
+  <rect width="540" height="454" stroke="none" fill="url(#grid)" mask="url(#field)" opacity=".32"/>
+  <g stroke-linecap="round" stroke-width="8" fill="none">
+    <path id="cable" d="M130 254l56-28q12-6 24 0l58 29 64-32q12-6 0-12l-98-49q-12-6 0-12l104-52m-70 157 114 57"/>
+    <use href="#cable" stroke="#ffca38" stroke-width="4.5"/>
+  </g>
+  <!-- Control plane -->
+  <g transform="translate(268 234)">
+    <path fill="#d79b00" d="M-52 0v20L0 46l52-26V0"/>
+    <path fill="#ffca38" d="M-52 0 0-26 52 0 0 26Z"/>
+    <path d="M0 26v20m12-13 7-3.5m5-2.5 7-3.5" stroke-width="2.5"/>
+    <g transform="matrix(1 .5 -1 .5 0 -15)" stroke="none" fill="#161616">
+      <rect width="13" height="13" rx="2"/><rect x="17" width="13" height="13" rx="2"/>
+      <rect y="17" width="13" height="13" rx="2"/><rect x="17" y="17" width="13" height="13" rx="2"/>
+    </g>
+  </g>
+  <!-- Rack -->
+  <path stroke="none" fill="url(#hatch)" opacity=".45" d="M16 264l92 46 88-44-92-46Z"/>
+  <use href="#server" x="27" y="229"/><use href="#server" x="27" y="193"/><use href="#server" x="27" y="157"/>
+  <!-- Desktop -->
+  <g transform="translate(325 67)">
+    <path stroke="none" fill="url(#hatch)" opacity=".45" d="M-6 95l102 51 84-42-102-51Z"/>
+    <path fill="#c6c6c3" d="M10 55v26l86 43 65-33V66Z"/>
+    <path d="M10 55l86 43v26L10 81Z"/>
+
+    <path fill="#c6c6c3" d="M0 0l64-32 106 53v83l-64 32L0 83Z" transform="translate(0 -32)"/>
+    <path d="M0-32l64-32 106 53-64 32Z"/>
+    <g transform="matrix(1 .5 0 1 0 -32)">
+      <rect width="106" height="83"/>
+      <rect x="9" y="8" width="88" height="65" rx="7" fill="#161616"/>
+      <path stroke="#ffca38" fill="none" stroke-width="4" d="M23 27l10 9-10 9m16 0h17"/>
+      <path stroke="#c6c6c3" stroke-width="3" d="M23 57h40m5 0h11"/>
+      <path d="M18 95h40"/><circle cx="84" cy="94" r="3" fill="#ffca38"/>
+    </g>
+    <path transform="matrix(1 -.5 0 1 116 33)" fill="url(#vents)" stroke="none" d="M0 0h40v20H0z"/>
+    <g transform="translate(-6 -10)">
+      <path fill="#c6c6c3" d="M-52 100v7l92 46 33-17v-7Z"/>
+      <path d="M-52 100l33-17 92 46-33 17Z"/>
+      <rect transform="matrix(1 .5 -1 .5 -19 88)" width="84" height="22" fill="url(#keys)" stroke="none"/>
+    </g>
+  </g>
+  <!-- Laptop -->
+  <path stroke="none" fill="url(#hatch)" opacity=".45" d="M249 370l154 77 111-56-154-77Z"/>
+  <path fill="#c6c6c3" d="M265 356v10l138 69 96-48v-10Z"/>
+  <path d="M403 425v10m45-29 14-7m5-2.5 7-3.5"/>
+  <path d="M265 356l96-48 138 69-96 48Z"/>
+  <path fill="#c6c6c3" d="M361 308l17-101 7-3 138 69-17 101-7 3Z"/>
+  <g transform="matrix(1 .5 -.17 1 378 207)">
+    <rect width="138" height="101" fill="#f5f5f4"/>
+    <rect x="7" y="7" width="124" height="87" rx="3" fill="#161616"/>
+    <path stroke="#ffffff" stroke-width="4" d="M19 20h41m-31 12h32m6 0h28M29 56h22m8 0h54M19 79h32"/>
+    <path stroke="#ffca38" stroke-width="4" d="M66 20h15M39 44h35m6 0h21M29 68h55"/>
+  </g>
+  <g transform="matrix(1 .5 -1 .5 361 308)">
+    <rect x="9" y="8" width="120" height="49" fill="url(#keys)" stroke="none"/>
+    <rect x="46" y="63" width="46" height="25" rx="3" fill="#e6e6e4" stroke-width="1"/>
+  </g>
+</svg>
