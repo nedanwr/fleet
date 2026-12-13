@@ -449,6 +449,9 @@ if ($AllowRoot) { $argv += '--allow-root' }
 if ($Elevation) { $argv += @('--elevation', $Elevation) }
 if ($Yes) { $argv += '--yes' }
 try {
+  # fleet-node writes progress to stderr, which Windows PowerShell 5.1 turns
+  # into a terminating error under 'Stop' when output is redirected.
+  $ErrorActionPreference = 'Continue'
   & $tmp @argv
   if ($LASTEXITCODE -ne 0) { throw "fleet-node install failed (exit code $LASTEXITCODE)" }
 } finally {

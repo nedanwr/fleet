@@ -110,6 +110,10 @@ function Install-Fleet {
     Write-Host ""
     if (-not $why) {
         Write-Host "Starting the plane in the background (it joins your tailnet as 'fleet')."
+        # It writes progress to stderr, which 5.1 turns into a terminating
+        # error under 'Stop' when output is redirected.
+        $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = 1  # stays if the binary can't start
         & $bin service install
         if ($LASTEXITCODE -eq 0) {
             Write-Host ""
