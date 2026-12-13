@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -64,6 +65,9 @@ type harness struct {
 	// address when withURL is set.
 	extra   plane.Config
 	withURL bool
+	// streamCap, if set, is the head and tail kept of each output stream
+	// on nodes from startNode.
+	streamCap int
 }
 
 func newHarness(t *testing.T) *harness { return startHarness(t, plane.Config{}, false) }
@@ -239,6 +243,55 @@ func TestJoinTokenSingleUse(t *testing.T) {
 	h.dev.set("")
 	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), h.token(), nil); err == nil {
 		t.Fatal("off-tailnet pairing accepted")
+	}
+}
+
+// TestJoinTokenRace races concurrent pairings on one fresh token: exactly one
+// wins, every other is refused for the token (not the device, which would
+// mean the token was consumed twice), and the token stays spent.
+func TestJoinTokenRace(t *testing.T) {
+	const n = 8
+	h := newHarness(t)
+	tok := h.token()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	start := make(chan struct{})
+	cfgs := make([]*node.Config, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		dir := t.TempDir()
+		wg.Go(func() {
+			<-start
+			cfgs[i], errs[i] = node.Pair(ctx, node.State{Dir: dir}, h.url(), tok, nil)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	var winner *node.Config
+	for i, err := range errs {
+		switch {
+		case err == nil && winner != nil:
+			t.Fatal("token accepted more than once")
+		case err == nil:
+			winner = cfgs[i]
+		case !strings.Contains(err.Error(), "join token is invalid"):
+			t.Errorf("attempt %d: %v, want token refusal", i, err)
+		}
+	}
+	if winner == nil {
+		t.Fatal("no attempt succeeded")
+	}
+	if ns, err := h.p.Nodes(ctx); err != nil || len(ns) != 1 || ns[0].ID != winner.NodeID {
+		t.Fatalf("store holds %+v (err %v), want only node %s", ns, err, winner.NodeID)
+	}
+
+	// A different device cannot reuse the spent token either.
+	h.dev.set("ts-2")
+	if _, err := node.Pair(ctx, node.State{Dir: t.TempDir()}, h.url(), tok, nil); err == nil || !strings.Contains(err.Error(), "join token is invalid") {
+		t.Fatalf("reuse after race: %v, want token refusal", err)
 	}
 }
 

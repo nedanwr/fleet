@@ -118,6 +118,8 @@ type Plane struct {
 
 	mu        sync.Mutex
 	sessions  map[string]*session
+	revoking  map[string]*revocation // in flight per node: no session meanwhile
+	revokes   int                    // revocations ever started, to spot one during register
 	closed    bool
 	lastPrune time.Time
 }
@@ -142,6 +144,7 @@ func New(cfg Config) *Plane {
 		exe:         cfg.Executable,
 		restart:     cfg.Restart,
 		sessions:    make(map[string]*session),
+		revoking:    make(map[string]*revocation),
 	}
 	if len(p.binaries.Dirs) == 0 && len(p.binaries.Defaults) == 0 {
 		p.binaries.Defaults = DefaultBinaryDirs("")
@@ -236,18 +239,18 @@ func tokenHash(token string) []byte {
 	return h[:]
 }
 
-// Revoke deletes a node's key record and drops its live session.
+// Revoke drops a node's live session and deletes its key record. The session
+// goes first, and no new one is admitted meanwhile, so a slow database cannot
+// keep a revoked node connected.
 func (p *Plane) Revoke(ctx context.Context, nodeID string) error {
-	if err := p.store.DeleteNode(ctx, nodeID); err != nil {
-		return err
-	}
-	p.mu.Lock()
-	s := p.sessions[nodeID]
-	delete(p.sessions, nodeID)
-	p.mu.Unlock()
+	s, done := p.beginRevoke(nodeID)
+	defer done()
 	if s != nil {
 		s.close(gateway.CloseRevoked, "node revoked")
 		<-s.done
+	}
+	if err := p.store.DeleteNode(ctx, nodeID); err != nil {
+		return err
 	}
 	p.stopLocal(nodeID, p.log)
 	p.log.Info("node revoked", "node", nodeID)
@@ -485,18 +488,58 @@ func (p *Plane) reject(ctx context.Context, conn *transport.Conn, id uint64, rea
 	return reason
 }
 
+// revocation is a node's revocations in flight and the session they drop.
+type revocation struct {
+	n int
+	s *session
+}
+
+// beginRevoke takes the node's live session, shared with any revocation of it
+// already in flight, and refuses the node a new one until done is called.
+func (p *Plane) beginRevoke(nodeID string) (*session, func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r := p.revoking[nodeID]
+	if r == nil {
+		r = &revocation{s: p.sessions[nodeID]}
+		delete(p.sessions, nodeID)
+		p.revoking[nodeID] = r
+	}
+	r.n++
+	p.revokes++
+	return r.s, func() {
+		p.mu.Lock()
+		if r.n--; r.n == 0 {
+			delete(p.revoking, nodeID)
+		}
+		p.mu.Unlock()
+	}
+}
+
 // register makes s the node's live session, replacing any older one. It
-// re-checks the store under the lock so a node revoked mid-handshake cannot
-// slip in.
+// re-checks the store so a node revoked mid-handshake cannot slip in, without
+// holding the lock across that read: a revocation started meanwhile refuses
+// the session too, and the node retries.
 func (p *Plane) register(s *session) error {
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return errors.New("plane shutting down")
+	revokes, revoking := p.revokes, p.revoking[s.nodeID] != nil
+	p.mu.Unlock()
+	if revoking {
+		return errors.New("node being revoked")
 	}
-	if _, err := p.store.Node(context.Background(), s.nodeID); err != nil {
+	_, err := p.store.Node(context.Background(), s.nodeID)
+	p.mu.Lock()
+	switch {
+	case p.closed:
+		err = errors.New("plane shutting down")
+	case err != nil:
+		err = fmt.Errorf("node gone: %w", err)
+	case p.revokes != revokes:
+		err = errors.New("node being revoked")
+	}
+	if err != nil {
 		p.mu.Unlock()
-		return fmt.Errorf("node gone: %w", err)
+		return err
 	}
 	old := p.sessions[s.nodeID]
 	p.sessions[s.nodeID] = s

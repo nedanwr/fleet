@@ -11,14 +11,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/mcp"
+	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/plane"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/runner"
@@ -37,10 +40,14 @@ func TestMain(m *testing.M) {
 
 // startNode pairs a node that serves the runner's tools, waits until the
 // plane has its profile, and returns the node's workspace.
-func (h *harness) startNode(hostname string) string {
+func (h *harness) startNode(hostname string) string { return h.startNodeWith(hostname, nil) }
+
+// startNodeWith is startNode with tweak, if set, applied to the node's
+// client before it runs.
+func (h *harness) startNodeWith(hostname string, tweak func(*node.Client)) string {
 	h.t.Helper()
 	st, cfg := h.pair()
-	r := runner.New(runner.Options{Workspace: h.t.TempDir(), Logger: quietLogger()})
+	r := runner.New(runner.Options{Workspace: h.t.TempDir(), Logger: quietLogger(), HeadCap: h.streamCap, TailCap: h.streamCap})
 	c := h.client(st)
 	c.Handler = r.Handle
 	c.Profile = func() gateway.Profile {
@@ -48,6 +55,9 @@ func (h *harness) startNode(hostname string) string {
 			Toolchains: map[string]string{"go": "1.27.4"}}
 		r.Decorate(&p)
 		return p
+	}
+	if tweak != nil {
+		tweak(c)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -349,6 +359,145 @@ func TestMCPBridge(t *testing.T) {
 	}
 }
 
+// TestExecCancelReachesNode cancels a running fleet_exec from each MCP
+// transport. The cancel must reach the node as KindCancel (the call's
+// context ends while the session stays up) and kill the command, leaving
+// no process, runner job or pending plane call behind. A child touches
+// "child" childDelay after it starts and the shell then touches "marker",
+// so either file appearing means the command outlived the cancel.
+func TestExecCancelReachesNode(t *testing.T) {
+	posixOnly(t)
+	const childDelay = 2 * time.Second
+	const exec = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fleet_exec",` +
+		`"arguments":{"node":"node-c","command":"(sleep 2; touch child) & touch started; wait; touch marker"}}}`
+	const cancelled = `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`
+	httpServer := func(t *testing.T, h *harness) (string, string) {
+		srv := httptest.NewServer(h.p.Handler())
+		t.Cleanup(srv.Close)
+		tok, err := h.p.IssueMCPToken(context.Background(), "t")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv.URL + plane.MCPPath, tok.Token
+	}
+	for _, tc := range []struct {
+		name string
+		// cancel sends exec, calls running once the command has started,
+		// then cancels the call.
+		cancel func(t *testing.T, h *harness, running func())
+	}{
+		{"stdio notifications/cancelled", func(t *testing.T, h *harness, running func()) {
+			sock := shortSocket(t)
+			ln, err := plane.ListenAdmin(sock)
+			if err != nil {
+				t.Skipf("unix sockets unavailable: %v", err)
+			}
+			srv := &http.Server{Handler: h.p.AdminHandler()}
+			go srv.Serve(ln)
+			defer srv.Close()
+			in, inW := io.Pipe()
+			var out bytes.Buffer
+			done := make(chan error, 1)
+			go func() { done <- mcpRelay(context.Background(), in, &out, plane.MCPBridge(sock)) }()
+			io.WriteString(inW, exec+"\n")
+			running()
+			io.WriteString(inW, cancelled+"\n")
+			inW.Close()
+			if err := recv(t, done); err != nil || out.Len() != 0 {
+				t.Fatalf("relay: %v, answered %q", err, out.String())
+			}
+		}},
+		{"http disconnect", func(t *testing.T, h *harness, running func()) {
+			url, tok := httpServer(t, h)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { _, _, err := mcpPost(ctx, url, tok, "", exec); done <- err }()
+			running()
+			cancel()
+			if err := recv(t, done); !errors.Is(err, context.Canceled) {
+				t.Fatalf("aborted POST: %v", err)
+			}
+		}},
+		{"http notifications/cancelled", func(t *testing.T, h *harness, running func()) {
+			url, tok := httpServer(t, h)
+			ctx := context.Background()
+			res, _, err := mcpPost(ctx, url, tok, "", `{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}`)
+			if err != nil {
+				t.Fatalf("initialize: %v", err)
+			}
+			sid := res.Header.Get("Mcp-Session-Id")
+			if sid == "" {
+				t.Fatal("initialize: no session")
+			}
+			done := make(chan string, 1)
+			go func() { _, body, _ := mcpPost(ctx, url, tok, sid, exec); done <- body }()
+			running()
+			if res, _, err := mcpPost(ctx, url, tok, sid, cancelled); err != nil || res.StatusCode != http.StatusAccepted {
+				t.Fatalf("cancel: %v %v", err, res)
+			}
+			if body := recv(t, done); !strings.Contains(body, `"text":"cancelled"`) || !strings.Contains(body, `"isError":true`) {
+				t.Fatalf("cancelled call answered: %s", body)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t)
+			var connects atomic.Int32
+			ended := make(chan error, 1)
+			ws := h.startNodeWith("node-c", func(c *node.Client) {
+				c.OnConnect = func(*node.Session) { connects.Add(1) }
+				inner := c.Handler
+				c.Handler = func(ctx context.Context, call *node.Call) (any, error) {
+					v, err := inner(ctx, call)
+					if call.Method == tools.Exec {
+						ended <- ctx.Err()
+					}
+					return v, err
+				}
+			})
+			ns, _ := h.p.Nodes(context.Background())
+			pending := h.p.PendingCalls(ns[0].ID)
+			var started time.Time // the child was forked before this
+			tc.cancel(t, h, func() {
+				waitFor(t, "the command to start", func() bool { return exists(filepath.Join(ws, "started")) })
+				started = time.Now()
+			})
+			if err := recv(t, ended); !errors.Is(err, context.Canceled) {
+				t.Fatalf("node call ended with %v, want cancelled", err)
+			}
+			waitFor(t, "no pending plane calls", func() bool { return pending() == 0 })
+			h.mustTool("fleet_job", map[string]any{"node": "node-c", "action": "list"}, "No jobs on node-c.")
+			if n := connects.Load(); n != 1 {
+				t.Fatalf("node connected %d times; the cancel must not drop the session", n)
+			}
+			time.Sleep(time.Until(started.Add(childDelay + 500*time.Millisecond)))
+			for _, f := range []string{"child", "marker"} {
+				if exists(filepath.Join(ws, f)) {
+					t.Fatalf("%s appeared: the command survived the cancel", f)
+				}
+			}
+		})
+	}
+}
+
+// mcpPost posts one JSON-RPC message to url with the bearer token and,
+// if set, the MCP session.
+func mcpPost(ctx context.Context, url, tok, sid, msg string) (*http.Response, string, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(msg))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer res.Body.Close()
+	b, err := io.ReadAll(res.Body)
+	return res, string(b), err
+}
+
 func shortSocket(t *testing.T) string {
 	// Unix socket paths are limited to about 100 bytes; t.TempDir is long
 	// on macOS.
@@ -408,5 +557,58 @@ func TestToolsListGolden(t *testing.T) {
 	}
 	if !bytes.Equal(got.Bytes(), want) {
 		t.Fatalf("tools/list differs from %s (rerun with -update if intended):\n%s", golden, got.String())
+	}
+}
+
+// fleet_exec_many writes one audit row per node, and a secret value is
+// redacted from the reply and from every row, the offline node's included.
+func TestExecManyAuditFanOut(t *testing.T) {
+	posixOnly(t)
+	h := newHarness(t)
+	h.startNode("node-a")
+	h.dev.set("ts-2")
+	_, off := h.pair() // paired, never connected
+	ctx := context.Background()
+	ns, _ := h.p.Nodes(ctx)
+	offHost := ""
+	for _, n := range ns {
+		if n.ID == off.NodeID && !n.Online {
+			offHost = n.Hostname
+		}
+	}
+	if offHost == "" {
+		t.Fatalf("no offline node with a hostname: %+v", ns)
+	}
+	const value = "hunter2-very-secret"
+	if err := h.p.SetSecret(ctx, "api", []byte(value), []string{"*"}); err != nil {
+		t.Fatal(err)
+	}
+	r := h.tool("fleet_exec_many", map[string]any{"nodes": []string{"all"},
+		"command": `echo "out ` + value + `"; echo "err ` + value + `" >&2`})
+	if r.isError || strings.Contains(r.text, value) ||
+		!strings.Contains(r.text, "2 node(s), 1 succeeded, 1 failed") ||
+		!strings.Contains(r.text, "out [redacted secret://api]") ||
+		!strings.Contains(r.text, "[stderr]\nerr [redacted secret://api]") ||
+		!strings.Contains(r.text, "=== node-a ===") ||
+		!strings.Contains(r.text, "=== "+offHost+" ===\nerror: offline\n") {
+		t.Fatalf("reply:\n%s", r.text)
+	}
+	entries, err := h.st.Audit(ctx, store.AuditQuery{Limit: 10})
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("audit %d entries (%v): %+v", len(entries), err, entries)
+	}
+	rows := map[string]store.AuditEntry{}
+	for _, e := range entries {
+		if e.Tool != "fleet.exec_many" || strings.Contains(e.Command+e.Error, value) ||
+			!strings.Contains(e.Command, "out [redacted secret://api]") {
+			t.Fatalf("row: %+v", e)
+		}
+		rows[e.NodeID] = e
+	}
+	if a := rows[mustNodeID(t, h, "node-a")]; a.Hostname != "node-a" || a.ExitCode == nil || *a.ExitCode != 0 || a.Error != "" {
+		t.Fatalf("online row: %+v", a)
+	}
+	if o := rows[off.NodeID]; o.Error != "offline" || o.ExitCode != nil || o.Hostname != offHost {
+		t.Fatalf("offline row: %+v", o)
 	}
 }

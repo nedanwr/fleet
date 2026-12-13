@@ -127,7 +127,6 @@ func (p *Plane) audited(name string, h handler) func(context.Context, json.RawMe
 				err = errors.New(clean)
 			}
 		}
-		a.Command = p.scrubString(ctx, a.Command)
 		switch {
 		case err != nil:
 			a.Error = firstLine(err.Error())
@@ -140,7 +139,7 @@ func (p *Plane) audited(name string, h handler) func(context.Context, json.RawMe
 		}
 		for _, e := range entries {
 			e.At, e.Via, e.Tool = start, a.Via, name
-			e.Command, e.Error = p.scrubString(ctx, e.Command), p.scrubString(ctx, e.Error)
+			e.Command, e.Error = auditCommand(p.scrubString(ctx, e.Command)), p.scrubString(ctx, e.Error)
 			if e.Duration == 0 {
 				e.Duration = a.Duration
 			}
@@ -521,8 +520,12 @@ func (p *Plane) toolSnapshot(ctx context.Context, a *audit, args json.RawMessage
 		return &mcp.Result{Text: w.String() + "could not run: " + res.Steps[0].Error, IsError: true}, nil
 	}
 	// The overview is meant to be read whole, so it gets a larger budget.
-	p.renderStreamLimit(ctx, &w, t.ID, "", out.get(proto.StepChannel(proto.ChannelStdout, 0)), true, 3*p.limit)
-	p.renderStreamLimit(ctx, &w, t.ID, "stderr", out.get(proto.StepChannel(proto.ChannelStderr, 0)), true, p.limit)
+	cut, step := execCut(&res), tools.StepResult{}
+	if len(res.Steps) > 0 {
+		step = res.Steps[0]
+	}
+	p.renderStreamLimit(ctx, &w, t.ID, "", out.get(proto.StepChannel(proto.ChannelStdout, 0)), true, 3*p.limit, cut, step.StdoutGap)
+	p.renderStreamLimit(ctx, &w, t.ID, "stderr", out.get(proto.StepChannel(proto.ChannelStderr, 0)), true, p.limit, cut, step.StderrGap)
 	return mcp.Text(w.String()), nil
 }
 
@@ -595,7 +598,7 @@ func (p *Plane) toolExec(ctx context.Context, a *audit, args json.RawMessage) (*
 	if err != nil {
 		return nil, err
 	}
-	a.Command, a.Elevated = auditCommand(req.summary()), req.Elevate
+	a.Command, a.Elevated = req.summary(), req.Elevate
 	out := streams{}
 	var res tools.ExecResult
 	if err := p.Call(ctx, t.ID, tools.Exec, req.request(), nil, out.add, &res); err != nil {
@@ -626,7 +629,7 @@ func (p *Plane) toolExecMany(ctx context.Context, a *audit, args json.RawMessage
 	if err != nil {
 		return nil, err
 	}
-	a.Command, a.Elevated = auditCommand(req.summary()), req.Elevate
+	a.Command, a.Elevated = req.summary(), req.Elevate
 	type outcome struct {
 		res *tools.ExecResult
 		out streams
@@ -662,7 +665,7 @@ func (p *Plane) toolExecMany(ctx context.Context, a *audit, args json.RawMessage
 		fmt.Fprintf(&w, "=== %s ===\n", t.Hostname)
 		if o.err != nil {
 			failed++
-			e.Error = firstLine(o.err.Error())
+			e.Error = firstLine(p.scrubString(ctx, o.err.Error()))
 			fmt.Fprintf(&w, "error: %v\n", o.err)
 		} else {
 			e.Elevated = e.Elevated || elevated(o.res)
@@ -779,7 +782,7 @@ func (p *Plane) toolJob(ctx context.Context, a *audit, args json.RawMessage) (*m
 				el = " · elevated"
 			}
 			fmt.Fprintf(&w, "%s  %s · %s · started %s ago%s\n  %s\n", j.ID, status, ms(j.DurationMS),
-				Ago(p.now().Sub(j.Started)), el, commandLine(j.Command))
+				Ago(p.now().Sub(j.Started)), el, p.commandLine(ctx, j.Command))
 		}
 		return mcp.Text(w.String()), nil
 	}
@@ -846,7 +849,7 @@ func (p *Plane) toolShell(ctx context.Context, a *audit, args json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
-	a.Command, a.Elevated = auditCommand(req.Command), req.Elevate
+	a.Command, a.Elevated = req.Command, req.Elevate
 	if req.Action != "" && req.Action != "run" {
 		a.Command = strings.TrimSpace(req.Action + " " + req.Session)
 	}
@@ -906,9 +909,16 @@ func (p *Plane) toolRead(ctx context.Context, a *audit, args json.RawMessage) (*
 		tools.ReadRequest{Path: req.Path, Offset: req.Offset, Length: req.Length}, nil, out.add, &res); err != nil {
 		return nil, callErr(t, err)
 	}
-	data := p.scrub(ctx, out.get(proto.ChannelData))
-	var w strings.Builder
 	end := res.Offset + res.Length
+	cut := 0 // a range may start or stop inside a value
+	if res.Offset > 0 {
+		cut |= cutStart
+	}
+	if end != res.Size { // a device, pipe, or a file that misreports its size (/proc)
+		cut |= cutEnd
+	}
+	data := p.scrubCut(ctx, out.get(proto.ChannelData), cut)
+	var w strings.Builder
 	switch {
 	case res.Size < 0:
 		fmt.Fprintf(&w, "%s (%s, %s bytes read)\n", res.Path, res.Mode, num(res.Length))

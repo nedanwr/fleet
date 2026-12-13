@@ -105,15 +105,6 @@ func (r *Runner) newStep(command, display string, elevate bool) *step {
 	return s
 }
 
-func scriptDisplay(script string) string {
-	n := strings.Count(strings.TrimRight(script, "\n"), "\n") + 1
-	first, _, _ := strings.Cut(strings.TrimSpace(script), "\n")
-	if len(first) > 80 {
-		first = first[:80] + "…"
-	}
-	return fmt.Sprintf("script (%d lines): %s", n, first)
-}
-
 // buildSteps validates an ExecRequest and turns it into steps.
 func (r *Runner) buildSteps(req tools.ExecRequest) ([]*step, error) {
 	set := 0
@@ -130,7 +121,7 @@ func (r *Runner) buildSteps(req tools.ExecRequest) ([]*step, error) {
 	case req.Command != "":
 		steps = append(steps, r.newStep(req.Command, req.Command, req.Elevate))
 	case req.Script != "":
-		steps = append(steps, r.newStep(req.Script, scriptDisplay(req.Script), req.Elevate))
+		steps = append(steps, r.newStep(req.Script, req.Script, req.Elevate))
 	default:
 		if len(req.Commands) > 100 {
 			return nil, badRequest("at most 100 commands per call")
@@ -440,14 +431,22 @@ func (r *Runner) result(ctx context.Context, call *node.Call, j *job, tail int) 
 		for _, o := range []struct {
 			ch  proto.Channel
 			buf *capBuf
-		}{{proto.ChannelStdout, s.stdout}, {proto.ChannelStderr, s.stderr}} {
+			gap *[]int
+		}{{proto.ChannelStdout, s.stdout, &res.Steps[i].StdoutGap}, {proto.ChannelStderr, s.stderr, &res.Steps[i].StderrGap}} {
 			if o.buf.Len() == 0 {
 				continue
 			}
-			data := o.buf.Bytes()
+			data, gap := o.buf.Bytes()
 			if tail > 0 {
-				data = lastLines(data, tail)
+				kept := lastLines(data, tail)
+				if cut := len(data) - len(kept); gap != nil && gap[1] > cut {
+					gap = []int{max(gap[0]-cut, 0), gap[1] - cut}
+				} else {
+					gap = nil // the lines sent are all after it
+				}
+				data = kept
 			}
+			*o.gap = gap
 			if err := call.Stream(ctx, proto.StepChannel(o.ch, i), data); err != nil {
 				return nil, err
 			}

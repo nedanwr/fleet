@@ -55,21 +55,23 @@ func (b *capBuf) Len() int64 {
 	return b.total
 }
 
-// Bytes returns the kept output, with a marker where bytes were dropped.
-func (b *capBuf) Bytes() []byte {
+// Bytes returns the kept output, with a marker where bytes were dropped, and
+// the marker's start and end (nil if nothing was dropped).
+func (b *capBuf) Bytes() (out []byte, gap []int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	tail := b.tail
 	if len(tail) > b.tailCap {
 		tail = tail[len(tail)-b.tailCap:]
 	}
-	out := make([]byte, 0, len(b.head)+len(tail)+64)
+	out = make([]byte, 0, len(b.head)+len(tail)+64)
 	out = append(out, b.head...)
 	if dropped := b.total - int64(len(b.head)) - int64(len(tail)); dropped > 0 {
 		out = fmt.Appendf(out, "\n[fleet: %d bytes omitted; the node keeps the first %d and last %d bytes of a stream]\n",
 			dropped, b.headCap, b.tailCap)
+		gap = []int{len(b.head), len(out)}
 	}
-	return append(out, tail...)
+	return append(out, tail...), gap
 }
 
 func lastLines(b []byte, n int) []byte {

@@ -41,14 +41,15 @@ func TestCapBuf(t *testing.T) {
 	if b.Len() != 120 {
 		t.Fatalf("len %d", b.Len())
 	}
-	got := string(b.Bytes())
-	if !strings.HasPrefix(got, "0123456789\n[fleet: 100 bytes omitted") || !strings.HasSuffix(got, "abcdefghij") {
-		t.Fatalf("got %q", got)
+	out, gap := b.Bytes()
+	if got := string(out); !strings.HasPrefix(got, "0123456789\n[fleet: 100 bytes omitted") || len(gap) != 2 ||
+		got[:gap[0]] != "0123456789" || got[gap[1]:] != "abcdefghij" {
+		t.Fatalf("got %q, gap %v", got, gap)
 	}
 	small := newCapBuf(10, 10)
 	small.Write([]byte("hello"))
-	if string(small.Bytes()) != "hello" {
-		t.Fatalf("small: %q", small.Bytes())
+	if out, gap := small.Bytes(); string(out) != "hello" || gap != nil {
+		t.Fatalf("small: %q %v", out, gap)
 	}
 }
 
@@ -165,8 +166,8 @@ func TestJobSteps(t *testing.T) {
 	if j.state != tools.JobDone {
 		t.Fatalf("state %s", j.state)
 	}
-	if !strings.HasSuffix(strings.TrimSpace(string(steps[1].stdout.Bytes())), "/a") {
-		t.Fatalf("cd did not carry over: %q", steps[1].stdout.Bytes())
+	if out, _ := steps[1].stdout.Bytes(); !strings.HasSuffix(strings.TrimSpace(string(out)), "/a") {
+		t.Fatalf("cd did not carry over: %q", out)
 	}
 	if steps[2].exit != 1 || !steps[3].skipped {
 		t.Fatalf("stop on error: exit %d skipped %v", steps[2].exit, steps[3].skipped)

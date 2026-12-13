@@ -144,7 +144,7 @@ func (p *Plane) toolSync(ctx context.Context, a *audit, args json.RawMessage) (*
 			e := a.AuditEntry
 			e.NodeID, e.Hostname, e.Identity, e.Duration = t.ID, t.Hostname, t.Profile.RunAs, o.dur
 			if o.failed {
-				e.Error = firstLine(strings.TrimPrefix(o.text, t.Hostname+": error: "))
+				e.Error = firstLine(p.scrubString(ctx, strings.TrimPrefix(o.text, t.Hostname+": error: ")))
 			}
 			a.extra = append(a.extra, e)
 		}

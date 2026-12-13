@@ -104,6 +104,10 @@ type StepResult struct {
 	Error       string `json:"error,omitempty"`        // could not run at all
 	StdoutBytes int64  `json:"stdout_bytes,omitempty"` // produced, including any the node dropped
 	StderrBytes int64  `json:"stderr_bytes,omitempty"`
+	// Where the node dropped the middle of a stream: the note it put there
+	// starts at [0] and ends at [1] in the bytes sent.
+	StdoutGap []int `json:"stdout_gap,omitempty"`
+	StderrGap []int `json:"stderr_gap,omitempty"`
 }
 
 // Failed reports whether the step ran and failed, or could not run.

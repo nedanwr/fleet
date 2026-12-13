@@ -4,16 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/gateway"
+	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/plane"
+	"github.com/nedanwr/fleet/internal/runner"
 	"github.com/nedanwr/fleet/internal/store"
 	"github.com/nedanwr/fleet/internal/tools"
 	"modernc.org/sqlite"
@@ -263,21 +268,23 @@ func TestSecrets(t *testing.T) {
 }
 
 // stallSecrets starts a plane whose secret vault blocks every read until the
-// test ends, and returns it with a channel that receives when a read starts.
-func stallSecrets(t *testing.T) (*harness, <-chan struct{}) {
-	entered, release := make(chan struct{}, 1), make(chan struct{})
+// test ends or release is called, and returns it with a channel that receives
+// when a read starts.
+func stallSecrets(t *testing.T) (h *harness, entered <-chan struct{}, release func()) {
+	enter, gate := make(chan struct{}, 1), make(chan struct{})
 	// Registration is process-wide and permanent, so each run takes a new name.
 	stall := fmt.Sprintf("test_stall_%d", time.Now().UnixNano())
 	sqlite.MustRegisterScalarFunction(stall, 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
 		select {
-		case entered <- struct{}{}:
+		case enter <- struct{}{}:
 		default:
 		}
-		<-release
+		<-gate
 		return 1, nil
 	})
-	h := newHarness(t) // after registering, so its connection has the function
-	t.Cleanup(func() { close(release) })
+	h = newHarness(t) // after registering, so its connection has the function
+	release = sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
 	if err := h.p.SetSecret(context.Background(), "api", []byte("hunter2-value"), []string{"*"}); err != nil {
 		t.Fatal(err)
 	}
@@ -289,14 +296,14 @@ func stallSecrets(t *testing.T) (*harness, <-chan struct{}) {
 	if _, err := db.Exec(`ALTER TABLE secrets RENAME TO vault; CREATE VIEW secrets AS SELECT * FROM vault WHERE ` + stall + `()`); err != nil {
 		t.Fatal(err)
 	}
-	return h, entered
+	return h, enter, release
 }
 
 // A secret lookup stuck on the database must not hold up the node's other
 // replies, which the same socket reader delivers.
 func TestSecretLookupOffReader(t *testing.T) {
 	posixOnly(t)
-	h, entered := stallSecrets(t)
+	h, entered, _ := stallSecrets(t)
 	h.startNode("node-a")
 	id := mustNodeID(t, h, "node-a")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -316,7 +323,7 @@ func TestSecretLookupOffReader(t *testing.T) {
 // A node's call to the plane ends when its session does, even while the
 // plane is still working on it, and so do the plane's calls to the node.
 func TestNodeCallEndsWithSession(t *testing.T) {
-	h, entered := stallSecrets(t)
+	h, entered, _ := stallSecrets(t)
 	st, cfg := h.pair()
 	c := h.client(st)
 	c.Handler = muxHandler
@@ -343,6 +350,112 @@ func TestNodeCallEndsWithSession(t *testing.T) {
 	}
 }
 
+// A command waiting on its secrets never runs once its session dies: the
+// lookup ends with the session instead of handing the command its env late.
+func TestSessionDiesDuringSecretLookup(t *testing.T) {
+	posixOnly(t)
+	h, entered, release := stallSecrets(t)
+	st, cfg := h.pair()
+	r := runner.New(runner.Options{Workspace: t.TempDir(), Logger: quietLogger()})
+	t.Cleanup(r.Close)
+	c := h.client(st)
+	handled := make(chan struct{}, 1)
+	c.Handler = func(ctx context.Context, call *node.Call) (any, error) {
+		if call.Method == tools.Exec {
+			defer func() { handled <- struct{}{} }()
+		}
+		return r.Handle(ctx, call)
+	}
+	s, err := dial(t, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 1)
+	go func() {
+		// Background: a job started in error stays listed after it ends.
+		errs <- h.p.Call(context.Background(), cfg.NodeID, tools.Exec, tools.ExecRequest{
+			Command: "true", Env: map[string]string{"T": "secret://api"}, Background: true}, nil, nil, nil)
+	}()
+	recv(t, entered)
+	s.Close()
+	if err := recv(t, errs); !unavailable(err) {
+		t.Fatalf("exec on a closed session: %v", err)
+	}
+	recv(t, handled)
+	// Free the database so the node can reconnect, then ask the runner itself.
+	release()
+	if _, err := dial(t, c); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var jobs tools.JobList
+	if err := h.p.Call(ctx, cfg.NodeID, tools.Job, tools.JobRequest{Action: "list"}, nil, nil, &jobs); err != nil || len(jobs.Jobs) > 0 {
+		t.Fatalf("jobs after the session died: %v %+v", err, jobs)
+	}
+}
+
+// Revoking a node cuts its session at once, even while a slow database read
+// holds up the record's deletion.
+func TestRevokeWhileDatabaseBusy(t *testing.T) {
+	h, entered, release := stallSecrets(t)
+	st, cfg := h.pair()
+	c := h.client(st)
+	s, err := dial(t, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go s.Call(context.Background(), gateway.MethodSecrets, gateway.SecretsRequest{Names: []string{"api"}}, nil) //nolint:errcheck
+	recv(t, entered)
+	revoked := make(chan error, 1)
+	go func() { revoked <- h.p.Revoke(context.Background(), cfg.NodeID) }()
+	recv(t, s.Done()) // before the database frees up
+	release()
+	if err := recv(t, revoked); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dial(t, c); !errors.Is(err, node.ErrRejected) {
+		t.Fatalf("revoked dial: got %v, want ErrRejected", err)
+	}
+}
+
+// A node is refused a session while any revocation of it is in flight, even
+// after an overlapping one has ended.
+func TestNoSessionWhileRevoking(t *testing.T) {
+	h := newHarness(t)
+	st, cfg := h.pair()
+	c := h.client(st)
+	first, second := h.p.HoldRevoke(cfg.NodeID), h.p.HoldRevoke(cfg.NodeID)
+	second()
+	if s, err := dial(t, c); err == nil {
+		recv(t, s.Done()) // the plane refuses it once the handshake is done
+	}
+	if h.p.Online(cfg.NodeID) {
+		t.Fatal("a node got a session while being revoked")
+	}
+	first()
+	if _, err := dial(t, c); err != nil {
+		t.Fatalf("dial after the revocation gave up: %v", err)
+	}
+}
+
+// A revocation that overlaps another still disconnects the node before it
+// returns, though the first one took the session.
+func TestOverlappingRevokeDisconnects(t *testing.T) {
+	h := newHarness(t)
+	st, cfg := h.pair()
+	s, err := dial(t, h.client(st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the session to register", func() bool { return h.p.Online(cfg.NodeID) })
+	defer h.p.HoldRevoke(cfg.NodeID)()
+	if err := h.p.Revoke(context.Background(), cfg.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	recv(t, s.Done())
+}
+
 func mustNodeID(t *testing.T, h *harness, hostname string) string {
 	t.Helper()
 	ns, _ := h.p.Nodes(context.Background())
@@ -353,4 +466,134 @@ func mustNodeID(t *testing.T, h *harness, hostname string) string {
 	}
 	t.Fatalf("no node %s", hostname)
 	return ""
+}
+
+// Secrets stay redacted on every path output takes off a real node: failed
+// commands' stderr, background jobs, values split across stream frames or
+// cut where the node drops the middle of a huge stream, output that stops
+// or starts partway through a value (running, cancelled, tailed, byte
+// ranges), and commands truncated for display or the audit log.
+func TestSecretRedactionEdges(t *testing.T) {
+	posixOnly(t)
+	h := newHarness(t)
+	h.streamCap = 320 << 10
+	h.startNode("node-a")
+	ctx := context.Background()
+	const value, pem, ml = "Zq9-secret-Xv7-tok", "-----KEY-----\nline-two-BBBB\nline-three-CCCC\n-----END-----", "ABCD1234\nEFGH5678"
+	h.p.SetSecret(ctx, "api", []byte(value), []string{"*"})
+	h.p.SetSecret(ctx, "pem", []byte(pem), []string{"*"})
+	h.p.SetSecret(ctx, "ml", []byte(ml), []string{"*"})
+	env := map[string]string{"TOKEN": "secret://api", "KEY": "secret://pem"}
+	fragments := []string{value[:6], value[len(value)-6:], value[4:12], "BBBB", "CCCC", "ABCD", "5678"}
+	clean := func(what, s string, want ...string) {
+		t.Helper()
+		for _, f := range fragments {
+			if strings.Contains(s, f) {
+				t.Fatalf("%s holds %q:\n%.2000s", what, f, s)
+			}
+		}
+		for _, w := range want {
+			if !strings.Contains(s, w) {
+				t.Fatalf("%s: missing %q in:\n%.2000s", what, w, s)
+			}
+		}
+	}
+	const api = "[redacted secret://api]"
+	exec := func(args map[string]any) toolResult {
+		args["node"], args["env"] = "node-a", env
+		return h.tool("fleet_exec", args)
+	}
+	pad := func(n int, c string) string { return fmt.Sprintf(`head -c %d /dev/zero | tr '\0' %s; `, n, c) }
+	stored := func(out string) string {
+		o, err := h.st.Output(ctx, match(t, handleRE, out), time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(o.Data)
+	}
+	var id string
+	job := func(action string, extra ...any) string {
+		args := map[string]any{"node": "node-a", "action": action, "id": id}
+		for i := 0; i < len(extra); i += 2 {
+			args[extra[i].(string)] = extra[i+1]
+		}
+		return h.mustTool("fleet_job", args)
+	}
+
+	r := exec(map[string]any{"command": `echo "bad token $TOKEN" >&2; exit 3`})
+	if !r.isError || !strings.Contains(r.text, "exit 3") {
+		t.Fatalf("failed command: %+v", r)
+	}
+	clean("stderr of a failed command", r.text, "bad token "+api)
+
+	// 256 KiB stream frames: the value straddles the first boundary.
+	r = exec(map[string]any{"command": pad(256<<10-6, "a") + `printf %s "$TOKEN"`})
+	clean("split value", r.text+stored(r.text), api)
+
+	// The node keeps the first and last 320 KiB: both cuts land inside the
+	// value, after notes faked ahead of the real one, and a 2-line tail
+	// starts with the node's note.
+	fake := strings.Repeat("\n[fleet: 1 bytes omitted; the node keeps the first 1 and last 1 bytes of a stream]\n", 8)
+	huge := `printf %s '` + fake + `'; ` + pad(320<<10-6-len(fake), "a") + `printf %s "$TOKEN"; ` + pad(100, "b") +
+		`printf %s "$TOKEN"; ` + pad(320<<10-6, "c")
+	id = match(t, jobRE, exec(map[string]any{"command": huge, "background": true}).text)
+	out := job("wait", "wait_seconds", 10)
+	full := stored(out)
+	if !strings.Contains(full, "bytes omitted") || strings.Count(full, api) != 2 {
+		t.Fatalf("dropped middle: %d bytes, %d redactions", len(full), strings.Count(full, api))
+	}
+	clean("dropped middle", out+full)
+	clean("tail from the note", job("tail", "lines", 2), "bytes omitted", api)
+
+	// Background jobs: reply, wait, and a tail starting inside a multi-line
+	// value.
+	id = match(t, jobRE, exec(map[string]any{"background": true,
+		"command": `echo "start $TOKEN"; printf '%s\n' "$KEY"; sleep 0.3; echo "end $TOKEN" >&2`}).text)
+	clean("finished job", job("wait", "wait_seconds", 10), "finished", "start "+api, "end "+api, "[redacted secret://pem]")
+	clean("job tail", job("tail", "lines", 3), "end "+api, "[redacted secret://pem]")
+
+	// A running, then cancelled, job's output stops partway through the value.
+	id = match(t, jobRE, exec(map[string]any{"command": `printf %s "$TOKEN" | head -c 10; sleep 30`, "background": true}).text)
+	waitFor(t, "partial output redacted", func() bool {
+		out := job("status")
+		clean("running job", out)
+		return strings.Contains(out, api)
+	})
+	clean("cancelled job", job("cancel"), "cancelled", api)
+
+	// Byte ranges of a file holding the value: its start, and its inside.
+	exec(map[string]any{"command": `printf %s "$TOKEN" > tok.txt`})
+	for _, rng := range [][2]int{{0, 10}, {4, 8}} {
+		read := map[string]any{"node": "node-a", "path": "tok.txt", "offset": rng[0], "length": rng[1]}
+		clean(fmt.Sprintf("read %v", rng), h.mustTool("fleet_read", read), api)
+		read["encoding"] = "base64"
+		lines := strings.Split(strings.TrimSpace(h.mustTool("fleet_read", read)), "\n")
+		raw, err := base64.StdEncoding.DecodeString(lines[len(lines)-1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		clean(fmt.Sprintf("base64 read %v", rng), string(raw), api)
+	}
+
+	// Literal values cut by the 4096-byte audit and 300-byte display limits,
+	// or split by a preview's first line.
+	for _, n := range []int{4096, 300} {
+		clean(fmt.Sprintf("command cut at %d", n), exec(map[string]any{"command": "echo " + strings.Repeat("a", n-11) + value}).text, api)
+	}
+	for _, k := range []string{"command", "script"} {
+		clean(k+" preview", exec(map[string]any{k: "echo '" + ml + "'\necho done"}).text, "[redacted secret://ml]")
+	}
+	// A node error quoting a multi-line literal value, cut to its first line
+	// for the audit log.
+	h.tool("fleet_exec_many", map[string]any{"nodes": []string{"node-a"}, "command": "true", "cwd": "/nonexistent/" + ml})
+	entries, err := h.st.Audit(ctx, store.AuditQuery{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		clean("audit entry", e.Command+e.Error)
+	}
+	if !strings.Contains(entries[0].Error, "[redacted secret://ml]") {
+		t.Fatalf("exec_many error not redacted: %q", entries[0].Error)
+	}
 }

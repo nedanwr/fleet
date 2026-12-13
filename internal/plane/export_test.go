@@ -19,3 +19,10 @@ func (p *Plane) MarkClosing(nodeID string) {
 	s.closed = true
 	s.mu.Unlock()
 }
+
+// HoldRevoke starts a revocation of nodeID, without deleting it, until the
+// returned func is called.
+func (p *Plane) HoldRevoke(nodeID string) func() {
+	_, done := p.beginRevoke(nodeID)
+	return done
+}
