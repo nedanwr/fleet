@@ -19,6 +19,7 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 - Windows: the plane's install script no longer fails for an account that has no user `Path`, over a running plane with `FLEET_NO_SERVICE=1`, or in a folder with `[` or `]` in its name.
 - Windows: `fleet node approvals` shows the PowerShell script the agent asked to run, not an encoded blob.
 - The audit log records node updates and elevation changes made from the command line as `cli`, not `dashboard`.
+- `fleet plane service status` no longer shows an old Tailscale login link when the plane service is not running.
 
 ## v0.1.0-beta.3 (2026-12-14)
 
