@@ -2,20 +2,45 @@
 
 Notable changes in each release. Versions follow [semantic versioning](https://semver.org); before 1.0, minor releases may change commands and behaviour. Release binaries are on the [releases page](https://github.com/nedanwr/fleet/releases).
 
-## Unreleased
+## v0.1.0-beta.3 (2026-12-14)
 
 ### Upgrading from beta.2
 
 - Run `fleet plane update` (or use the dashboard's Plane page), then `fleet node update --all`.
+- Windows nodes: the node now refuses a state folder (`C:\ProgramData\fleet-node`) that is a link, has an unexpected owner or is open to other users. A folder a beta.2 install created is accepted. If the service or `fleet-node install` refuses yours, run the install again as the administrator who installed it to keep the pairing, or delete the folder and install again.
+
+### Security
+
+- `fleet_sync` refuses a node's request for a path that is not in the source manifest. Before, a compromised node could ask for any file the plane's user can read.
+- Windows: a standard user who created the node's state folder before the install could control the node's settings. The folder is now created owned by Administrators and locked to SYSTEM and Administrators, and an existing one is refused unless it already is.
+- Windows: an elevated command that times out or is cancelled has its child processes killed too. Before, they kept running as SYSTEM.
+- `fleet node approvals` shows the names of the environment variables a waiting command sets, and quotes its text so control characters can't hide part of it.
 
 ### Fixed
 
-- `fleet_sync` refuses a node's request for a path that is not in the source manifest. Before, a compromised node could ask for any file the plane's user can read.
+- Revoking a node no longer refuses another node that is registering at that moment.
+- Windows on ARM64: the install scripts and the dashboard's push install pick the arm64 binary from an x64 PowerShell too.
+- Windows: the install scripts no longer stop at the first progress line when PowerShell's error stream is redirected.
+- An elevated command that timed out is reported as timed out, not as "did not run".
+- A `fleet_snapshot` that times out returns an error with the output so far, instead of a result that looks complete.
+- `fleet node status` as a non-admin points at the service's pairing instead of saying the node is not paired.
+- `fleet node approvals deny` says "denied".
+- The node logs elevated commands that were cancelled.
+- `fleet plane update` from the CLI is recorded in the audit log, as updates from the dashboard are.
+- A node refuses a result over 16 MiB before sending it. Before, the plane refused it but the node still streamed all of it. Nodes older than this release still do.
 
 ### Changed
 
 - FLEET_SETUP.md installs the plane with the install script, and says what secret redaction does and doesn't guard against.
 - Release notes on GitHub include the release's section of this file.
+
+### Known issues
+
+- If a `fleet-node` you placed beside the plane fails to update with it, the update prints a note and leaves the old one in place. Run `fleet plane update` again: it reports the plane as current and retries the node binary. The dashboard can't retry it. The install scripts don't put a `fleet-node` there.
+- `fleet plane update` from the CLI is in the audit log only when a plane is running, and not for the update from beta.2 to this release.
+- A node's elevation setting defaults to `always`: the plane can run commands as root or SYSTEM there, and install node builds without a release signature.
+- The dashboard has no sign-in and is reachable on localhost only.
+- Windows plane install and self-update are untested, and the Windows fixes above were checked in CI only, not yet on a Windows machine.
 
 ## v0.1.0-beta.2 (2026-12-13)
 
