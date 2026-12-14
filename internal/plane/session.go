@@ -265,8 +265,8 @@ func (s *session) call(ctx context.Context, method string, params any, input io.
 			if stream != nil {
 				stream(f.Channel, f.Payload)
 			}
-		} else if big = append(big, f.Payload...); len(big) > maxResult {
-			return proto.Errorf(proto.CodeInternal, "node result exceeds %d bytes", maxResult)
+		} else if big = append(big, f.Payload...); len(big) > proto.MaxResult {
+			return proto.Errorf(proto.CodeInternal, "node result exceeds %d bytes", proto.MaxResult)
 		}
 		return nil
 	})
@@ -287,9 +287,6 @@ func (s *session) call(ctx context.Context, method string, params any, input io.
 	}
 	return json.Unmarshal(body, result)
 }
-
-// maxResult bounds a JSON result sent on proto.ChannelResult.
-const maxResult = 16 << 20
 
 // sendInput streams r to the node until ctx ends. ctx is checked between
 // reads and writes only: cancelling a write midway would close the connection.

@@ -99,6 +99,9 @@ func StepChannel(ch Channel, i int) Channel { return Channel(fmt.Sprintf("%s.%d"
 // results go on ChannelResult.
 const MaxBody = MaxHeaderSize - 1024
 
+// MaxResult bounds a JSON result sent on ChannelResult.
+const MaxResult = 16 << 20
+
 // Header is the JSON part of a frame. Field names are kept short because
 // stream frames are frequent.
 type Header struct {
