@@ -12,13 +12,27 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/nedanwr/fleet/internal/fleetcmd"
+	"github.com/nedanwr/fleet/internal/release"
 )
 
-// TestMain lets the test binary stand in for the tailscale CLI.
+// TestMain lets the test binary stand in for the tailscale CLI, or for a
+// Fleet binary whose 'plane' command prints Self, after updating itself
+// from the file named by a further argument.
 func TestMain(m *testing.M) {
 	if os.Getenv("FAKE_TAILSCALE") == "1" {
 		fakeTailscale(os.Args[1:])
 		return
+	}
+	if os.Getenv("PRINT_SELF") == "1" {
+		os.Exit(fleetcmd.Main(fleetcmd.Plane, os.Args[1:], func(args []string) int {
+			if exe, _ := Self(); len(args) > 0 {
+				Binary(args[0], exe) //nolint:errcheck // shows in what Self prints
+			}
+			fmt.Print(Self())
+			return 0
+		}))
 	}
 	os.Exit(m.Run())
 }
@@ -163,6 +177,38 @@ func TestBinary(t *testing.T) {
 	if _, err := os.Stat(dst + ".new"); !os.IsNotExist(err) {
 		t.Error("temporary file left behind")
 	}
+}
+
+// A hard link named fleet, which install.ps1 makes where it cannot make a
+// symlink, is the binary for Self (what the service runs and an update
+// replaces); once an update replaced the binary, it runs the new one.
+func TestHardLinkedFleet(t *testing.T) {
+	dir := t.TempDir()
+	plane := filepath.Join(dir, release.Exe("fleet-plane", runtime.GOOS))
+	fleet := filepath.Join(dir, release.Exe("fleet", runtime.GOOS))
+	self, _ := os.Executable()
+	if _, err := Binary(self, plane); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(plane, fleet); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := filepath.EvalSymlinks(plane)
+	check := func(when string, update ...string) {
+		cmd := exec.Command(fleet, append([]string{"plane"}, update...)...)
+		cmd.Env = append(os.Environ(), "PRINT_SELF=1")
+		if out, err := cmd.Output(); err != nil || string(out) != want+"<nil>" {
+			t.Fatalf("Self through %s, %s = %q, %v; want %s", fleet, when, out, err, want)
+		}
+	}
+	// The update makes fleet-plane a new file; fleet stays the old one. Its
+	// Self must not become fleet in that process, nor, with the hand-off to
+	// fleet-plane, in a later one.
+	check("installed, then updating", self)
+	if same(fleet, plane) {
+		t.Fatal("the update did not replace fleet-plane")
+	}
+	check("updated")
 }
 
 // The Windows path: the running binary is renamed aside, not replaced, and

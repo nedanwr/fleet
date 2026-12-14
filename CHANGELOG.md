@@ -8,6 +8,11 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 
 - The plane refuses to run commands (`fleet_exec`, `fleet_exec_many`, `fleet_job`, `fleet_shell`, `fleet_snapshot`) on a node older than v0.1.0-beta.2, which could show part of a secret where it cuts output. Update it with `fleet node update <node>`; updating, the file tools and lists still work there, and a running job can still be cancelled.
 
+### Fixed
+
+- Windows: the `fleet` command no longer keeps running the old plane after an update, and `fleet plane service install` typed through it registers `fleet-plane.exe`. If you installed beta.2 or beta.3 from a PowerShell that was not elevated, delete `%LOCALAPPDATA%\Programs\Fleet\fleet.exe` and run the install script again once; updating alone does not repair it.
+- Windows: Ctrl+C no longer ends `fleet` before the command it forwarded to has finished.
+
 ## v0.1.0-beta.3 (2026-12-14)
 
 ### Upgrading from beta.2

@@ -62,7 +62,8 @@ function Install-Fleet {
         $got = (Get-FileHash (Join-Path $tmp $asset) -Algorithm SHA256).Hash.ToLower()
         if ($want -ne $got) { throw "fleet install: checksum mismatch for $asset (want $want, got $got)" }
 
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        # A full path: the symlink's target below must not be relative.
+        $dir = (New-Item -ItemType Directory -Force -Path $dir).FullName
         $bin = Join-Path $dir 'fleet-plane.exe'
         # Windows will not replace a running binary: stop the plane's
         # service first, but only when it is started again below.
@@ -91,7 +92,7 @@ function Install-Fleet {
 
     $fleet = Join-Path $dir 'fleet.exe'
     if (-not (Test-Path $fleet)) {
-        try { New-Item -ItemType SymbolicLink -Path $fleet -Target 'fleet-plane.exe' -ErrorAction Stop | Out-Null }
+        try { New-Item -ItemType SymbolicLink -Path $fleet -Target $bin -ErrorAction Stop | Out-Null }
         catch { New-Item -ItemType HardLink -Path $fleet -Target $bin | Out-Null }
     }
 

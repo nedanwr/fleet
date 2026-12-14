@@ -53,6 +53,14 @@ func (r Role) Command() string { return "fleet " + string(r) }
 // Main runs a binary for role self. args are the arguments after the program
 // name; run handles the role's own commands and returns the exit code.
 func Main(self Role, args []string, run func(args []string) int) int {
+	if bin := replaced(self); bin != "" {
+		code, err := Exec(bin, args)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fleet: running %s: %v\n", bin, err)
+			return 1
+		}
+		return code
+	}
 	return main(self, invokedAsFleet(os.Args[0]), args, run, forward, os.Stdout, os.Stderr)
 }
 
@@ -237,6 +245,22 @@ func invokedAsFleet(arg0 string) bool {
 	// Either separator, so a Windows path parses the same everywhere.
 	name := strings.ToLower(arg0[strings.LastIndexAny(arg0, `/\`)+1:])
 	return strings.TrimSuffix(name, ".exe") == "fleet"
+}
+
+// replaced returns role's binary beside this executable when this one is
+// a copy or hard link named fleet that is no longer that binary (install.ps1
+// makes a hard link where it cannot make a symlink, and an update replaces
+// only the binary), so the new code runs; otherwise "". Only when run as
+// fleet, which the binary it hands off to is not: that ends any chain.
+func replaced(r Role) string {
+	self, _ := os.Executable()
+	self, _ = filepath.EvalSymlinks(self)
+	bin := filepath.Join(filepath.Dir(self), r.Binary())
+	fi, err := os.Stat(bin)
+	if err != nil || fi.IsDir() || !invokedAsFleet(os.Args[0]) || !invokedAsFleet(self) || sameFile(bin, self) {
+		return ""
+	}
+	return bin
 }
 
 // errNotInstalled is returned by find when the role's binary is missing.
