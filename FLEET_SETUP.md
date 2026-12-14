@@ -25,7 +25,7 @@ You need:
 
 ## 1. Install the plane
 
-Run the install script. It installs the newest full release that has a `fleet-plane` for this machine (a pre-release only while no full release exists, or with `FLEET_PRERELEASE=1`; a given one with `FLEET_VERSION=vX.Y.Z`), checks it against the release's `SHA256SUMS`, and puts `fleet-plane` and the `fleet` link in `~/.local/bin` (or `$FLEET_INSTALL_DIR`):
+Run the install script. It installs the newest full release that has a `fleet-plane` for this machine (a pre-release only while no full release exists, or with `FLEET_PRERELEASE=1`; a given one with `FLEET_VERSION=vX.Y.Z`), checks it against the release's `SHA256SUMS`, and puts `fleet-plane` and the `fleet` link in `~/.local/bin` on Linux and macOS, or `%LOCALAPPDATA%\Programs\Fleet` on Windows (or `$FLEET_INSTALL_DIR`):
 
 ```sh
 curl -fsSL https://fleet.nedanwr.dev/install | sh     # Linux, macOS
