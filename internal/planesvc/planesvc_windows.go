@@ -26,11 +26,12 @@ func taskMissing(out string) bool {
 		strings.Contains(out, windows.ERROR_PATH_NOT_FOUND.Error())
 }
 
-// TaskXML is the Scheduled Task for s, run as account. It starts at boot and
-// at the account's logon (a second start is ignored while one is running),
-// runs without a window or a stored password (S4U), never times out, and is
-// restarted if it fails. A task cannot redirect output, so the plane writes
-// its own log with --log-file.
+// TaskXML is the Scheduled Task for s, run as account. It starts at boot, at
+// the account's logon and every five minutes (a start is ignored while one
+// is running), so it comes back within minutes of exiting or being killed,
+// which RestartOnFailure does not cover. It runs at normal priority without
+// a window or a stored password (S4U) and never times out. A task cannot
+// redirect output, so the plane writes its own log with --log-file.
 func TaskXML(s Spec, account string) string {
 	args := make([]string, 0, len(s.Args)+2)
 	for _, a := range append(s.Args, "--log-file", s.Log) {
@@ -44,6 +45,10 @@ func TaskXML(s Spec, account string) string {
   <Triggers>
     <BootTrigger><Enabled>true</Enabled></BootTrigger>
     <LogonTrigger><Enabled>true</Enabled><UserId>%[1]s</UserId></LogonTrigger>
+    <TimeTrigger>
+      <StartBoundary>2000-01-01T00:00:00</StartBoundary>
+      <Repetition><Interval>PT5M</Interval></Repetition>
+    </TimeTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
@@ -58,6 +63,7 @@ func TaskXML(s Spec, account string) string {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
     <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
     <Enabled>true</Enabled>
   </Settings>
@@ -102,6 +108,8 @@ func install(s Spec) ([]string, error) {
 	if _, err := run("schtasks", "/Create", "/TN", tn, "/XML", f.Name(), "/F"); err != nil {
 		return nil, fmt.Errorf("%w\n(a task that runs without a stored password needs an elevated PowerShell to register; run this again as administrator)", err)
 	}
+	// The time trigger may have started the old task since /End.
+	run("schtasks", "/End", "/TN", tn) //nolint:errcheck // may not be running
 	if _, err := run("schtasks", "/Run", "/TN", tn); err != nil {
 		return nil, err
 	}
@@ -118,6 +126,11 @@ func uninstall(s Spec) error {
 		if taskMissing(out) {
 			return nil // not installed
 		}
+		return err
+	}
+	// Disabled first: the time trigger must not start it between /End and
+	// /Delete, which leaves a running instance alone.
+	if _, err := run("schtasks", "/Change", "/TN", tn, "/DISABLE"); err != nil {
 		return err
 	}
 	run("schtasks", "/End", "/TN", tn) //nolint:errcheck // may not be running
@@ -152,6 +165,11 @@ func query(s Spec) (Status, error) {
 // an instance running.
 const schedTaskRunning = "267009" // 0x41301
 
+// schedTaskRefused replaces it when the five-minute trigger fires while
+// that instance runs: the start was refused (IgnoreNew). The instance's
+// exit code replaces either.
+const schedTaskRefused = "-2147020576" // 0x800710E0
+
 // parseQuery reads the task's state from 'schtasks /Query /FO CSV /NH /V'.
 // The Status column is localized, so it is only shown; whether the task is
 // running comes from the numeric Last Result. The verbose output has a row
@@ -163,5 +181,6 @@ func parseQuery(out string) (running bool, detail string) {
 	if err != nil || len(rec) < 7 {
 		return false, ""
 	}
-	return strings.TrimSpace(rec[6]) == schedTaskRunning, strings.ToLower(rec[3])
+	res := strings.TrimSpace(rec[6])
+	return res == schedTaskRunning || res == schedTaskRefused, strings.ToLower(rec[3])
 }
