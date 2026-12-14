@@ -341,7 +341,8 @@ func TestElevate(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			if len(pending) != 1 || pending[0].Reason != "install package" {
+			if len(pending) != 1 || pending[0].Reason != "install package" ||
+				strings.Join(pending[0].EnvNames, ",") != helperEnv+",HELPER_OUT" || strings.Contains(fmt.Sprint(pending[0]), "ran") {
 				t.Fatalf("pending = %+v", pending)
 			}
 			lvl.Store(int32(levelAdmin))
@@ -416,7 +417,7 @@ func TestSupervisedWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := node.State{Dir: t.TempDir()}
+	st := node.State{Dir: filepath.Join(t.TempDir(), "state")} // Pair refuses an existing one on Windows
 	cfg, err := node.Pair(context.Background(), st, url, tok, nil)
 	if err != nil {
 		t.Fatal(err)

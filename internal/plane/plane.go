@@ -518,24 +518,28 @@ func (p *Plane) beginRevoke(nodeID string) (*session, func()) {
 
 // register makes s the node's live session, replacing any older one. It
 // re-checks the store so a node revoked mid-handshake cannot slip in, without
-// holding the lock across that read: a revocation started meanwhile refuses
-// the session too, and the node retries.
+// holding the lock across that read: a revocation started meanwhile makes it
+// read again.
 func (p *Plane) register(s *session) error {
+	var err error
 	p.mu.Lock()
-	revokes, revoking := p.revokes, p.revoking[s.nodeID] != nil
-	p.mu.Unlock()
-	if revoking {
-		return errors.New("node being revoked")
+	for {
+		revokes, revoking := p.revokes, p.revoking[s.nodeID] != nil
+		p.mu.Unlock()
+		if revoking {
+			return errors.New("node being revoked")
+		}
+		_, err = p.store.Node(context.Background(), s.nodeID)
+		p.mu.Lock()
+		if p.revokes == revokes || p.closed {
+			break
+		}
 	}
-	_, err := p.store.Node(context.Background(), s.nodeID)
-	p.mu.Lock()
 	switch {
 	case p.closed:
 		err = errors.New("plane shutting down")
 	case err != nil:
 		err = fmt.Errorf("node gone: %w", err)
-	case p.revokes != revokes:
-		err = errors.New("node being revoked")
 	}
 	if err != nil {
 		p.mu.Unlock()

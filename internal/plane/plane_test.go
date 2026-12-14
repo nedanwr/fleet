@@ -140,7 +140,7 @@ func (h *harness) token() string {
 // pair pairs a fresh node state directory from the current device.
 func (h *harness) pair() (node.State, *node.Config) {
 	h.t.Helper()
-	st := node.State{Dir: h.t.TempDir()}
+	st := newState(h.t)
 	cfg, err := node.Pair(context.Background(), st, h.url(), h.token(), nil)
 	if err != nil {
 		h.t.Fatal(err)
@@ -150,6 +150,12 @@ func (h *harness) pair() (node.State, *node.Config) {
 
 func (h *harness) client(st node.State) *node.Client {
 	return &node.Client{State: st, Logger: quietLogger(), MinBackoff: 20 * time.Millisecond, MaxBackoff: 200 * time.Millisecond}
+}
+
+// newState is a node state directory that does not exist yet: elevated on
+// Windows, Pair refuses an existing one that it did not create.
+func newState(t *testing.T) node.State {
+	return node.State{Dir: filepath.Join(t.TempDir(), "state")}
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -224,24 +230,24 @@ func TestPairSurviveRestartRevoke(t *testing.T) {
 func TestJoinTokenSingleUse(t *testing.T) {
 	h := newHarness(t)
 	tok := h.token()
-	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), tok, nil); err != nil {
+	if _, err := node.Pair(context.Background(), newState(t), h.url(), tok, nil); err != nil {
 		t.Fatal(err)
 	}
 	h.dev.set("ts-2")
-	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), tok, nil); err == nil {
+	if _, err := node.Pair(context.Background(), newState(t), h.url(), tok, nil); err == nil {
 		t.Fatal("token accepted twice")
 	}
-	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), "fleet_jt_bogus", nil); err == nil {
+	if _, err := node.Pair(context.Background(), newState(t), h.url(), "fleet_jt_bogus", nil); err == nil {
 		t.Fatal("bogus token accepted")
 	}
 	// Same device cannot pair twice, even with a fresh token.
 	h.dev.set("ts-1")
-	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), h.token(), nil); err == nil {
+	if _, err := node.Pair(context.Background(), newState(t), h.url(), h.token(), nil); err == nil {
 		t.Fatal("device paired twice")
 	}
 	// Off-tailnet callers are refused outright.
 	h.dev.set("")
-	if _, err := node.Pair(context.Background(), node.State{Dir: t.TempDir()}, h.url(), h.token(), nil); err == nil {
+	if _, err := node.Pair(context.Background(), newState(t), h.url(), h.token(), nil); err == nil {
 		t.Fatal("off-tailnet pairing accepted")
 	}
 }
@@ -261,10 +267,10 @@ func TestJoinTokenRace(t *testing.T) {
 	errs := make([]error, n)
 	var wg sync.WaitGroup
 	for i := range n {
-		dir := t.TempDir()
+		st := newState(t)
 		wg.Go(func() {
 			<-start
-			cfgs[i], errs[i] = node.Pair(ctx, node.State{Dir: dir}, h.url(), tok, nil)
+			cfgs[i], errs[i] = node.Pair(ctx, st, h.url(), tok, nil)
 		})
 	}
 	close(start)
@@ -290,7 +296,7 @@ func TestJoinTokenRace(t *testing.T) {
 
 	// A different device cannot reuse the spent token either.
 	h.dev.set("ts-2")
-	if _, err := node.Pair(ctx, node.State{Dir: t.TempDir()}, h.url(), tok, nil); err == nil || !strings.Contains(err.Error(), "join token is invalid") {
+	if _, err := node.Pair(ctx, newState(t), h.url(), tok, nil); err == nil || !strings.Contains(err.Error(), "join token is invalid") {
 		t.Fatalf("reuse after race: %v, want token refusal", err)
 	}
 }
@@ -556,7 +562,7 @@ func TestAdminSocket(t *testing.T) {
 	if time.Until(tok.ExpiresAt) > 5*time.Minute {
 		t.Fatalf("ttl ignored: %v", tok.ExpiresAt)
 	}
-	cfg, err := node.Pair(ctx, node.State{Dir: t.TempDir()}, h.url(), tok.Token, nil)
+	cfg, err := node.Pair(ctx, newState(t), h.url(), tok.Token, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -239,7 +239,12 @@ func stepStatus(s tools.StepResult) string {
 	case s.Error != "":
 		parts = append(parts, "did not run: "+s.Error)
 	case s.TimedOut:
-		parts = append(parts, fmt.Sprintf("timed out after %s (killed)", ms(s.DurationMS)))
+		st := "timed out after " + ms(s.DurationMS)
+		if !s.Elevated {
+			// The supervisor kills an elevated command; that isn't confirmed here.
+			st += " (killed)"
+		}
+		parts = append(parts, st)
 	default:
 		parts = append(parts, fmt.Sprintf("exit %d", s.ExitCode), ms(s.DurationMS))
 	}

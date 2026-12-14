@@ -429,8 +429,8 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw "Run this in an elevated PowerShell (right-click, Run as administrator)."
 }
-$arch = $env:PROCESSOR_ARCHITECTURE
-if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
+# The machine's architecture: an x64 PowerShell on ARM64 reports AMD64 in $env.
+$arch = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
 switch ($arch) {
   'AMD64' { $arch = 'amd64' }
   'ARM64' { $arch = 'arm64' }
@@ -449,6 +449,9 @@ if ($AllowRoot) { $argv += '--allow-root' }
 if ($Elevation) { $argv += @('--elevation', $Elevation) }
 if ($Yes) { $argv += '--yes' }
 try {
+  # fleet-node writes progress to stderr, which Windows PowerShell 5.1 turns
+  # into a terminating error under 'Stop' when output is redirected.
+  $ErrorActionPreference = 'Continue'
   & $tmp @argv
   if ($LASTEXITCODE -ne 0) { throw "fleet-node install failed (exit code $LASTEXITCODE)" }
 } finally {

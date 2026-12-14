@@ -173,7 +173,11 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.
 	}
 	var need int64
 	for _, rel := range plan.Need {
-		need += sizes[rel]
+		size, ok := sizes[rel]
+		if !ok {
+			return "", fmt.Errorf("%s: asked for %q, which is not in the source manifest", t.Hostname, rel)
+		}
+		need += size
 	}
 
 	var w strings.Builder

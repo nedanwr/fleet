@@ -211,7 +211,8 @@ func waitDone(t *testing.T, wg *sync.WaitGroup) {
 }
 
 // A result too big for one frame arrives whole and in order; one over the
-// plane's cap fails cleanly and leaves the session serving calls.
+// cap fails on the node, before it streams anything, and leaves the session
+// serving calls.
 func TestBigResult(t *testing.T) {
 	h := newHarness(t)
 	id, sessions := h.runNode(nil)
@@ -232,7 +233,7 @@ func TestBigResult(t *testing.T) {
 	}
 	// ~20 MB of JSON, past the 16 MiB cap.
 	err := h.p.Call(ctx, id, "big", map[string]int{"n": 2_500_000}, nil, nil, &seq)
-	if pe := (*proto.Error)(nil); !errors.As(err, &pe) || pe.Code != proto.CodeInternal || !strings.Contains(pe.Message, "exceeds") {
+	if pe := (*proto.Error)(nil); !errors.As(err, &pe) || pe.Code != proto.CodeInternal || !strings.HasPrefix(pe.Message, "result of ") {
 		t.Fatalf("result over the cap: %v", err)
 	}
 	if n := pending(); n != 0 {

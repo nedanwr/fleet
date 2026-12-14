@@ -183,8 +183,16 @@ func TestUpdatePlaneFromDashboard(t *testing.T) {
 		t.Errorf("restarted %d times", restarted.Load())
 	}
 	entries, _ := st.Audit(context.Background(), store.AuditQuery{})
-	if len(entries) == 0 || entries[0].Tool != "plane.update" || !strings.Contains(entries[0].Command, "v0.1.0 -> v0.2.0") {
+	if len(entries) == 0 || entries[0].Tool != "plane.update" || entries[0].Via != "dashboard" ||
+		!strings.Contains(entries[0].Command, "v0.1.0 -> v0.2.0") {
 		t.Errorf("audit: %+v", entries)
+	}
+	// 'fleet plane update' reports its own update.
+	if code, _ := post("/admin/plane/update/audit", `{"update":"v0.2.0 -> v0.3.0","error":"boom","duration_ms":5}`); code != http.StatusNoContent {
+		t.Errorf("cli audit: %d", code)
+	}
+	if e, _ := st.Audit(context.Background(), store.AuditQuery{}); e[0].Via != "cli" || e[0].Command != "update plane v0.2.0 -> v0.3.0" || e[0].Error != "boom" {
+		t.Errorf("cli audit: %+v", e[0])
 	}
 	// Until it restarts, a second update is refused.
 	if code, _ := post("/admin/plane/update", ""); code != http.StatusServiceUnavailable {

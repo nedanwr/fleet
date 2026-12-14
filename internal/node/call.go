@@ -130,7 +130,9 @@ func (s *Session) serveCall(ctx context.Context, f *proto.Frame) {
 		delete(s.inbound, f.ID)
 		s.mu.Unlock()
 		reply := proto.Reply(f.ID, res, err)
-		if len(reply.Body) > proto.MaxBody {
+		if len(reply.Body) > proto.MaxResult {
+			reply = proto.Fail(f.ID, proto.Errorf(proto.CodeInternal, "result of %d bytes exceeds %d", len(reply.Body), proto.MaxResult))
+		} else if len(reply.Body) > proto.MaxBody {
 			if call.Stream(context.Background(), proto.ChannelResult, reply.Body) != nil {
 				return
 			}

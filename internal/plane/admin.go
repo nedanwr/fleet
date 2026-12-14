@@ -99,6 +99,27 @@ func (p *Plane) AdminHandler() http.Handler {
 			p.RestartPlane() //nolint:errcheck // UpdatePlane checked it can
 		}
 	})
+	// 'fleet plane update' replaces the binary itself and reports it here.
+	mux.HandleFunc("POST /admin/plane/update/audit", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Update     string `json:"update"`
+			Error      string `json:"error"`
+			DurationMS int64  `json:"duration_ms"`
+		}
+		if !decodeBody(w, r, 4096, &req) {
+			return
+		}
+		if req.Update == "" || req.DurationMS < 0 || req.DurationMS > 86_400_000 {
+			httpError(w, http.StatusBadRequest, "bad request body")
+			return
+		}
+		start := p.now().Add(-time.Duration(req.DurationMS) * time.Millisecond)
+		if err := p.auditPlaneUpdate(r.Context(), "cli", start, req.Update, req.Error); err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /admin/plane/restart", func(w http.ResponseWriter, r *http.Request) {
 		if err := p.RestartPlane(); err != nil {
 			httpError(w, protoStatus(err), protoMessage(err))
@@ -504,6 +525,13 @@ func (c *AdminClient) UpdateNode(ctx context.Context, node string) (gateway.Upda
 
 func (c *AdminClient) Plane(ctx context.Context) (PlaneInfo, error) {
 	return call[PlaneInfo](c, ctx, http.MethodGet, "/admin/plane", nil)
+}
+
+// AuditPlaneUpdate records in the plane's audit log an update of its
+// binary, "<from> -> <to>", that took d and failed with errMsg if set.
+func (c *AdminClient) AuditPlaneUpdate(ctx context.Context, update, errMsg string, d time.Duration) error {
+	return c.do(ctx, http.MethodPost, "/admin/plane/update/audit",
+		map[string]any{"update": update, "error": errMsg, "duration_ms": d.Milliseconds()}, nil)
 }
 
 // RestartPlane asks the plane to restart on its binary.

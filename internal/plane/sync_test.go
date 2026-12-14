@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,6 +142,38 @@ func TestSyncSeveralNodes(t *testing.T) {
 	src := t.TempDir()
 	writeFile(t, src, "f.txt", "x")
 	h.mustTool("fleet_sync", map[string]any{"source": src, "nodes": []string{"all"}}, "node-a: synced", "node-b: synced")
+}
+
+// A node that asks for a path the manifest does not list gets nothing.
+func TestSyncRefusesUnlistedNeed(t *testing.T) {
+	h := newHarness(t)
+	var extra atomic.Pointer[string]
+	var applied atomic.Bool
+	h.startNodeWith("node-a", func(c *node.Client) {
+		inner := c.Handler
+		c.Handler = func(ctx context.Context, call *node.Call) (any, error) {
+			var req tools.SyncRequest
+			if call.Method == tools.Sync && call.Decode(&req) == nil && req.Action == tools.SyncApply {
+				applied.Store(true)
+			}
+			v, err := inner(ctx, call)
+			if plan, ok := v.(*tools.SyncPlanResult); ok {
+				plan.Need = append(plan.Need, *extra.Load())
+			}
+			return v, err
+		}
+	})
+	dir := t.TempDir()
+	writeFile(t, dir, "secret.txt", "outside")
+	src := filepath.Join(dir, "a", "proj")
+	writeFile(t, src, ".gitignore", ".env\n")
+	writeFile(t, src, ".env", "TOKEN=x")
+	for _, rel := range []string{"../../secret.txt", ".env"} {
+		extra.Store(&rel)
+		if r := h.tool("fleet_sync", map[string]any{"source": src, "node": "node-a"}); !r.isError || !strings.Contains(r.text, "not in the source") || applied.Load() {
+			t.Fatalf("%s: node got an unlisted path (applied %v):\n%s", rel, applied.Load(), r.text)
+		}
+	}
 }
 
 // TestSyncSpeed checks that re-syncing a one-file change in a
@@ -439,6 +472,41 @@ func TestNoSessionWhileRevoking(t *testing.T) {
 	if _, err := dial(t, c); err != nil {
 		t.Fatalf("dial after the revocation gave up: %v", err)
 	}
+}
+
+// Another node's revocation starting while a node registers does not refuse
+// it.
+func TestRegisterDuringOtherRevoke(t *testing.T) {
+	var reads atomic.Int32
+	entered, gate := make(chan struct{}), make(chan struct{})
+	stall := fmt.Sprintf("test_stall_%d", time.Now().UnixNano())
+	sqlite.MustRegisterScalarFunction(stall, 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+		if reads.Add(1) == 2 { // the handshake's read is the first
+			close(entered)
+			<-gate
+		}
+		return int64(1), nil
+	})
+	h := newHarness(t)
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	_, a := h.pair()
+	h.dev.set("ts-2")
+	st, b := h.pair()
+	db, err := sql.Open("sqlite", filepath.Join(h.dir, "plane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`ALTER TABLE profiles RENAME TO profiles_t; CREATE VIEW profiles AS SELECT * FROM profiles_t
+		WHERE CASE node_id WHEN '` + b.NodeID + `' THEN ` + stall + `() ELSE 1 END`); err != nil {
+		t.Fatal(err)
+	}
+	go dial(t, h.client(st)) //nolint:errcheck // B is checked by Online
+	recv(t, entered)
+	defer h.p.HoldRevoke(a.NodeID)()
+	release()
+	waitFor(t, "the node to register", func() bool { return h.p.Online(b.NodeID) })
 }
 
 // A revocation that overlaps another still disconnects the node before it

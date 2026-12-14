@@ -526,6 +526,9 @@ func (p *Plane) toolSnapshot(ctx context.Context, a *audit, args json.RawMessage
 	}
 	p.renderStreamLimit(ctx, &w, t.ID, "", out.get(proto.StepChannel(proto.ChannelStdout, 0)), true, 3*p.limit, cut, step.StdoutGap)
 	p.renderStreamLimit(ctx, &w, t.ID, "stderr", out.get(proto.StepChannel(proto.ChannelStderr, 0)), true, p.limit, cut, step.StderrGap)
+	if step.TimedOut {
+		return &mcp.Result{Text: w.String() + "\ntimed out; the output above is incomplete", IsError: true}, nil
+	}
 	return mcp.Text(w.String()), nil
 }
 

@@ -11,7 +11,8 @@ import (
 // Privileged reports whether this process runs as root.
 func Privileged() bool { return os.Geteuid() == 0 }
 
-func systemDir() string {
+// SystemDir is the supervisor's state directory.
+func SystemDir() string {
 	if runtime.GOOS == "darwin" {
 		return "/Library/Application Support/fleet-node"
 	}

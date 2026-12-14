@@ -2,7 +2,7 @@
 
 Fleet gives the coding agent you already use (Claude Code, Codex, Cursor) hands on your other machines. The agent stays on your main machine with its one login; each remote machine runs only a small Fleet node, reachable over your Tailscale tailnet.
 
-> **Status:** beta.1 release candidate. Agents can operate paired machines over MCP, sync projects to them and use vault secrets; machines join in one step from the dashboard and update from it.
+> **Status:** v0.1, pre-1.0: commands and behaviour can still change between releases. Agents can operate paired machines over MCP, sync projects to them and use vault secrets; machines join in one step from the dashboard, and the plane and nodes update from it. See [CHANGELOG.md](CHANGELOG.md) for what each release changed.
 
 **Setting Fleet up with an agent?** Point it at [FLEET_SETUP.md](FLEET_SETUP.md); it walks through the whole install and checks each step.
 
@@ -16,7 +16,7 @@ Fleet gives the coding agent you already use (Claude Code, Codex, Cursor) hands 
 
 - **Control plane:** one Go binary on your tailnet serving the web UI, an MCP endpoint, the node gateway, machine registry, secrets vault and audit log.
 - **Node:** a single static binary on each machine. A minimal root/SYSTEM supervisor plus an unprivileged worker that does the actual work.
-- **Agent:** talks to the plane over MCP. It never connects to nodes directly and never sees remote credentials or secret values.
+- **Agent:** talks to the plane over MCP. It never connects to nodes directly and never holds remote credentials. Secret values are filled in on the node and redacted from output; that guards against accidental exposure, not against a command that prints a value in another form (encoded, say).
 
 Both are typed as one command, `fleet`: `fleet plane …` for the control plane and `fleet node …` for the node. They ship as separate binaries (`fleet-plane` and `fleet-node`), so a node never carries the plane; install one or both, and `fleet` (a link the node installer makes, or you make for the plane) runs whichever role you name. A machine that only has the node answers `fleet plane …` with how to install the plane.
 
