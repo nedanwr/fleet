@@ -260,7 +260,7 @@ func (p *Plane) UpdateNode(ctx context.Context, ref string) (gateway.UpdateResul
 		to = "unsigned build " + bin.File.SHA256[:12]
 	}
 	cmd := fmt.Sprintf("update %s -> %s", t.Profile.Software, to)
-	if err := p.auditDashboard(ctx, t, "node.update", cmd, start, err,
+	if err := p.auditAdmin(ctx, t, "node.update", cmd, start, err,
 		"update itself; reinstall it from the dashboard's Add machine page"); err != nil {
 		return res, err
 	}

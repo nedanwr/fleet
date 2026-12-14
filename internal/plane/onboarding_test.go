@@ -254,7 +254,7 @@ func TestLocalNodeIdentityNotReachableFromTailnet(t *testing.T) {
 func TestSetElevationUnsupervised(t *testing.T) {
 	h := newHarness(t)
 	h.startNode("plain")
-	_, err := h.p.SetElevation(context.Background(), "plain", "off")
+	_, err := h.p.SetElevation(plane.WithVia(context.Background(), "cli"), "plain", "off")
 	if err == nil || !strings.Contains(err.Error(), "without a supervisor") {
 		t.Fatalf("SetElevation on an unsupervised node: %v", err)
 	}
@@ -262,7 +262,7 @@ func TestSetElevationUnsupervised(t *testing.T) {
 		t.Fatal("bad setting accepted")
 	}
 	entries, _ := h.st.Audit(context.Background(), store.AuditQuery{})
-	if len(entries) == 0 || entries[0].Tool != "settings.elevation" || entries[0].Via != "dashboard" ||
+	if len(entries) == 0 || entries[0].Tool != "settings.elevation" || entries[0].Via != "cli" ||
 		entries[0].Command != "elevation off" || entries[0].Error != err.Error() {
 		t.Fatalf("audit: %+v", entries)
 	}

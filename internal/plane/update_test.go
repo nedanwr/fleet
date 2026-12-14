@@ -2,7 +2,10 @@ package plane_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -108,13 +111,28 @@ func TestUpdateNodeUnsupervised(t *testing.T) {
 	os.WriteFile(filepath.Join(bins, release.AssetName("fleet-node", runtime.GOOS, runtime.GOARCH)), []byte("bin"), 0o755)
 	h := newHarnessWith(t, plane.Config{Binaries: plane.Binaries{Dirs: []string{bins}}})
 	h.startNode("plain")
-	_, err := h.p.UpdateNode(context.Background(), "plain")
-	if err == nil || !strings.Contains(err.Error(), "without a supervisor") {
-		t.Fatalf("update of an unsupervised node: %v", err)
-	}
-	entries, _ := h.st.Audit(context.Background(), store.AuditQuery{})
-	if len(entries) == 0 || entries[0].Tool != "node.update" || entries[0].Hostname != "plain" || entries[0].Error != err.Error() {
-		t.Fatalf("audit: %+v", entries)
+	// The audit log names who asked: the CLI on the admin socket, or the
+	// dashboard, which serves the same API.
+	for via, api := range map[string]http.Handler{"cli": h.p.AdminHandler(), "dashboard": h.p.UIHandler(nil)} {
+		srv := httptest.NewServer(api)
+		req, _ := http.NewRequest("POST", srv.URL+"/admin/nodes/plain/update", nil)
+		req.Header.Set(plane.UIHeader, "1")
+		res, err := http.DefaultClient.Do(req)
+		srv.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct{ Error string }
+		json.NewDecoder(res.Body).Decode(&out)
+		res.Body.Close()
+		if !strings.Contains(out.Error, "without a supervisor") {
+			t.Fatalf("%s: update of an unsupervised node: %d %q", via, res.StatusCode, out.Error)
+		}
+		entries, _ := h.st.Audit(context.Background(), store.AuditQuery{})
+		if len(entries) == 0 || entries[0].Tool != "node.update" || entries[0].Hostname != "plain" ||
+			entries[0].Via != via || !strings.HasSuffix(entries[0].Error, out.Error) {
+			t.Fatalf("%s: audit: %+v", via, entries)
+		}
 	}
 }
 

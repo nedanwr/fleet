@@ -18,6 +18,7 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 - `fleet plane serve` refuses to start on a state folder another plane is already serving, before it opens the database. It waits up to five seconds for a plane that is stopping.
 - Windows: the plane's install script no longer fails for an account that has no user `Path`, over a running plane with `FLEET_NO_SERVICE=1`, or in a folder with `[` or `]` in its name.
 - Windows: `fleet node approvals` shows the PowerShell script the agent asked to run, not an encoded blob.
+- The audit log records node updates and elevation changes made from the command line as `cli`, not `dashboard`.
 
 ## v0.1.0-beta.3 (2026-12-14)
 
