@@ -214,6 +214,30 @@ func TestElevationUnavailable(t *testing.T) {
 	}
 }
 
+func TestDisplayCommand(t *testing.T) {
+	ps := shell{Name: "powershell", Path: `C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.EXE`}
+	script := "Get-Service 'café'\nexit 3"
+	want := `C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.EXE -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ` + script
+	if got := DisplayCommand(ps.direct(script)); got != want {
+		t.Fatalf("got %q", got)
+	}
+	// Another program given the same arguments may read them differently.
+	other := ps.direct(script)
+	other[0] = `C:\Temp\other.exe`
+	if got := DisplayCommand(other); !strings.HasSuffix(got, other[6]) {
+		t.Fatalf("got %q", got)
+	}
+	// Base64 direct did not build is shown as is, not decoded.
+	argv := ps.direct("")
+	argv[6] = encodePS("Remove-Item C:\\ -Recurse")
+	if got := DisplayCommand(argv); !strings.HasSuffix(got, argv[6]) {
+		t.Fatalf("got %q", got)
+	}
+	if got := DisplayCommand(shell{Path: "/bin/sh"}.direct("id")); got != "/bin/sh -c id" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 type hangingElevator struct{}
 
 func (hangingElevator) Elevate(ctx context.Context, _ ElevateRequest, _, _ io.Writer) (int, bool, error) {

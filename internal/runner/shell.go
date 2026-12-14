@@ -182,14 +182,46 @@ func (s shell) wrapped() []string {
 	return []string{s.Path, "-c", posixWrapper}
 }
 
+var psDirectFlags = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"}
+
 // direct returns the argv that runs command as is, without state capture,
 // for the supervisor to run elevated.
 func (s shell) direct(command string) []string {
 	if s.powershell() {
-		return []string{s.Path, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-			"-EncodedCommand", encodePS(psPrelude + command)}
+		return slices.Concat([]string{s.Path}, psDirectFlags, []string{encodePS(psPrelude + command)})
 	}
 	return []string{s.Path, "-c", command}
+}
+
+// DisplayCommand renders an elevation request's argv for an admin to
+// approve. For an argv direct built for PowerShell it shows the script as
+// "-Command <script>" in place of "-EncodedCommand <base64>" and leaves out
+// the fixed prelude; it does so only if the program is named as a
+// PowerShell and the script encodes back to exactly that base64, so what
+// is shown is what runs. Anything else is shown as it is.
+func DisplayCommand(argv []string) string {
+	if len(argv) == 7 && slices.Equal(argv[1:6], psDirectFlags) && isPowerShell(argv[0]) {
+		b, err := base64.StdEncoding.DecodeString(argv[6])
+		if err == nil && len(b)%2 == 0 {
+			u := make([]uint16, len(b)/2)
+			for i := range u {
+				u[i] = uint16(b[2*i]) | uint16(b[2*i+1])<<8
+			}
+			script := string(utf16.Decode(u))
+			if cmd, ok := strings.CutPrefix(script, psPrelude); ok && encodePS(script) == argv[6] {
+				argv = append(slices.Clone(argv[:5]), "-Command", cmd)
+			}
+		}
+	}
+	return strings.Join(argv, " ")
+}
+
+// isPowerShell reports whether path's file name is powershell or pwsh,
+// whichever separator and case it is written with.
+func isPowerShell(path string) bool {
+	name := strings.ToLower(path[strings.LastIndexAny(path, `\/`)+1:])
+	name = strings.TrimSuffix(name, ".exe")
+	return name == "powershell" || name == "pwsh"
 }
 
 // writeScript writes command to a temporary file the wrapper sources.
