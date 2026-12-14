@@ -13,7 +13,9 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 - Windows: the `fleet` command no longer keeps running the old plane after an update, and `fleet plane service install` typed through it registers `fleet-plane.exe`. If you installed beta.2 or beta.3 from a PowerShell that was not elevated, delete `%LOCALAPPDATA%\Programs\Fleet\fleet.exe` and run the install script again once; updating alone does not repair it.
 - Windows: Ctrl+C no longer ends `fleet` before the command it forwarded to has finished.
 - Windows: a plane service that crashed or was killed is started again within about five minutes, and runs at normal priority instead of below normal. An installed service gets both when you run `fleet plane service install` again in an elevated PowerShell.
+- Windows: after the plane updated itself, stopping its service (`fleet plane service install` or `uninstall`, the install script) left the plane running without a service, and the next start failed. The updated plane now ends with the service's process. A plane updated from beta.3 or older still runs the old way until its service is restarted: after that update, restart Windows or end `fleet-plane.exe` in Task Manager, then run `fleet plane service install` in an elevated PowerShell.
 - Windows: `fleet plane service uninstall` can no longer leave a plane running that the task scheduler started at that moment.
+- `fleet plane serve` refuses to start on a state folder another plane is already serving, before it opens the database. It waits up to five seconds for a plane that is stopping.
 
 ## v0.1.0-beta.3 (2026-12-14)
 

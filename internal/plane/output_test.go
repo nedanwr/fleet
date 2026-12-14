@@ -189,3 +189,21 @@ func TestScrubOverlapsAndCuts(t *testing.T) {
 		t.Errorf("last of many values: %q", got)
 	}
 }
+
+func TestLockStateIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	first, err := lockState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, err := lockState(dir); err == nil {
+		second.Close()
+		t.Fatal("a second plane got the lock on the same state folder")
+	}
+	first.Close()
+	again, err := lockState(dir)
+	if err != nil {
+		t.Fatalf("after the first plane stopped: %v", err)
+	}
+	again.Close()
+}

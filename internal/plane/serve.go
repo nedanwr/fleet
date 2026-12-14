@@ -59,6 +59,27 @@ func DBPath(dir string) string       { return filepath.Join(dir, "plane.db") }
 func SocketPath(dir string) string   { return filepath.Join(dir, "plane.sock") }
 func VaultKeyPath(dir string) string { return filepath.Join(dir, "vault.key") }
 
+// lockState takes the state directory for this process until the file it
+// returns is closed. The admin socket cannot do this: it only exists once
+// the plane has joined the tailnet. It waits a few seconds for a plane that
+// is being stopped or restarted to let go.
+func lockState(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, "plane.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for wait := 0; ; wait++ {
+		if err = lockFile(f); err == nil {
+			return f, nil
+		}
+		if wait == 50 {
+			f.Close()
+			return nil, fmt.Errorf("another fleet-plane is already serving %s (locking plane.lock: %w)", dir, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // DefaultStateDir is /var/lib/fleet-plane for root on Linux, and the user's
 // config directory otherwise.
 func DefaultStateDir() string {
@@ -87,6 +108,11 @@ func Serve(ctx context.Context, o ServeOptions) error {
 	if err := os.MkdirAll(o.StateDir, 0o700); err != nil {
 		return err
 	}
+	lock, err := lockState(o.StateDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 
 	key, created, err := keys.LoadOrCreate(KeyPath(o.StateDir))
 	if err != nil {
