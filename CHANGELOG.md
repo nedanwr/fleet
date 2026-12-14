@@ -20,6 +20,7 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 - Windows: `fleet node approvals` shows the PowerShell script the agent asked to run, not an encoded blob.
 - The audit log records node updates and elevation changes made from the command line as `cli`, not `dashboard`.
 - `fleet plane service status` no longer shows an old Tailscale login link when the plane service is not running.
+- `FLEET_PRERELEASE=0` (or `false`, `no`) keeps the install scripts on full releases instead of turning pre-releases on.
 
 ## v0.1.0-beta.3 (2026-12-14)
 

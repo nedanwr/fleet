@@ -19,8 +19,10 @@ function Install-Fleet {
     if (-not $version) {
         # The newest release with this platform's plane: releases may carry
         # only node binaries. Pre-releases count only with
-        # FLEET_PRERELEASE=1, or while no full release has the plane, so
-        # page through them all before falling back to one.
+        # FLEET_PRERELEASE=1 (empty, 0, false or no is off), or while no
+        # full release has the plane, so page through them all before
+        # falling back to one.
+        $pre = $env:FLEET_PRERELEASE -notmatch '^(0|false|no)?$'
         $isPre = { param($r) $r.prerelease -or ($r.tag_name -like '*-*') }
         $releases = @()
         $pick = $null
@@ -28,7 +30,7 @@ function Install-Fleet {
             $resp = Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=100&page=$page"
             $batch = @($resp | Where-Object { $_ })
             $releases += @($batch | Where-Object { -not $_.draft -and (@($_.assets | ForEach-Object { $_.name }) -contains $asset) })
-            $pick = $releases | Where-Object { $env:FLEET_PRERELEASE -or -not (& $isPre $_) } | Select-Object -First 1
+            $pick = $releases | Where-Object { $pre -or -not (& $isPre $_) } | Select-Object -First 1
             if ($pick -or $batch.Count -lt 100) { break }
         }
         if (-not $pick) { $pick = $releases | Select-Object -First 1 }
