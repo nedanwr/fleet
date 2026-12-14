@@ -42,3 +42,12 @@ func TestTaskXMLRestartsAtNormalPriority(t *testing.T) {
 		t.Errorf("got interval %q priority %q, want PT5M and 4", task.Interval, task.Priority)
 	}
 }
+
+func TestTaskMissing(t *testing.T) {
+	if !taskMissing(`\Fleet\S-1-5-21-0\no-such-task`) {
+		t.Error("an unregistered task is not reported missing")
+	}
+	if taskMissing(`\Microsoft\Windows`) { // a folder every install has
+		t.Error("a registered path is reported missing")
+	}
+}

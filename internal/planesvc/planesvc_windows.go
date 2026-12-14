@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -11,6 +12,7 @@ import (
 	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 // taskName is the Scheduled Task for the account with SID sid, in a Fleet
@@ -18,12 +20,16 @@ import (
 // account's task apart.
 func taskName(s Spec, sid string) string { return `\Fleet\` + sid + `\` + s.Name }
 
-// taskMissing reports whether a failed schtasks /Query, which printed out,
-// failed because the task does not exist. schtasks exits 1 for every error,
-// so this matches the system's own (localized) not-found message.
-func taskMissing(out string) bool {
-	return strings.Contains(out, windows.ERROR_FILE_NOT_FOUND.Error()) ||
-		strings.Contains(out, windows.ERROR_PATH_NOT_FOUND.Error())
+// taskMissing reports whether task tn is not registered. schtasks exits 1
+// for every error and prints it in the display language, so this looks for
+// the key the Task Scheduler keeps per task instead. A missing key is not
+// found whatever its ACLs; an unreadable one is not missing.
+func taskMissing(tn string) bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree`+tn, registry.QUERY_VALUE)
+	if err == nil {
+		k.Close()
+	}
+	return errors.Is(err, registry.ErrNotExist)
 }
 
 // TaskXML is the Scheduled Task for s, run as account. It starts at boot, at
@@ -122,8 +128,8 @@ func uninstall(s Spec) error {
 		return err
 	}
 	tn := taskName(s, u.Uid)
-	if out, err := run("schtasks", "/Query", "/TN", tn); err != nil {
-		if taskMissing(out) {
+	if _, err := run("schtasks", "/Query", "/TN", tn); err != nil {
+		if taskMissing(tn) {
 			return nil // not installed
 		}
 		return err
@@ -147,7 +153,7 @@ func query(s Spec) (Status, error) {
 	st := Status{Path: "Task Scheduler " + tn}
 	out, err := run("schtasks", "/Query", "/TN", tn, "/FO", "CSV", "/NH", "/V")
 	if err != nil {
-		if taskMissing(out) {
+		if taskMissing(tn) {
 			return st, nil
 		}
 		// Unknown, not absent: callers that ignore the error keep treating

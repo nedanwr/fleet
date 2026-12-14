@@ -21,6 +21,7 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 - The audit log records node updates and elevation changes made from the command line as `cli`, not `dashboard`.
 - `fleet plane service status` no longer shows an old Tailscale login link when the plane service is not running.
 - `FLEET_PRERELEASE=0` (or `false`, `no`) keeps the install scripts on full releases instead of turning pre-releases on.
+- Windows: `fleet plane service status` and `uninstall` recognise a missing service when Windows uses a language other than English.
 
 ## v0.1.0-beta.3 (2026-12-14)
 
