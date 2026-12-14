@@ -794,6 +794,9 @@ func (p *Plane) toolJob(ctx context.Context, a *audit, args json.RawMessage) (*m
 	if err := p.Call(ctx, t.ID, tools.Job, wire, nil, out.add, &res); err != nil {
 		return nil, callErr(t, err)
 	}
+	if res.State == "" { // an old node's cancel: Call withheld the result
+		return mcp.Textf("Cancellation requested for %s on %s. Its output is withheld.", req.ID, t.Hostname), nil
+	}
 	a.Elevated = elevated(&res)
 	if res.State != tools.JobRunning {
 		a.exit(res.ExitCode())

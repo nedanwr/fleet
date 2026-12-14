@@ -27,6 +27,7 @@ import (
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/release"
 	"github.com/nedanwr/fleet/internal/store"
+	"github.com/nedanwr/fleet/internal/tools"
 	"github.com/nedanwr/fleet/internal/transport"
 	"github.com/nedanwr/fleet/internal/version"
 	"github.com/nedanwr/fleet/internal/xfer"
@@ -591,6 +592,16 @@ func (p *Plane) Call(ctx context.Context, nodeID, method string, params any, inp
 	p.mu.Unlock()
 	if s == nil {
 		return nodeOffline(nodeID)
+	}
+	// A node from before v0.1.0-beta.2, the first to send features, does not
+	// say where it cut command output, so part of a secret could show there.
+	if r, ok := params.(tools.JobRequest); ok && len(s.hello.Features) == 0 && method == tools.Job && r.Action == "cancel" {
+		// A job from before the plane's upgrade can be stopped, output unseen.
+		return s.call(ctx, method, params, nil, nil, nil)
+	}
+	if len(s.hello.Features) == 0 && (method == tools.Exec || method == tools.Job || method == tools.Shell || method == tools.Snapshot) {
+		return &proto.Error{Code: proto.CodeDenied, Message: "its fleet-node is older than v0.1.0-beta.2 and could show part of a secret " +
+			"in command output; update it first: fleet node update " + nodeID}
 	}
 	return s.call(ctx, method, params, input, stream, result)
 }

@@ -195,6 +195,21 @@ func TestAgentTools(t *testing.T) {
 	out = h.mustTool("fleet_exec", map[string]any{"node": "node-a", "command": "sleep 30", "background": true})
 	id = match(t, jobRE, out)
 	h.mustTool("fleet_job", map[string]any{"node": "node-a", "action": "cancel", "id": id}, "cancelled")
+	// A job on a node from before v0.1.0-beta.2 can be cancelled, output unseen.
+	out = h.mustTool("fleet_exec", map[string]any{"node": "node-a", "command": "echo leak; sleep 30", "background": true})
+	id = match(t, jobRE, out)
+	waitFor(t, "the job's output", func() bool {
+		return strings.Contains(h.tool("fleet_job", map[string]any{"node": "node-a", "action": "status", "id": id}).text, "\nleak\n")
+	})
+	restore := h.p.DropFeatures(mustNodeID(t, h, "node-a"))
+	if r := h.tool("fleet_job", map[string]any{"node": "node-a", "action": "status", "id": id}); !r.isError {
+		t.Errorf("old node's job status: %+v", r)
+	}
+	if out = h.mustTool("fleet_job", map[string]any{"node": "node-a", "action": "cancel", "id": id}, "withheld"); strings.Contains(out, "leak") {
+		t.Errorf("old node's job cancel shows output: %s", out)
+	}
+	restore()
+	h.mustTool("fleet_job", map[string]any{"node": "node-a", "action": "status", "id": id}, "cancelled", "leak")
 
 	// A shell session keeps cwd and exported variables.
 	out = h.mustTool("fleet_shell", map[string]any{"node": "node-a", "command": "mkdir -p deep/er && cd deep/er && export FOO=bar"})

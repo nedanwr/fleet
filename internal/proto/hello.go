@@ -27,7 +27,8 @@ type Hello struct {
 
 // Features a peer may advertise in its Hello. They mark optional
 // capabilities within a protocol version; a peer that does not list one
-// must be assumed not to have it. Nothing depends on them yet.
+// must be assumed not to have it. The plane refuses command execution to
+// a node that sends none (from before v0.1.0-beta.2).
 const (
 	// FeatureReleaseCompat: the peer reads the compat statement of release
 	// manifests, so a plane with it hands out node releases independent of

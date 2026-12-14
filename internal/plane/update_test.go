@@ -75,6 +75,13 @@ func TestUpdateNode(t *testing.T) {
 	if ns, _ := h.p.Nodes(context.Background()); !ns[0].UpdateAvailable {
 		t.Errorf("an older node not flagged: %+v", ns[0])
 	}
+	// A node from before v0.1.0-beta.2 is refused commands, but still updates.
+	id := mustNodeID(t, h, "box")
+	h.p.DropFeatures(id)
+	if r := h.tool("fleet_exec", map[string]any{"node": "box", "command": "true"}); !r.isError ||
+		!strings.Contains(r.text, "older than v0.1.0-beta.2") || !strings.Contains(r.text, "fleet node update "+id) {
+		t.Errorf("old node's exec: %+v", r)
+	}
 
 	res, err := h.p.UpdateNode(context.Background(), "box")
 	if err != nil {

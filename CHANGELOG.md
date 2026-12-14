@@ -2,6 +2,12 @@
 
 Notable changes in each release. Versions follow [semantic versioning](https://semver.org); before 1.0, minor releases may change commands and behaviour. Release binaries are on the [releases page](https://github.com/nedanwr/fleet/releases).
 
+## Unreleased
+
+### Security
+
+- The plane refuses to run commands (`fleet_exec`, `fleet_exec_many`, `fleet_job`, `fleet_shell`, `fleet_snapshot`) on a node older than v0.1.0-beta.2, which could show part of a secret where it cuts output. Update it with `fleet node update <node>`; updating, the file tools and lists still work there, and a running job can still be cancelled.
+
 ## v0.1.0-beta.3 (2026-12-14)
 
 ### Upgrading from beta.2
