@@ -474,6 +474,41 @@ func TestNoSessionWhileRevoking(t *testing.T) {
 	}
 }
 
+// Another node's revocation starting while a node registers does not refuse
+// it.
+func TestRegisterDuringOtherRevoke(t *testing.T) {
+	var reads atomic.Int32
+	entered, gate := make(chan struct{}), make(chan struct{})
+	stall := fmt.Sprintf("test_stall_%d", time.Now().UnixNano())
+	sqlite.MustRegisterScalarFunction(stall, 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+		if reads.Add(1) == 2 { // the handshake's read is the first
+			close(entered)
+			<-gate
+		}
+		return int64(1), nil
+	})
+	h := newHarness(t)
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	_, a := h.pair()
+	h.dev.set("ts-2")
+	st, b := h.pair()
+	db, err := sql.Open("sqlite", filepath.Join(h.dir, "plane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`ALTER TABLE profiles RENAME TO profiles_t; CREATE VIEW profiles AS SELECT * FROM profiles_t
+		WHERE CASE node_id WHEN '` + b.NodeID + `' THEN ` + stall + `() ELSE 1 END`); err != nil {
+		t.Fatal(err)
+	}
+	go dial(t, h.client(st)) //nolint:errcheck // B is checked by Online
+	recv(t, entered)
+	defer h.p.HoldRevoke(a.NodeID)()
+	release()
+	waitFor(t, "the node to register", func() bool { return h.p.Online(b.NodeID) })
+}
+
 // A revocation that overlaps another still disconnects the node before it
 // returns, though the first one took the session.
 func TestOverlappingRevokeDisconnects(t *testing.T) {
