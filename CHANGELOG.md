@@ -16,6 +16,7 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 - Windows: after the plane updated itself, stopping its service (`fleet plane service install` or `uninstall`, the install script) left the plane running without a service, and the next start failed. The updated plane now ends with the service's process. A plane updated from beta.3 or older still runs the old way until its service is restarted: after that update, restart Windows or end `fleet-plane.exe` in Task Manager, then run `fleet plane service install` in an elevated PowerShell.
 - Windows: `fleet plane service uninstall` can no longer leave a plane running that the task scheduler started at that moment.
 - `fleet plane serve` refuses to start on a state folder another plane is already serving, before it opens the database. It waits up to five seconds for a plane that is stopping.
+- Windows: the plane's install script no longer fails for an account that has no user `Path`, over a running plane with `FLEET_NO_SERVICE=1`, or in a folder with `[` or `]` in its name.
 
 ## v0.1.0-beta.3 (2026-12-14)
 

@@ -65,9 +65,8 @@ function Install-Fleet {
         # A full path: the symlink's target below must not be relative.
         $dir = (New-Item -ItemType Directory -Force -Path $dir).FullName
         $bin = Join-Path $dir 'fleet-plane.exe'
-        # Windows will not replace a running binary: stop the plane's
-        # service first, but only when it is started again below.
-        if (-not $why -and (Test-Path $bin)) {
+        # Stop the plane's service, but only when it is started again below.
+        if (-not $why -and (Test-Path -LiteralPath $bin)) {
             # A missing task writes to stderr, which Windows PowerShell 5.1
             # turns into a terminating error under 'Stop'.
             $prevEap = $ErrorActionPreference
@@ -81,22 +80,39 @@ function Install-Fleet {
                 Start-Sleep -Milliseconds 500
             }
         }
+        # Windows cannot overwrite a running binary but can rename it: move
+        # the old one aside, to a name the plane deletes when it next starts
+        # (RemoveAside in internal/install/binary.go).
+        $old = $null
         try {
+            if (Test-Path -LiteralPath $bin) {
+                $aside = "$bin.old"
+                Remove-Item -Force -LiteralPath $aside -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $aside) { $aside = "$bin.old-$([DateTime]::UtcNow.Ticks)" }
+                Move-Item -LiteralPath $bin -Destination $aside
+                $old = $aside
+            }
             Move-Item -Force (Join-Path $tmp $asset) $bin
         } catch {
-            throw "fleet install: could not replace $bin; stop any running 'fleet plane serve' and try again ($_)"
+            if ($old) { Move-Item -LiteralPath $old -Destination $bin }
+            throw "fleet install: could not replace $bin ($_)"
         }
+        # Stays if a plane is still running it.
+        if ($old) { Remove-Item -Force -LiteralPath $old -ErrorAction SilentlyContinue }
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
 
     $fleet = Join-Path $dir 'fleet.exe'
-    if (-not (Test-Path $fleet)) {
-        try { New-Item -ItemType SymbolicLink -Path $fleet -Target $bin -ErrorAction Stop | Out-Null }
-        catch { New-Item -ItemType HardLink -Path $fleet -Target $bin | Out-Null }
+    if (-not (Test-Path -LiteralPath $fleet)) {
+        # Escaped: New-Item reads brackets in a target as a wildcard.
+        $target = [WildcardPattern]::Escape($bin)
+        try { New-Item -ItemType SymbolicLink -Path $fleet -Target $target -ErrorAction Stop | Out-Null }
+        catch { New-Item -ItemType HardLink -Path $fleet -Target $target | Out-Null }
     }
 
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    # [string]: an account may have no user Path at all.
+    $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not (($userPath -split ';') -contains $dir)) {
         [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ";$dir").TrimStart(';'), 'User')
         $env:Path = "$env:Path;$dir"
@@ -129,6 +145,7 @@ function Install-Fleet {
     Write-Host "  fleet plane service install    # in an elevated PowerShell; in the background, at logon or boot"
     Write-Host "  fleet plane serve              # or in this window"
     Write-Host "then open http://localhost:7700 to add machines and connect your agent."
+    Write-Host "A plane that is already running stays on its previous version until it is restarted that way."
 }
 
 Install-Fleet
