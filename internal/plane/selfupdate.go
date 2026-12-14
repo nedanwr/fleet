@@ -191,18 +191,16 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 		}
 		err = s.Install()
 	}
-	entry := store.AuditEntry{At: start, Via: "dashboard", Tool: "plane.update", Hostname: "plane"}
+	what, msg := installed, ""
 	if err != nil {
-		entry.Command = "update plane " + installed
 		if v != "" {
-			entry.Command += " -> " + v
+			what += " -> " + v
 		}
-		entry.Error = err.Error()
+		msg = err.Error()
 	} else {
-		entry.Command = "update plane " + s.Describe()
+		what = s.Describe()
 	}
-	entry.Duration = p.now().Sub(start).Milliseconds()
-	if aerr := p.store.AddAudit(context.WithoutCancel(ctx), entry); aerr != nil {
+	if aerr := p.auditPlaneUpdate(context.WithoutCancel(ctx), "dashboard", start, what, msg); aerr != nil {
 		p.log.Warn("writing audit log", "err", aerr)
 	}
 	if err != nil {
@@ -218,6 +216,13 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 	res.Restarting = true
 	p.log.Info("plane binary updated", "from", res.From, "to", res.To, "trust", res.Trust, "path", p.exe)
 	return res, nil
+}
+
+// auditPlaneUpdate records an update of the plane's binary, begun at start,
+// as "update plane <what>".
+func (p *Plane) auditPlaneUpdate(ctx context.Context, via string, start time.Time, what, errMsg string) error {
+	return p.store.AddAudit(ctx, store.AuditEntry{At: start, Via: via, Tool: "plane.update", Hostname: "plane",
+		Command: "update plane " + what, Error: errMsg, Duration: p.now().Sub(start).Milliseconds()})
 }
 
 // updateSibling brings the node binary next to the plane to s's release,

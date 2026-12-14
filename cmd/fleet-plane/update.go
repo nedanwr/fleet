@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -112,10 +113,35 @@ func updatePlane(args []string) error {
 	}
 
 	fmt.Fprintf(os.Stderr, "Updating %s (%s)...\n", target, current)
+	// Record the update, or why it failed, in the running plane's audit log
+	// as the dashboard does. With no plane running it is not recorded.
+	start, failed := time.Now(), current
+	if v := cmp.Or(*bin, *want); v != "" {
+		failed += " -> " + v
+	}
+	audit := func(update string, err error) {
+		if !running {
+			return
+		}
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		// Its own deadline: ctx may be what failed, and a hung plane must
+		// not hold up the restart.
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if aerr := ac.AuditPlaneUpdate(actx, update, msg, time.Since(start)); aerr != nil {
+			fmt.Fprintf(os.Stderr, "Note: the update was not recorded in the plane's audit log: %v\n", aerr)
+		}
+	}
 	s, err := selfupdate.Prepare(ctx, selfupdate.Options{
 		Target: target, Current: current, TargetBroken: perr != nil, Version: *want, Binary: *bin, ReleaseDir: *rel,
 		AllowUnsigned: *allowUnsigned, AllowDowngrade: *allowDowngrade,
 	})
+	if err != nil {
+		audit(failed, err)
+	}
 	if errors.Is(err, selfupdate.ErrNoKey) {
 		return fmt.Errorf("%w; pass --allow-unsigned to install the release anyway (its hashes are still checked), "+
 			"or reinstall with the install script", err)
@@ -152,12 +178,14 @@ func updatePlane(args []string) error {
 		return nil
 	}
 	if err := s.Install(); err != nil {
+		audit(failed, err)
 		if errors.Is(err, os.ErrPermission) {
 			return fmt.Errorf("%w\n(%s is not writable by you; rerun the install script, or run this as the user who owns it)", err, target)
 		}
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "Replaced %s: %s.\n", target, s.Describe())
+	audit(s.Describe(), nil)
 	reportSibling(ctx, s)
 	if s.To != "" {
 		fmt.Fprintln(os.Stderr, "Nodes update separately, to the newest node release that works with this plane: 'fleet node update --all', or from the dashboard.")
