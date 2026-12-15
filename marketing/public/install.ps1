@@ -107,10 +107,14 @@ function Install-Fleet {
 
     $fleet = Join-Path $dir 'fleet.exe'
     if (-not (Test-Path -LiteralPath $fleet)) {
-        # Escaped: New-Item reads brackets in a target as a wildcard.
-        $target = [WildcardPattern]::Escape($bin)
-        try { New-Item -ItemType SymbolicLink -Path $fleet -Target $target -ErrorAction Stop | Out-Null }
-        catch { New-Item -ItemType HardLink -Path $fleet -Target $target | Out-Null }
+        # mklink takes both paths literally; New-Item's -Target reads [ and ]
+        # differently in each PowerShell version. cmd expands the variable
+        # once, so % in a path stays, and the quotes keep & and ^ literal.
+        $env:FLEET_MKLINK = "mklink ""$fleet"" ""$bin"" >nul 2>&1 || mklink /H ""$fleet"" ""$bin"" 2>&1"
+        $out = & { $PSNativeCommandUseErrorActionPreference = $false; & $env:ComSpec /d /v:off /c %FLEET_MKLINK% }
+        $code = $global:LASTEXITCODE
+        Remove-Item Env:FLEET_MKLINK
+        if ($code) { throw "fleet install: could not link $fleet to $bin ($out)" }
     }
 
     # [string]: an account may have no user Path at all.
