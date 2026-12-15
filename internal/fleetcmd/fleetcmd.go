@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/nedanwr/fleet/internal/release"
@@ -53,8 +54,20 @@ func (r Role) Command() string { return "fleet " + string(r) }
 // Main runs a binary for role self. args are the arguments after the program
 // name; run handles the role's own commands and returns the exit code.
 func Main(self Role, args []string, run func(args []string) int) int {
-	if bin := replaced(self); bin != "" {
-		code, err := Exec(bin, args)
+	// The process handed off to never hands off again, whatever its files
+	// are named. The marker names the process that handed off: this one on
+	// Unix, where Exec keeps the pid, or the parent waiting in Exec on
+	// Windows; a copy inherited by any other process is ignored.
+	marker := os.Getenv("FLEET_HANDOFF")
+	os.Unsetenv("FLEET_HANDOFF")
+	handedOff := marker == strconv.Itoa(os.Getpid())
+	if runtime.GOOS == "windows" && marker != "" {
+		handedOff = marker == strconv.Itoa(os.Getppid())
+	}
+	if bin := replaced(self); bin != "" && !handedOff {
+		os.Setenv("FLEET_HANDOFF", strconv.Itoa(os.Getpid()))
+		// Still named fleet, so fleet's own commands apply in the new code.
+		code, err := Exec(bin, os.Args[0], args)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "fleet: running %s: %v\n", bin, err)
 			return 1
@@ -212,7 +225,7 @@ func UpdateNodes(args []string) int {
 			"To install a node binary on this machine instead, pass it with --binary <file>.\n")
 		return 1
 	}
-	code, err := Exec(path, append([]string{NodeUpdateCommand}, args...))
+	code, err := Exec(path, path, append([]string{NodeUpdateCommand}, args...))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fleet: running %s: %v\n", path, err)
 		return 1
@@ -250,8 +263,8 @@ func invokedAsFleet(arg0 string) bool {
 // replaced returns role's binary beside this executable when this one is
 // a copy or hard link named fleet that is no longer that binary (install.ps1
 // makes a hard link where it cannot make a symlink, and an update replaces
-// only the binary), so the new code runs; otherwise "". Only when run as
-// fleet, which the binary it hands off to is not: that ends any chain.
+// only the binary), so the new code runs; otherwise "". Main hands off at
+// most once.
 func replaced(r Role) string {
 	self, _ := os.Executable()
 	self, _ = filepath.EvalSymlinks(self)
@@ -314,7 +327,7 @@ func forward(r Role, args []string, stderr io.Writer) int {
 			r.Command(), r.Binary(), selfName(), installHint(r))
 		return 1
 	}
-	code, err := Exec(path, args)
+	code, err := Exec(path, path, args)
 	if err != nil {
 		fmt.Fprintf(stderr, "fleet: running %s: %v\n", path, err)
 		return 1

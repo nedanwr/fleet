@@ -209,6 +209,19 @@ func TestHardLinkedFleet(t *testing.T) {
 		t.Fatal("the update did not replace fleet-plane")
 	}
 	check("updated")
+	// The hand-off keeps the name fleet, so fleet's own commands still apply.
+	cmd := exec.Command(fleet, "bogus")
+	cmd.Env = append(os.Environ(), "PRINT_SELF=1")
+	if out, _ := cmd.CombinedOutput(); !strings.Contains(string(out), "did you mean 'fleet plane bogus'") {
+		t.Fatalf("fleet bogus after the update: %s", out)
+	}
+	// A marker that does not name this hand-off, such as one inherited from
+	// an older binary, does not stop it.
+	cmd = exec.Command(fleet, "plane")
+	cmd.Env = append(os.Environ(), "PRINT_SELF=1", "FLEET_HANDOFF=1")
+	if out, _ := cmd.Output(); string(out) != want+"<nil>" {
+		t.Fatalf("fleet with FLEET_HANDOFF=1 = %q", out)
+	}
 }
 
 // The Windows path: the running binary is renamed aside, not replaced, and

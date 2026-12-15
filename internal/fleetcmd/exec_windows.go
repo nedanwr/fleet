@@ -10,15 +10,16 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Exec runs path as a child with this console and returns its exit code;
-// Windows cannot replace a process. Ctrl+C reaches the child through the
-// shared console, so this process only waits for it: without Notify,
-// Ctrl+C would end it first.
-func Exec(path string, args []string) (int, error) {
+// Exec runs path, under the name arg0, as a child with this console and
+// returns its exit code; Windows cannot replace a process. Ctrl+C reaches
+// the child through the shared console, so this process only waits for it:
+// without Notify, Ctrl+C would end it first.
+func Exec(path, arg0 string, args []string) (int, error) {
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt)
 	defer signal.Stop(c)
 	cmd := exec.Command(path, args...)
+	cmd.Args[0] = arg0
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
 		return 0, err

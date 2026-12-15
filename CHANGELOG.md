@@ -22,6 +22,7 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 - `fleet plane service status` no longer shows an old Tailscale login link when the plane service is not running.
 - `FLEET_PRERELEASE=0` (or `false`, `no`) keeps the install scripts on full releases instead of turning pre-releases on.
 - Windows: `fleet plane service status` and `uninstall` recognise a missing service when Windows uses a language other than English.
+- Windows: where `fleet.exe` is a hard link, `fleet`, `fleet help`, `fleet version` and a mistyped command keep behaving as `fleet` after an update, not as `fleet plane` or `fleet node`, once `fleet.exe` itself is from this release or later. An older hard-linked `fleet.exe` keeps the old behaviour until you replace it as described above.
 
 ## v0.1.0-beta.3 (2026-12-14)
 
