@@ -79,7 +79,7 @@ func (p *Plane) UIHandler(static fs.FS) http.Handler {
 				}
 			}
 			h.Set("Cache-Control", "no-store")
-			api.ServeHTTP(w, r)
+			api.ServeHTTP(w, r.WithContext(WithVia(r.Context(), "dashboard")))
 			return
 		}
 		if r.URL.Path == MCPPath {

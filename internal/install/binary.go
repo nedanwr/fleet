@@ -8,17 +8,33 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/nedanwr/fleet/internal/release"
 )
 
-// Self is this executable, with symlinks resolved.
-func Self() (string, error) {
+// Self is this executable, with symlinks resolved. Started through a hard
+// link named fleet (install.ps1 makes one where it cannot make a symlink),
+// it is the Fleet binary beside it that the link is; resolved once, as an
+// update by this process leaves the link the old file.
+var Self = sync.OnceValues(func() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
-	return filepath.EvalSymlinks(exe)
-}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return "", err
+	}
+	if strings.EqualFold(filepath.Base(exe), release.Exe("fleet", runtime.GOOS)) {
+		for _, name := range []string{"fleet-plane", "fleet-node"} {
+			if p := filepath.Join(filepath.Dir(exe), release.Exe(name, runtime.GOOS)); same(p, exe) {
+				return p, nil
+			}
+		}
+	}
+	return exe, nil
+})
 
 // SystemBinary is where the node binary is installed, so the service keeps
 // working after the downloaded copy is gone: /usr/local/bin/fleet-node, or

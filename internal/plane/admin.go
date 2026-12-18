@@ -272,7 +272,13 @@ func (p *Plane) AdminHandler() http.Handler {
 	mux.HandleFunc("DELETE /admin/nodes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		deleted(w, p.Revoke(r.Context(), r.PathValue("id")), "no such node")
 	})
-	return mux
+	// On the admin socket the caller is the CLI; the dashboard marks its own.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := r.Context().Value(viaKey{}).(string); !ok {
+			r = r.WithContext(WithVia(r.Context(), "cli"))
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // decodeBody decodes a JSON body of at most limit bytes into v, answering

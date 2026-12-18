@@ -26,3 +26,14 @@ func (p *Plane) HoldRevoke(nodeID string) func() {
 	_, done := p.beginRevoke(nodeID)
 	return done
 }
+
+// DropFeatures makes nodeID's session look like one from a node before
+// v0.1.0-beta.2, which sent no features in its hello, until restore is called.
+func (p *Plane) DropFeatures(nodeID string) (restore func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := &p.sessions[nodeID].hello
+	old := h.Features
+	h.Features = nil
+	return func() { h.Features = old }
+}

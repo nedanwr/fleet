@@ -19,8 +19,10 @@ function Install-Fleet {
     if (-not $version) {
         # The newest release with this platform's plane: releases may carry
         # only node binaries. Pre-releases count only with
-        # FLEET_PRERELEASE=1, or while no full release has the plane, so
-        # page through them all before falling back to one.
+        # FLEET_PRERELEASE=1 (empty, 0, false or no is off), or while no
+        # full release has the plane, so page through them all before
+        # falling back to one.
+        $pre = $env:FLEET_PRERELEASE -notmatch '^(0|false|no)?$'
         $isPre = { param($r) $r.prerelease -or ($r.tag_name -like '*-*') }
         $releases = @()
         $pick = $null
@@ -28,7 +30,7 @@ function Install-Fleet {
             $resp = Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=100&page=$page"
             $batch = @($resp | Where-Object { $_ })
             $releases += @($batch | Where-Object { -not $_.draft -and (@($_.assets | ForEach-Object { $_.name }) -contains $asset) })
-            $pick = $releases | Where-Object { $env:FLEET_PRERELEASE -or -not (& $isPre $_) } | Select-Object -First 1
+            $pick = $releases | Where-Object { $pre -or -not (& $isPre $_) } | Select-Object -First 1
             if ($pick -or $batch.Count -lt 100) { break }
         }
         if (-not $pick) { $pick = $releases | Select-Object -First 1 }
@@ -62,11 +64,11 @@ function Install-Fleet {
         $got = (Get-FileHash (Join-Path $tmp $asset) -Algorithm SHA256).Hash.ToLower()
         if ($want -ne $got) { throw "fleet install: checksum mismatch for $asset (want $want, got $got)" }
 
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        # A full path: the symlink's target below must not be relative.
+        $dir = (New-Item -ItemType Directory -Force -Path $dir).FullName
         $bin = Join-Path $dir 'fleet-plane.exe'
-        # Windows will not replace a running binary: stop the plane's
-        # service first, but only when it is started again below.
-        if (-not $why -and (Test-Path $bin)) {
+        # Stop the plane's service, but only when it is started again below.
+        if (-not $why -and (Test-Path -LiteralPath $bin)) {
             # A missing task writes to stderr, which Windows PowerShell 5.1
             # turns into a terminating error under 'Stop'.
             $prevEap = $ErrorActionPreference
@@ -80,22 +82,43 @@ function Install-Fleet {
                 Start-Sleep -Milliseconds 500
             }
         }
+        # Windows cannot overwrite a running binary but can rename it: move
+        # the old one aside, to a name the plane deletes when it next starts
+        # (RemoveAside in internal/install/binary.go).
+        $old = $null
         try {
+            if (Test-Path -LiteralPath $bin) {
+                $aside = "$bin.old"
+                Remove-Item -Force -LiteralPath $aside -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $aside) { $aside = "$bin.old-$([DateTime]::UtcNow.Ticks)" }
+                Move-Item -LiteralPath $bin -Destination $aside
+                $old = $aside
+            }
             Move-Item -Force (Join-Path $tmp $asset) $bin
         } catch {
-            throw "fleet install: could not replace $bin; stop any running 'fleet plane serve' and try again ($_)"
+            if ($old) { Move-Item -LiteralPath $old -Destination $bin }
+            throw "fleet install: could not replace $bin ($_)"
         }
+        # Stays if a plane is still running it.
+        if ($old) { Remove-Item -Force -LiteralPath $old -ErrorAction SilentlyContinue }
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
 
     $fleet = Join-Path $dir 'fleet.exe'
-    if (-not (Test-Path $fleet)) {
-        try { New-Item -ItemType SymbolicLink -Path $fleet -Target 'fleet-plane.exe' -ErrorAction Stop | Out-Null }
-        catch { New-Item -ItemType HardLink -Path $fleet -Target $bin | Out-Null }
+    if (-not (Test-Path -LiteralPath $fleet)) {
+        # mklink takes both paths literally; New-Item's -Target reads [ and ]
+        # differently in each PowerShell version. cmd expands the variable
+        # once, so % in a path stays, and the quotes keep & and ^ literal.
+        $env:FLEET_MKLINK = "mklink ""$fleet"" ""$bin"" >nul 2>&1 || mklink /H ""$fleet"" ""$bin"" 2>&1"
+        $out = & { $PSNativeCommandUseErrorActionPreference = $false; & $env:ComSpec /d /v:off /c %FLEET_MKLINK% }
+        $code = $global:LASTEXITCODE
+        Remove-Item Env:FLEET_MKLINK
+        if ($code) { throw "fleet install: could not link $fleet to $bin ($out)" }
     }
 
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    # [string]: an account may have no user Path at all.
+    $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not (($userPath -split ';') -contains $dir)) {
         [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ";$dir").TrimStart(';'), 'User')
         $env:Path = "$env:Path;$dir"
@@ -128,6 +151,7 @@ function Install-Fleet {
     Write-Host "  fleet plane service install    # in an elevated PowerShell; in the background, at logon or boot"
     Write-Host "  fleet plane serve              # or in this window"
     Write-Host "then open http://localhost:7700 to add machines and connect your agent."
+    Write-Host "A plane that is already running stays on its previous version until it is restarted that way."
 }
 
 Install-Fleet

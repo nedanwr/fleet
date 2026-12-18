@@ -86,12 +86,14 @@ $batch"
 
 # pick_release reads GitHub's release list (JSON, newest first) and prints
 # the newest release that has the asset $1: releases may carry only node
-# binaries. Pre-releases count only if $2 is set (FLEET_PRERELEASE=1), or
-# while no full release has the asset, unless $3 is set.
+# binaries. Pre-releases count only if $2 is on (FLEET_PRERELEASE=1; empty,
+# 0, false or no is off), or while no full release has the asset, unless $3
+# is set.
 pick_release() {
 	# Each listed character becomes a newline; the repeats are deliberate.
 	# shellcheck disable=SC2020
 	tr ',{}[]' '\n\n\n\n\n' | awk -v want="$1" -v pre="$2" -v fullonly="${3:-}" '
+		BEGIN { pre = tolower(pre) !~ /^(0|false|no)?$/ }
 		/"tag_name"[[:space:]]*:/ {
 			tag = $0; sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", tag); sub(/".*/, "", tag)
 			ispre = (tag ~ /-/); done = 0; next
@@ -101,7 +103,7 @@ pick_release() {
 			n = $0; sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", n); sub(/".*/, "", n)
 			if (n != want) next
 			done = 1
-			if (!ispre || pre != "") { if (full == "") full = tag }
+			if (!ispre || pre) { if (full == "") full = tag }
 			else if (anypre == "") anypre = tag
 		}
 		END { if (full != "") print full; else if (anypre != "" && fullonly == "") print anypre }

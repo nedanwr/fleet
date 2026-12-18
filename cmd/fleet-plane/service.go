@@ -352,8 +352,8 @@ func serviceStatus(args []string) error {
 	}
 	fmt.Printf("Log:     %s\n", logFile)
 
-	// The last start's login URL, if the plane is still waiting on it.
-	if b, err := os.ReadFile(logFile); err == nil && !answers {
+	// The last start's login URL, if a running plane is still waiting on it.
+	if b, err := os.ReadFile(logFile); err == nil && st.Running && !answers {
 		last := string(b)
 		if i := strings.LastIndex(last, startMarker); i >= 0 {
 			last = last[i:]

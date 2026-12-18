@@ -62,6 +62,9 @@ Run 'fleet plane <command> -h' for a command's flags.
 `
 
 func main() {
+	// Resolved now: an update by another process could replace the binary
+	// this one is a hard link to before a command asks.
+	install.Self() //nolint:errcheck // commands report it
 	os.Exit(fleetcmd.Main(fleetcmd.Plane, os.Args[1:], run))
 }
 

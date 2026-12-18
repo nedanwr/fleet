@@ -642,7 +642,7 @@ func approvals(args []string) error {
 		// %+q: the agent chose these strings, and a tab, newline or
 		// terminal escape in one could hide another column.
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%+q\t%+q\t%+q\n", p.ID, time.Since(p.Requested).Round(time.Second), p.Peer,
-			strings.Join(p.Argv, " "), strings.Join(p.EnvNames, ","), p.Reason)
+			runner.DisplayCommand(p.Argv), strings.Join(p.EnvNames, ","), p.Reason)
 	}
 	return tw.Flush()
 }

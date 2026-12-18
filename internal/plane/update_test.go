@@ -2,7 +2,10 @@ package plane_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -75,6 +78,13 @@ func TestUpdateNode(t *testing.T) {
 	if ns, _ := h.p.Nodes(context.Background()); !ns[0].UpdateAvailable {
 		t.Errorf("an older node not flagged: %+v", ns[0])
 	}
+	// A node from before v0.1.0-beta.2 is refused commands, but still updates.
+	id := mustNodeID(t, h, "box")
+	h.p.DropFeatures(id)
+	if r := h.tool("fleet_exec", map[string]any{"node": "box", "command": "true"}); !r.isError ||
+		!strings.Contains(r.text, "older than v0.1.0-beta.2") || !strings.Contains(r.text, "fleet node update "+id) {
+		t.Errorf("old node's exec: %+v", r)
+	}
 
 	res, err := h.p.UpdateNode(context.Background(), "box")
 	if err != nil {
@@ -101,13 +111,28 @@ func TestUpdateNodeUnsupervised(t *testing.T) {
 	os.WriteFile(filepath.Join(bins, release.AssetName("fleet-node", runtime.GOOS, runtime.GOARCH)), []byte("bin"), 0o755)
 	h := newHarnessWith(t, plane.Config{Binaries: plane.Binaries{Dirs: []string{bins}}})
 	h.startNode("plain")
-	_, err := h.p.UpdateNode(context.Background(), "plain")
-	if err == nil || !strings.Contains(err.Error(), "without a supervisor") {
-		t.Fatalf("update of an unsupervised node: %v", err)
-	}
-	entries, _ := h.st.Audit(context.Background(), store.AuditQuery{})
-	if len(entries) == 0 || entries[0].Tool != "node.update" || entries[0].Hostname != "plain" || entries[0].Error != err.Error() {
-		t.Fatalf("audit: %+v", entries)
+	// The audit log names who asked: the CLI on the admin socket, or the
+	// dashboard, which serves the same API.
+	for via, api := range map[string]http.Handler{"cli": h.p.AdminHandler(), "dashboard": h.p.UIHandler(nil)} {
+		srv := httptest.NewServer(api)
+		req, _ := http.NewRequest("POST", srv.URL+"/admin/nodes/plain/update", nil)
+		req.Header.Set(plane.UIHeader, "1")
+		res, err := http.DefaultClient.Do(req)
+		srv.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct{ Error string }
+		json.NewDecoder(res.Body).Decode(&out)
+		res.Body.Close()
+		if !strings.Contains(out.Error, "without a supervisor") {
+			t.Fatalf("%s: update of an unsupervised node: %d %q", via, res.StatusCode, out.Error)
+		}
+		entries, _ := h.st.Audit(context.Background(), store.AuditQuery{})
+		if len(entries) == 0 || entries[0].Tool != "node.update" || entries[0].Hostname != "plain" ||
+			entries[0].Via != via || !strings.HasSuffix(entries[0].Error, out.Error) {
+			t.Fatalf("%s: audit: %+v", via, entries)
+		}
 	}
 }
 

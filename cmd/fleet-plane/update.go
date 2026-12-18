@@ -354,7 +354,7 @@ Flags:
 // service manager sees the service keep running), and on Windows as a
 // child this process waits for (see fleetcmd.Exec).
 func restartSelf(exe string) error {
-	code, err := fleetcmd.Exec(exe, os.Args[1:])
+	code, err := fleetcmd.Exec(exe, exe, os.Args[1:])
 	if err != nil {
 		return fmt.Errorf("restarting %s: %w", exe, err)
 	}

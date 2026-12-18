@@ -2,6 +2,28 @@
 
 Notable changes in each release. Versions follow [semantic versioning](https://semver.org); before 1.0, minor releases may change commands and behaviour. Release binaries are on the [releases page](https://github.com/nedanwr/fleet/releases).
 
+## Unreleased
+
+### Security
+
+- The plane refuses to run commands (`fleet_exec`, `fleet_exec_many`, `fleet_job`, `fleet_shell`, `fleet_snapshot`) on a node older than v0.1.0-beta.2, which could show part of a secret where it cuts output. Update it with `fleet node update <node>`; updating, the file tools and lists still work there, and a running job can still be cancelled.
+
+### Fixed
+
+- Windows: the `fleet` command no longer keeps running the old plane after an update, and `fleet plane service install` typed through it registers `fleet-plane.exe`. If you installed beta.2 or beta.3 from a PowerShell that was not elevated, delete `fleet.exe` from the install folder (`%LOCALAPPDATA%\Programs\Fleet` unless you set `FLEET_INSTALL_DIR`) and run the install script again once; updating alone does not repair it.
+- Windows: Ctrl+C no longer ends `fleet` before the command it forwarded to has finished.
+- Windows: a plane service that crashed or was killed is started again within about five minutes, and runs at normal priority instead of below normal. An installed service gets both when you run `fleet plane service install` again in an elevated PowerShell.
+- Windows: after the plane updated itself, stopping its service (`fleet plane service install` or `uninstall`, the install script) left the plane running without a service, and the next start failed. The updated plane now ends with the service's process. A plane updated from beta.3 or older still runs the old way until its service is restarted: after that update, restart Windows or end `fleet-plane.exe` in Task Manager, then run `fleet plane service install` in an elevated PowerShell.
+- Windows: `fleet plane service uninstall` can no longer leave a plane running that the task scheduler started at that moment.
+- `fleet plane serve` refuses to start on a state folder another plane is already serving, before it opens the database. It waits up to five seconds for a plane that is stopping.
+- Windows: the plane's install script no longer fails for an account that has no user `Path`, over a running plane with `FLEET_NO_SERVICE=1`, or in a folder with `[` or `]` in its name.
+- Windows: `fleet node approvals` shows the PowerShell script the agent asked to run, not an encoded blob.
+- The audit log records node updates and elevation changes made from the command line as `cli`, not `dashboard`.
+- `fleet plane service status` no longer shows an old Tailscale login link when the plane service is not running.
+- `FLEET_PRERELEASE=0` (or `false`, `no`) keeps the install scripts on full releases instead of turning pre-releases on.
+- Windows: `fleet plane service status` and `uninstall` recognise a missing service when Windows uses a language other than English.
+- Windows: where `fleet.exe` is a hard link, `fleet`, `fleet help`, `fleet version` and a mistyped command keep behaving as `fleet` after an update, not as `fleet plane` or `fleet node`, once `fleet.exe` itself is from this release or later. An older hard-linked `fleet.exe` keeps the old behaviour until you replace it as described above.
+
 ## v0.1.0-beta.3 (2026-12-14)
 
 ### Upgrading from beta.2
