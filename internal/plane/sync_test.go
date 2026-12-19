@@ -126,11 +126,13 @@ func TestSyncAndDownload(t *testing.T) {
 		t.Fatal("relative source accepted")
 	}
 
-	// Remote agents cannot reach the plane machine's files.
+	// Only callers known to be local can reach the plane machine's files.
 	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": "fleet_sync", "arguments": map[string]any{"source": src, "node": "node-a"}}})
-	if res := string(h.p.MCP().Handle(plane.WithVia(context.Background(), "token:laptop"), b)); !strings.Contains(res, "only available to local agents") {
-		t.Fatalf("remote agent allowed to sync: %s", res)
+	for _, ctx := range []context.Context{plane.WithVia(context.Background(), "token:laptop"), context.Background()} {
+		if res := string(h.p.MCP().Handle(ctx, b)); !strings.Contains(res, "only available to local agents") {
+			t.Fatalf("restricted caller allowed to sync: %s", res)
+		}
 	}
 }
 

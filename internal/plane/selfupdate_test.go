@@ -142,7 +142,7 @@ func TestUpdatePlaneFromDashboard(t *testing.T) {
 	os.WriteFile(filepath.Join(bin, "fleet-node"), []byte(fake("fleet-node", "v0.1.0")), 0o755)
 	var restarted atomic.Int32
 	p, st := newTestPlane(t, Config{Executable: exe, Restart: func() { restarted.Add(1) }})
-	api := httptest.NewServer(p.AdminHandler())
+	api := httptest.NewServer(p.SocketHandler())
 	defer api.Close()
 
 	post := func(path, body string) (int, map[string]any) {
@@ -183,7 +183,7 @@ func TestUpdatePlaneFromDashboard(t *testing.T) {
 		t.Errorf("restarted %d times", restarted.Load())
 	}
 	entries, _ := st.Audit(context.Background(), store.AuditQuery{})
-	if len(entries) == 0 || entries[0].Tool != "plane.update" || entries[0].Via != "dashboard" ||
+	if len(entries) == 0 || entries[0].Tool != "plane.update" || entries[0].Via != "cli" ||
 		!strings.Contains(entries[0].Command, "v0.1.0 -> v0.2.0") {
 		t.Errorf("audit: %+v", entries)
 	}

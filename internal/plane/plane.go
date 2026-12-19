@@ -15,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,9 @@ const DefaultTokenTTL = 15 * time.Minute
 type Peer struct {
 	NodeID string // stable Tailscale node ID
 	Name   string // Tailscale machine name, for logs
+	// Login is the device's user's login, or its tags if it is tagged.
+	Login string
+	Addrs []netip.Addr // its tailnet addresses
 }
 
 // Identity resolves the tailnet peer behind a remote address.
@@ -123,6 +127,13 @@ type Plane struct {
 	revokes   int                    // revocations ever started, to spot one during register
 	closed    bool
 	lastPrune time.Time
+	// refused holds the tailnet devices refused the dashboard, by Tailscale
+	// ID, for AllowDashboard.
+	refused map[string]Peer
+	// onMachine says, by node ID, whether a node's last connection came from
+	// an address of the plane's own machine. It is unset until the node first
+	// connects after the plane starts.
+	onMachine map[string]bool
 }
 
 // New returns a Plane. Call Close to drop all sessions.
@@ -146,6 +157,7 @@ func New(cfg Config) *Plane {
 		restart:     cfg.Restart,
 		sessions:    make(map[string]*session),
 		revoking:    make(map[string]*revocation),
+		onMachine:   make(map[string]bool),
 	}
 	if len(p.binaries.Dirs) == 0 && len(p.binaries.Defaults) == 0 {
 		p.binaries.Defaults = DefaultBinaryDirs("")
@@ -409,6 +421,10 @@ func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
 		conn.Close(websocket.StatusPolicyViolation, "authentication failed")
 		return
 	}
+	onMachine := ownAddress(peer.Addrs)
+	p.mu.Lock()
+	p.onMachine[node.ID] = onMachine
+	p.mu.Unlock()
 
 	s := &session{
 		plane: p, conn: conn, nodeID: node.ID, peer: peer,

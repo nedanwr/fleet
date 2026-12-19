@@ -73,6 +73,8 @@ If you run on a *different* machine on the tailnet, use the HTTP endpoint instea
 claude mcp add --transport http --scope user fleet https://fleet.<tailnet>.ts.net/mcp --header "Authorization: Bearer <token>"
 ```
 
+A token cannot use the plane's own machine: its built-in node, or another node there that the plane recognises by tailnet address or hostname. It misses a node there with a different hostname whose Tailscale has no network interface (userspace networking).
+
 **Check:** you have tools named `fleet_machines`, `fleet_exec` and so on. Call `fleet_machines`: it lists at least the main machine.
 
 ## 4. Add the user's other machines

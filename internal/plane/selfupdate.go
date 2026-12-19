@@ -200,7 +200,7 @@ func (p *Plane) UpdatePlane(ctx context.Context, v string) (PlaneUpdateResult, e
 	} else {
 		what = s.Describe()
 	}
-	if aerr := p.auditPlaneUpdate(context.WithoutCancel(ctx), "dashboard", start, what, msg); aerr != nil {
+	if aerr := p.auditPlaneUpdate(context.WithoutCancel(ctx), viaOf(ctx), start, what, msg); aerr != nil {
 		p.log.Warn("writing audit log", "err", aerr)
 	}
 	if err != nil {

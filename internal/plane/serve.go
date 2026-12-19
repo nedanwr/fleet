@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -218,9 +219,14 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		}()
 	}
 	for name, ln := range listeners {
-		serve(name, ln, p.Handler())
+		var h http.Handler = p.Handler()
+		if name == "https" && o.UIAddr != "" {
+			h = p.TailnetHandler(o.UI, dnsName)
+			log.Info("dashboard on the tailnet: https://" + dnsName + " for devices allowed with 'fleet plane dashboard allow'")
+		}
+		serve(name, ln, h)
 	}
-	serve("admin", adminLn, p.AdminHandler())
+	serve("admin", adminLn, p.SocketHandler())
 	uiURL := ""
 	if o.UIAddr != "" {
 		host, _, err := net.SplitHostPort(o.UIAddr)
@@ -313,5 +319,13 @@ func (t TailscaleIdentity) WhoIs(ctx context.Context, remoteAddr string) (Peer, 
 	if name == "" {
 		name = strings.SplitN(res.Node.Name, ".", 2)[0]
 	}
-	return Peer{NodeID: string(res.Node.StableID), Name: name}, nil
+	login := strings.Join(res.Node.Tags, ",")
+	if !res.Node.IsTagged() && res.UserProfile != nil {
+		login = res.UserProfile.LoginName
+	}
+	var addrs []netip.Addr
+	for _, a := range res.Node.Addresses {
+		addrs = append(addrs, a.Addr())
+	}
+	return Peer{NodeID: string(res.Node.StableID), Name: name, Login: login, Addrs: addrs}, nil
 }

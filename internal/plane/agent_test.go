@@ -86,7 +86,7 @@ func (h *harness) tool(name string, args any) toolResult {
 		"params": map[string]any{"name": name, "arguments": args}})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out := h.p.MCP().Handle(plane.WithVia(ctx, "test"), b)
+	out := h.p.MCP().Handle(plane.WithVia(ctx, "local"), b)
 	var res struct {
 		Result struct {
 			Content []struct{ Text string } `json:"content"`
@@ -261,7 +261,7 @@ func TestAgentTools(t *testing.T) {
 	}
 	var sawExec, sawFail bool
 	for _, e := range entries {
-		if e.Via != "test" {
+		if e.Via != "local" {
 			t.Fatalf("via %q", e.Via)
 		}
 		if e.Tool == "fleet.exec" && e.Command == "seq 1 20000" && e.ExitCode != nil && *e.ExitCode == 0 &&

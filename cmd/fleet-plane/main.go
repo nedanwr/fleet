@@ -47,6 +47,7 @@ Commands:
   audit      Show the audit log of agent tool calls
   mcp-token  Create, list or revoke tokens for the tailnet MCP endpoint
   secret     Set, list or remove secrets in the vault
+  dashboard  Allow, list or revoke tailnet devices that may open the dashboard (needs --https)
   update     Update the plane itself to the newest release (nodes: 'fleet node update')
   revoke     Revoke a node's key and drop its connection
   version    Print build information
@@ -108,6 +109,8 @@ func run(args []string) int {
 		err = mcpToken(rest)
 	case "secret", "secrets":
 		err = secret(rest)
+	case "dashboard":
+		err = dashboard(rest)
 	case "version", "--version", "-v":
 		ui := "none"
 		if web.Built() {
@@ -612,6 +615,62 @@ func mcpToken(args []string) error {
 		return nil
 	}
 	return fmt.Errorf("unknown action %q; use create, list or revoke", action)
+}
+
+func dashboard(args []string) error {
+	fs, state := flags("dashboard", "")
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage:\n"+
+			"  fleet plane dashboard allow [flags] <tailscale-id>\n"+
+			"  fleet plane dashboard list [flags]\n"+
+			"  fleet plane dashboard revoke [flags] <tailscale-id>\n\n"+
+			"A tailnet device opens the dashboard at the plane's https:// name (serve\n"+
+			"--https) once allowed; the page it is refused shows its Tailscale ID.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		if err := fs.Parse(args); err != nil { // -h, --help
+			return err
+		}
+		fs.Usage()
+		return fmt.Errorf("expected allow, list or revoke")
+	}
+	action := args[0]
+	n, ok := map[string]int{"allow": 1, "list": 0, "revoke": 1}[action]
+	if !ok {
+		fs.Usage()
+		return fmt.Errorf("unknown action %q; use allow, list or revoke", action)
+	}
+	ac, ctx, cancel, err := adminCmd(fs, state, args[1:], n, n, "wrong number of arguments")
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	switch action {
+	case "allow":
+		d, err := ac.AllowDashboard(ctx, fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "%+q (%s) may now open the dashboard while it is %+q and not a node.\n", d.Name, d.TailscaleID, d.Login)
+		return nil
+	case "revoke":
+		if err := ac.DisallowDashboard(ctx, fs.Arg(0)); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "%s may no longer open the dashboard.\n", fs.Arg(0))
+		return nil
+	}
+	list, err := ac.DashboardDevices(ctx)
+	if err != nil {
+		return err
+	}
+	tw := table("TAILSCALE ID\tNAME\tLOGIN\tALLOWED")
+	for _, d := range list {
+		// %+q: the device's owner chose these.
+		fmt.Fprintf(tw, "%s\t%+q\t%+q\t%s\n", d.TailscaleID, d.Name, d.Login, d.AllowedAt.Local().Format("2006-01-02"))
+	}
+	return tw.Flush()
 }
 
 // stringList is a repeatable string flag.

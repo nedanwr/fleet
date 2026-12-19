@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -223,9 +225,72 @@ func TestLocalNode(t *testing.T) {
 		t.Fatalf("nodes: %+v", nodes)
 	}
 	// Agents can use it like any node.
-	posixOnly(t)
-	if got := h.mustTool("fleet_exec", map[string]any{"node": id, "command": "echo hi from local"}); !strings.Contains(got, "hi from local") {
+	if host == "" {
+		t.Skip("this machine has no hostname")
+	}
+	// The other nodes' names start with this machine's but differ from it;
+	// namesake differs only in case and suffix.
+	name, _, _ := strings.Cut(host, ".")
+	other, twin, namesake := name+"-other", name+"-twin", strings.ToUpper(name)+"."+host
+	long := "echo 'hi from local'; seq 1 20000" // trimmed, so it gets a handle
+	if runtime.GOOS == "windows" {
+		long = "echo 'hi from local'; 1..20000"
+	}
+	got := h.mustTool("fleet_exec", map[string]any{"node": id, "command": long})
+	if !strings.Contains(got, "hi from local") {
 		t.Fatalf("exec on the local node: %s", got)
+	}
+	handle := match(t, handleRE, got)
+	// A remote token may use other nodes, but not this one, not even in "all".
+	h.startNode(other)
+	remote := func(name string, args any) string {
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": name, "arguments": args}})
+		return string(h.p.MCP().Handle(plane.WithVia(ctx, "token:laptop"), b))
+	}
+	for _, args := range []map[string]any{{"node": id}, {"node": host}, {"nodes": []string{"all"}}} {
+		args["command"] = "echo hi from local"
+		tool := map[bool]string{true: "fleet_exec_many", false: "fleet_exec"}[args["nodes"] != nil]
+		if got := remote(tool, args); !strings.Contains(got, "remote MCP tokens cannot use") {
+			t.Fatalf("remote %s %v: %s", tool, args, got)
+		}
+	}
+	if got := remote("fleet_exec", map[string]any{"node": other, "command": "echo 'hi from other'"}); !strings.Contains(got, "hi from other") {
+		t.Fatalf("remote exec on another node: %s", got)
+	}
+	// Nor one the plane judges to run on its machine, by tailnet address
+	// (none counts as ours) or hostname, or cannot judge yet; a local agent may.
+	var own netip.Addr
+	ifs, _ := net.InterfaceAddrs()
+	for _, ia := range ifs {
+		if n, ok := ia.(*net.IPNet); ok && n.IP.To4() != nil {
+			own, _ = netip.AddrFromSlice(n.IP.To4())
+		}
+	}
+	for n, addrs := range map[string][]netip.Addr{twin: {own}, twin + "-mapped": {netip.AddrFrom16(own.As16())}, twin + "-silent": {}} {
+		h.dev.set("ts-" + n)
+		h.dev.addrs.Store(addrs)
+		h.startNode(n)
+	}
+	h.dev.addrs.Store(elsewhere)
+	h.dev.set("ts-namesake")
+	h.startNode(namesake)
+	h.dev.set("ts-unseen")
+	_, unseen := h.pair() // it reports this machine's hostname, like the local node
+	if got := h.tool("fleet_context", map[string]any{"node": host}).text; !strings.Contains(got, "use a node ID: ") || !strings.Contains(got, id) || !strings.Contains(got, unseen.NodeID) {
+		t.Fatalf("shared hostname: %s", got)
+	}
+	for ref, want := range map[string]string{twin: "runs on the plane's own", twin + "-mapped": "runs on the plane's own",
+		twin + "-silent": "runs on the plane's own", namesake: "runs on the plane's own", unseen.NodeID: "has not connected"} {
+		if got := remote("fleet_context", map[string]any{"node": ref}); !strings.Contains(got, want) {
+			t.Fatalf("remote context on %s: %s", ref, got)
+		}
+		if ref != unseen.NodeID {
+			h.mustTool("fleet_exec", map[string]any{"node": ref, "command": "echo hi"}, "hi")
+		}
+	}
+	if got := remote("fleet_output", map[string]any{"handle": handle}); !strings.Contains(got, "cannot use") {
+		t.Fatalf("remote output of the local node: %s", got)
 	}
 
 	// Revoked, it stops and stays gone on the next start.
@@ -238,6 +303,11 @@ func TestLocalNode(t *testing.T) {
 	if err := h.p.StartLocalNode(ctx, dir); err != nil || h.p.LocalNodeID() != "" {
 		t.Fatalf("revoked local node restarted: %v", err)
 	}
+	// Its output stays the local agent's alone once it is revoked.
+	if got := remote("fleet_output", map[string]any{"handle": handle}); !strings.Contains(got, "cannot read") {
+		t.Fatalf("remote output of the revoked local node: %s", got)
+	}
+	h.mustTool("fleet_output", map[string]any{"handle": handle}, "hi from local")
 }
 
 func TestLocalNodeIdentityNotReachableFromTailnet(t *testing.T) {
@@ -349,6 +419,109 @@ func TestDashboard(t *testing.T) {
 	}
 	if code, _ := do("POST", "/mcp", "", "", true, "{}"); code != 404 {
 		t.Fatalf("MCP on the dashboard: %d", code)
+	}
+}
+
+func TestTailnetDashboard(t *testing.T) {
+	h := newHarness(t)
+	h.dev.set("ts-node")
+	h.startNode("plain")
+	h.dev.set("ts-laptop")
+	const host = "fleet.example.ts.net"
+	srv := httptest.NewServer(h.p.TailnetHandler(fstest.MapFS{"index.html": {Data: []byte("<title>Fleet")}}, host))
+	defer srv.Close()
+	local := httptest.NewServer(h.p.UIHandler(nil))
+	defer local.Close()
+	socket := httptest.NewServer(h.p.SocketHandler())
+	defer socket.Close()
+	do := func(method, url, host, origin, body string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, url, strings.NewReader(body))
+		req.Host = host
+		req.Header.Set(plane.UIHeader, "1")
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+
+	// Unknown: refused everything, told how to allow it.
+	if code, body := do("GET", srv.URL+"/", host, "", ""); code != 403 || !strings.Contains(body, "fleet plane dashboard allow ts-laptop") {
+		t.Fatalf("unapproved index: %d %s", code, body)
+	}
+	if code, body := do("GET", srv.URL+"/admin/nodes", host, "", ""); code != 403 || strings.Contains(body, "plain") {
+		t.Fatalf("unapproved admin API: %d %s", code, body)
+	}
+	if code, body := do("POST", socket.URL+"/admin/dashboard/devices/ts-laptop", "", "", ""); code != 200 || !strings.Contains(body, "owner@example.com") {
+		t.Fatalf("allow: %d %s", code, body)
+	}
+	for _, c := range []struct {
+		method, url, host, origin string
+		want                      int
+	}{
+		{"GET", srv.URL + "/", host, "", 200},
+		{"GET", srv.URL + "/admin/nodes", "100.64.0.1", "", 403},
+		{"GET", srv.URL + "/admin/nodes", "localhost", "", 403},
+		{"POST", srv.URL + "/admin/tokens", host, "http://" + host, 403},
+		{"POST", srv.URL + "/admin/tokens", host, "https://" + host, 200},
+		// Node endpoints answer as before, never with the dashboard.
+		{"GET", srv.URL + "/v1/pair", host, "", 405},
+		{"GET", srv.URL + "/dl/fleet-node/%2e%2e/amd64", host, "", 404},
+		{"GET", srv.URL + "/dl/fleet-node", host, "", 404},
+		{"POST", srv.URL + "/mcp", host, "", 401},
+		// Socket only: neither dashboard can manage devices or forge the
+		// CLI's audit entries.
+		{"GET", srv.URL + "/admin/dashboard/devices", host, "", 404},
+		{"POST", srv.URL + "/admin/plane/update/audit", host, "https://" + host, 404},
+		{"GET", local.URL + "/admin/dashboard/devices", "", "", 404},
+		{"POST", local.URL + "/admin/dashboard/devices/ts-other", "", "", 404},
+		{"POST", local.URL + "/admin/plane/update/audit", "", "", 404},
+		{"GET", socket.URL + "/admin/dashboard/devices", "", "", 200},
+	} {
+		if code, body := do(c.method, c.url, c.host, c.origin, "{}"); code != c.want {
+			t.Errorf("%s %s Host %s Origin %q: %d %s", c.method, c.url, c.host, c.origin, code, body)
+		}
+	}
+	// Actions are audited with who did them.
+	do("PUT", srv.URL+"/admin/nodes/plain/elevation", host, "https://"+host, `{"elevation":"off"}`)
+	if a, _ := h.st.Audit(context.Background(), store.AuditQuery{}); len(a) == 0 || a[0].Via != "dashboard:owner@example.com/ts-laptop" {
+		t.Fatalf("audit: %+v", a)
+	}
+
+	// The approval is the device's alone, and only while it keeps its user.
+	h.dev.set("ts-phone")
+	if code, _ := do("GET", srv.URL+"/", host, "", ""); code != 403 {
+		t.Fatalf("another device of the same user: %d", code)
+	}
+	h.dev.set("") // WhoIs fails
+	if code, _ := do("GET", srv.URL+"/", host, "", ""); code != 403 {
+		t.Fatalf("unknown identity: %d", code)
+	}
+	h.dev.set("ts-laptop")
+	h.dev.login.Store("tag:server")
+	if code, _ := do("GET", srv.URL+"/", host, "", ""); code != 403 {
+		t.Fatalf("retagged device: %d", code)
+	}
+	h.dev.login.Store("")
+	// Pairing ends it for good: revoking the node does not restore it.
+	h.startNode("laptop")
+	if code, body := do("GET", srv.URL+"/admin/plane", host, "", ""); code != 403 || !strings.Contains(body, "is a Fleet node") {
+		t.Fatalf("paired device: %d %s", code, body)
+	}
+	ns, _ := h.p.Nodes(context.Background())
+	for _, n := range ns {
+		if n.Hostname == "laptop" {
+			h.p.Revoke(context.Background(), n.ID)
+		}
+	}
+	if code, body := do("GET", srv.URL+"/", host, "", ""); code != 403 || !strings.Contains(body, "dashboard allow ts-laptop") {
+		t.Fatalf("revoked node: %d %s", code, body)
 	}
 }
 
