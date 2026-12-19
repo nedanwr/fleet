@@ -63,7 +63,7 @@ const agents: ReadonlyArray<{ value: Agent; label: string }> = [
 const localSnippet = (agent: Agent): { text: string; where: string } => {
   switch (agent) {
     case "claude":
-      return { where: "In a terminal:", text: "claude mcp add fleet -- fleet plane mcp" }
+      return { where: "In a terminal:", text: "claude mcp add --scope user fleet -- fleet plane mcp" }
     case "codex":
       return { where: "In a terminal:", text: "codex mcp add fleet -- fleet plane mcp" }
     case "cursor":
@@ -79,7 +79,7 @@ const remoteSnippets = (agent: Agent, url: string, token: string): ReadonlyArray
     case "claude":
       return [{
         where: "In a terminal on the agent's machine:",
-        text: `claude mcp add --transport http fleet ${url} --header "Authorization: Bearer ${token}"`
+        text: `claude mcp add --transport http --scope user fleet ${url} --header "Authorization: Bearer ${token}"`
       }]
     case "codex":
       return [

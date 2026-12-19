@@ -55,7 +55,7 @@ Commands:
 The dashboard runs at http://localhost:7700 while 'serve' is running.
 
 Connect a local agent:
-  claude mcp add fleet -- fleet plane mcp
+  claude mcp add --scope user fleet -- fleet plane mcp
   codex mcp add fleet -- fleet plane mcp
 
 Run 'fleet plane <command> -h' for a command's flags.
@@ -361,7 +361,7 @@ func mcpStdio(args []string) error {
 		fmt.Fprintf(fs.Output(), "Usage: fleet plane mcp [flags]\n\n"+
 			"Serves the Model Context Protocol on stdin and stdout, forwarding to the\n"+
 			"running 'fleet plane serve' over its admin socket. Agents start it themselves:\n\n"+
-			"  claude mcp add fleet -- fleet plane mcp\n"+
+			"  claude mcp add --scope user fleet -- fleet plane mcp\n"+
 			"  codex mcp add fleet -- fleet plane mcp\n\nFlags:\n")
 		fs.PrintDefaults()
 	}

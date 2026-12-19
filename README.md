@@ -43,7 +43,7 @@ or by letting the plane install over SSH with your own ssh config and agent (als
 Connect your agent (the dashboard's **Connect agent** page has snippets for Claude Code, Codex and Cursor, and creates tokens for remote agents):
 
 ```sh
-claude mcp add fleet -- fleet plane mcp     # Claude Code
+claude mcp add --scope user fleet -- fleet plane mcp  # Claude Code
 codex mcp add fleet -- fleet plane mcp      # Codex
 ```
 
