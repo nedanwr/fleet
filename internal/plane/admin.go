@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/gateway"
@@ -594,22 +595,44 @@ func (c *AdminClient) DeleteSecret(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodDelete, "/admin/secrets/"+url.PathEscape(name), nil, nil)
 }
 
+// mcpBridgeWait bounds how long MCPBridge waits for a plane that is still
+// starting. Its admin socket opens only after the tailnet join, which took
+// 18s on a loaded boot.
+var mcpBridgeWait = 30 * time.Second
+
 // MCPBridge returns a function that forwards one JSON-RPC message to the
 // plane's MCP endpoint and returns the answer, for the stdio bridge. It has
 // no timeout: tool calls may run for minutes, and cancelling ctx cancels
-// the call.
+// the call. Until it first reaches the plane, it retries a failed dial for
+// up to mcpBridgeWait; a failed dial sent nothing, so no message is
+// delivered twice.
 func MCPBridge(socket string) func(ctx context.Context, msg []byte) ([]byte, error) {
 	hc := unixClient(socket, 0)
+	var reached atomic.Bool
 	return func(ctx context.Context, msg []byte) ([]byte, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://plane"+MCPPath, bytes.NewReader(msg))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		res, err := hc.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("fleet-plane is not reachable at %s; start it with 'fleet plane serve' (%v)", socket, err)
+		deadline := time.Now().Add(mcpBridgeWait)
+		var res *http.Response
+		for {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://plane"+MCPPath, bytes.NewReader(msg))
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			if res, err = hc.Do(req); err == nil {
+				reached.Store(true)
+				break
+			}
+			// Give up rather than dial at or past the deadline.
+			var op *net.OpError
+			if reached.Load() || !errors.As(err, &op) || op.Op != "dial" || errors.Is(err, os.ErrPermission) || time.Until(deadline) <= 250*time.Millisecond {
+				return nil, fmt.Errorf("fleet-plane is not reachable at %s; start it with 'fleet plane serve' (%v)", socket, err)
+			}
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		defer res.Body.Close()
 		body, err := io.ReadAll(res.Body)

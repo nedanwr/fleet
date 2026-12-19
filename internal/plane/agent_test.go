@@ -342,22 +342,28 @@ func TestMCPOverHTTP(t *testing.T) {
 	}
 }
 
+// TestMCPBridge starts the bridge before the plane opens its socket, as an
+// agent started at login may.
 func TestMCPBridge(t *testing.T) {
 	h := newHarness(t)
 	sock := shortSocket(t)
+	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}` + "\n" +
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n")
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	bridge := plane.MCPBridge(sock)
+	go func() { done <- mcpRelay(context.Background(), in, &out, bridge) }()
+	time.Sleep(300 * time.Millisecond)
 	ln, err := plane.ListenAdmin(sock)
 	if err != nil {
 		t.Skipf("unix sockets unavailable: %v", err)
 	}
 	srv := &http.Server{Handler: h.p.AdminHandler()}
+	srv.SetKeepAlivesEnabled(false) // so the probe below dials afresh
 	go srv.Serve(ln)
 	defer srv.Close()
-
-	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}` + "\n" +
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
-		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n")
-	var out bytes.Buffer
-	if err := mcpRelay(context.Background(), in, &out, plane.MCPBridge(sock)); err != nil {
+	if err := recv(t, done); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
@@ -365,7 +371,15 @@ func TestMCPBridge(t *testing.T) {
 		t.Fatalf("bridge output:\n%s", out.String())
 	}
 
+	// Once reached, a plane that goes away fails at once, without the wait.
+	srv.Close()
+	start := time.Now()
+	if _, err := bridge(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"method":"ping"}`)); time.Since(start) > 5*time.Second || !strings.Contains(fmt.Sprint(err), "dial unix") {
+		t.Fatalf("plane gone after %v: %v", time.Since(start), err)
+	}
+
 	// With no plane listening, requests get a JSON-RPC error, not silence.
+	plane.SetMCPBridgeWait(t, 300*time.Millisecond)
 	out.Reset()
 	in = strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"ping"}` + "\n")
 	mcpRelay(context.Background(), in, &out, plane.MCPBridge(sock+".gone"))

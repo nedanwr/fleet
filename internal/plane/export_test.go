@@ -1,5 +1,10 @@
 package plane
 
+import (
+	"testing"
+	"time"
+)
+
 // PendingCalls returns a probe counting the calls the plane has open on
 // nodeID's current session, which it keeps watching after the session ends.
 func (p *Plane) PendingCalls(nodeID string) func() int {
@@ -36,4 +41,12 @@ func (p *Plane) DropFeatures(nodeID string) (restore func()) {
 	old := h.Features
 	h.Features = nil
 	return func() { h.Features = old }
+}
+
+// SetMCPBridgeWait sets how long MCPBridge waits for a plane to start, until
+// the test ends.
+func SetMCPBridgeWait(t testing.TB, d time.Duration) {
+	old := mcpBridgeWait
+	mcpBridgeWait = d
+	t.Cleanup(func() { mcpBridgeWait = old })
 }
