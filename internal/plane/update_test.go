@@ -51,9 +51,9 @@ func TestUpdateNode(t *testing.T) {
 	asset := release.AssetName("fleet-node", runtime.GOOS, runtime.GOARCH)
 	binary := strings.Repeat("new node binary ", 50000) // several input chunks
 	got := make(chan []byte, 1)
-	// The node reconnects as the new version; it greets the plane with this.
+	// The node greets the plane with this.
 	defer func(v string) { version.Version = v }(version.Version)
-	version.Version = "v0.2.0"
+	version.Version = "v0.1.0"
 	var h *harness
 	var restart atomic.Bool
 	restart.Store(true)
@@ -98,6 +98,8 @@ func TestUpdateNode(t *testing.T) {
 		t.Errorf("old node's exec: %+v", r)
 	}
 
+	// Its old worker reconnects first, before its restart; then the new one.
+	time.AfterFunc(800*time.Millisecond, func() { version.Version = "v0.2.0"; h.p.Disconnect(id) })
 	res, err := h.p.UpdateNode(context.Background(), "box")
 	if err != nil {
 		t.Fatal(err)

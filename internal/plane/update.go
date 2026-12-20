@@ -293,6 +293,10 @@ func (p *Plane) awaitUpdated(ctx context.Context, t *target, old *session, want 
 		case closed:
 			return proto.Errorf(proto.CodeUnavailable, "the plane shut down before %s came back", t.Hostname)
 		case s != nil && s != old && want != "" && s.software != want:
+			// The old worker may reconnect before its supervisor restarts it.
+			if s.software == t.Profile.Software && time.Now().Before(deadline) {
+				break
+			}
 			return proto.Errorf(proto.CodeUnavailable, "%s came back on %s, not %s; see the fleet-node log on it", t.Hostname, s.software, want)
 		case s != nil && s != old:
 			res.To = s.software
