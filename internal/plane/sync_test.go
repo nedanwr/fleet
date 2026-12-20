@@ -138,12 +138,68 @@ func TestSyncAndDownload(t *testing.T) {
 
 func TestSyncSeveralNodes(t *testing.T) {
 	h := newHarness(t)
-	h.startNode("node-a")
+	wsA := h.startNode("node-a")
 	h.dev.set("ts-2")
-	h.startNode("node-b")
+	wsB := h.startNode("node-b")
 	src := t.TempDir()
 	writeFile(t, src, "f.txt", "x")
+	writeFile(t, src, "sub/g.txt", "y")
 	h.mustTool("fleet_sync", map[string]any{"source": src, "nodes": []string{"all"}}, "node-a: synced", "node-b: synced")
+
+	// Copy between nodes: into an existing directory, files in the way are
+	// overwritten and others kept, as fleet_download does.
+	src = filepath.Base(src)
+	writeFile(t, wsA, src+"/f.txt", "from a")
+	writeFile(t, wsB, "copy/f.txt", "old")
+	writeFile(t, wsB, "copy/mine.txt", "keep me")
+	h.mustTool("fleet_copy", map[string]any{"from": "node-a", "path": src, "to": "node-b", "dest": "copy"},
+		"Copied node-a:", "-> node-b:"+filepath.Join(wsB, "copy"), "2 file(s)")
+	for rel, want := range map[string]string{"f.txt": "from a", "sub/g.txt": "y", "mine.txt": "keep me"} {
+		if b, _ := os.ReadFile(filepath.Join(wsB, "copy", filepath.FromSlash(rel))); string(b) != want {
+			t.Fatalf("copy/%s = %q, want %q", rel, b, want)
+		}
+	}
+	entries, _ := h.st.Audit(context.Background(), store.AuditQuery{Limit: 2})
+	if len(entries) != 2 || entries[0].Tool != tools.Copy || entries[1].Hostname == entries[0].Hostname ||
+		entries[0].Command != entries[1].Command || !strings.Contains(entries[0].Command, "node-a:"+src+" -> node-b:copy") {
+		t.Fatalf("audit: %+v", entries)
+	}
+	// A file into an existing directory, then to a new name.
+	h.mustTool("fleet_copy", map[string]any{"from": "node-b", "path": "copy/mine.txt", "to": "node-a", "dest": src + "/sub"})
+	h.mustTool("fleet_copy", map[string]any{"from": "node-a", "path": src + "/sub/mine.txt", "to": "node-b", "dest": "renamed.txt"})
+	if b, _ := os.ReadFile(filepath.Join(wsB, "renamed.txt")); string(b) != "keep me" {
+		t.Fatalf("renamed.txt = %q", b)
+	}
+	// A destination that fails ends the copy with its error.
+	if r := h.tool("fleet_copy", map[string]any{"from": "node-a", "path": src, "to": "node-b", "dest": "copy/f.txt"}); !r.isError || !strings.Contains(r.text, "node-b:") {
+		t.Fatalf("copy onto a file: %s", r.text)
+	}
+	// Refused: a file in the way of a directory, an empty dest, a copy within
+	// one node, an empty directory onto a file.
+	writeFile(t, wsB, "other/sub", "a file")
+	os.MkdirAll(filepath.Join(wsA, "empty"), 0o755)
+	for _, c := range []struct{ from, path, to, dest, want string }{
+		{"node-a", src, "node-b", "other", "refusing to replace"},
+		{"node-a", src, "node-b", "", "dest is required"},
+		{"node-a", src + "/f.txt", "node-a", "same.txt", "node-a is both the source and the destination"},
+		{"node-a", "empty", "node-b", "copy/f.txt", "node-b:"},
+	} {
+		r := h.tool("fleet_copy", map[string]any{"from": c.from, "path": c.path, "to": c.to, "dest": c.dest})
+		if !r.isError || !strings.Contains(r.text, c.want) {
+			t.Fatalf("copy %v: %s", c, r.text)
+		}
+	}
+	for rel, want := range map[string]string{"copy/f.txt": "from a", "other/sub": "a file"} {
+		if b, _ := os.ReadFile(filepath.Join(wsB, filepath.FromSlash(rel))); string(b) != want {
+			t.Fatalf("failed copy changed %s to %q", rel, b)
+		}
+	}
+	if exists(filepath.Join(wsA, "same.txt")) {
+		t.Fatal("refused copy within one node wrote its destination")
+	}
+	if h.mustTool("fleet_copy", map[string]any{"from": "node-a", "path": "empty", "to": "node-b", "dest": "new"}); !exists(filepath.Join(wsB, "new")) {
+		t.Fatal("empty directory not created")
+	}
 }
 
 // A node that asks for a path the manifest does not list gets nothing.

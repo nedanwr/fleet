@@ -566,7 +566,7 @@
             },
             "delete": {
               "type": "boolean",
-              "description": "Delete files the source no longer has (default true)"
+              "description": "Delete files on the node that the source no longer has, only in a destination fleet_sync created (default true)"
             },
             "exclude": {
               "type": "array",
@@ -628,6 +628,53 @@
           "additionalProperties": false
         },
         "name": "fleet_download"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true
+        },
+        "description": "Copy a file or directory from one node to another. path is on the from node and dest on the to node; relative paths are under that node's workspace. The data streams through the plane without being stored there. dest is treated as fleet_download treats it: a directory is copied recursively into dest (existing files there are overwritten, others kept; a file where a directory goes is an error); a file is written to dest, or into dest if that is an existing directory (dest's parent must exist). .git directories, empty subdirectories and a fleet_sync marker at the root are left out. On Unix-like nodes files keep only their executable bit (written 0644 or 0755); on Windows they get the folder's default permissions. Symlinks inside a directory are copied as links; if path itself is a symlink, a directory it points to has its contents copied, while a link to a file is copied as the link. A to node that cannot create symlinks leaves them out. To copy within one node, use cp (Copy-Item on Windows) with fleet_exec. If a copy fails partway, files already written stay.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "from": {
+              "type": "string",
+              "description": "Source node hostname or ID"
+            },
+            "path": {
+              "type": "string",
+              "description": "File or directory on the from node"
+            },
+            "to": {
+              "type": "string",
+              "description": "Destination node hostname or ID, another node than from"
+            },
+            "dest": {
+              "type": "string",
+              "description": "Path on the to node to write to"
+            },
+            "exclude": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Gitignore-style patterns to leave out of a directory"
+            },
+            "max_mb": {
+              "type": "number",
+              "description": "Fail if the content exceeds this many MB (default 1024, max 16384)"
+            }
+          },
+          "required": [
+            "from",
+            "path",
+            "to",
+            "dest"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_copy"
       },
       {
         "annotations": {

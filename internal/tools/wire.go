@@ -365,3 +365,17 @@ type DownloadResult struct {
 	Bytes   int64    `json:"bytes"`
 	Skipped []string `json:"skipped,omitempty"` // unreadable entries, with why
 }
+
+// CopyRequest is the receiving half of a copy between nodes: its input is
+// the source node's download stream, written at Dest as fleet_download
+// writes it.
+type CopyRequest struct {
+	Dest     string `json:"dest"`
+	MaxBytes int64  `json:"max_bytes"` // the limit the source was given
+}
+
+// CopyResult answers a CopyRequest.
+type CopyResult struct {
+	Path  string `json:"path"` // the file or directory written, absolute
+	Files int    `json:"files"`
+}

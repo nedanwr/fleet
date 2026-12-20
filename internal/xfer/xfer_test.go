@@ -3,7 +3,9 @@ package xfer
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -206,6 +208,35 @@ func TestExtractRefusesSymlinkParent(t *testing.T) {
 	}
 	if des, _ := os.ReadDir(outside); len(des) != 0 {
 		t.Fatal("file escaped the destination")
+	}
+}
+
+// A link replaces a file only once it exists, and Keep leaves a file that
+// is in the way of a directory.
+func TestExtractKeepsWhatItCannotReplace(t *testing.T) {
+	dst := t.TempDir()
+	for _, n := range []string{"f", "g"} {
+		os.WriteFile(filepath.Join(dst, n), []byte("old"), 0o644)
+	}
+	x := &Extractor{Root: dst, Keep: true}
+	_, err := x.Extract("f", &tar.Header{Typeflag: tar.TypeSymlink, Linkname: "g"}, nil)
+	fi, lerr := os.Lstat(filepath.Join(dst, "f"))
+	switch {
+	case lerr != nil:
+		t.Fatalf("f is gone (extract: %v)", err)
+	case err == nil && fi.Mode()&fs.ModeSymlink == 0:
+		t.Fatal("link not created")
+	case errors.Is(err, ErrSymlinkUnsupported) && !fi.Mode().IsRegular():
+		t.Fatal("file removed for a link that could not be made")
+	case err != nil && !errors.Is(err, ErrSymlinkUnsupported):
+		t.Fatal(err)
+	}
+	hdr := &tar.Header{Typeflag: tar.TypeReg, Name: "g/x", Size: 1, Mode: 0o644}
+	if _, err := x.Extract("g/x", hdr, strings.NewReader("x")); err == nil {
+		t.Fatal("file replaced by a directory")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst, "g")); string(b) != "old" {
+		t.Fatalf("g = %q", b)
 	}
 }
 

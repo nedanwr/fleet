@@ -39,7 +39,7 @@ const Instructions = `Fleet gives you hands on the user's other machines (nodes)
 - Several nodes at once: fleet_exec_many runs the same command everywhere in parallel.
 - Large output is trimmed to head and tail with a handle; fetch more with fleet_output (line ranges or grep) rather than rerunning the command.
 - fleet_snapshot gives a one-call health overview (load, memory, disk, failed services, ports, OOM kills, recent errors): use it first when diagnosing a machine.
-- Cross-platform work: fleet_sync pushes a local project to nodes (honouring .gitignore, sending only changed files), so edit locally, sync, then build and test with fleet_exec or fleet_exec_many. fleet_download pulls results back.
+- Cross-platform work: fleet_sync pushes a local project to nodes (honouring .gitignore, sending only changed files), so edit locally, sync, then build and test with fleet_exec or fleet_exec_many. fleet_download pulls results back, and fleet_copy copies files from one node to another.
 - Secrets: never ask for or paste credentials. fleet_secrets_list shows the secret names a node may use; pass them as env values like {"PGPASSWORD": "secret://prod-db"}. Values are filled in on the node and redacted from output.
 - Commands run as an unprivileged user. For admin work pass elevate=true (or start the command with sudo); never type a password. The node's elevation setting may refuse or require approval.
 - Windows nodes run PowerShell, so use PowerShell syntax there.`
@@ -97,6 +97,7 @@ func (p *Plane) MCP() *mcp.Server {
 		{tools.Ls, schema(lsArgs{}), descLs, ro, p.toolLs},
 		{tools.Sync, schema(syncArgs{}), descSync, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolSync},
 		{tools.Download, schema(downloadArgs{}), descDownload, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolDownload},
+		{tools.Copy, schema(copyArgs{}), descCopy, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolCopy},
 		{tools.SecretsList, schema(secretsListArgs{}), descSecretsList, ro, p.toolSecretsList},
 	}
 	var list []mcp.Tool

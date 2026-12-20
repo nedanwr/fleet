@@ -268,6 +268,23 @@ func ignoredBy(m *xfer.Matcher, ignore map[string]string, rel string) bool {
 	return false
 }
 
+// receive writes a download stream from another node, the receiving half
+// of fleet_copy.
+func (r *Runner) receive(_ context.Context, call *node.Call, req tools.CopyRequest) (*tools.CopyResult, error) {
+	if req.Dest == "" {
+		return nil, badRequest("dest is required")
+	}
+	dest, err := r.path(req.Dest)
+	if err != nil {
+		return nil, err
+	}
+	files, root, err := xfer.ExtractDownload(call, dest, req.MaxBytes)
+	if err != nil {
+		return nil, fileError(err)
+	}
+	return &tools.CopyResult{Path: root, Files: len(files)}, nil
+}
+
 // download streams a file or directory to the plane.
 func (r *Runner) download(ctx context.Context, call *node.Call, req tools.DownloadRequest) (*tools.DownloadResult, error) {
 	if req.Path == "" {

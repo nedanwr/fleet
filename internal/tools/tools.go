@@ -35,6 +35,7 @@ const (
 	Ls          = "fleet.ls"
 	Sync        = "fleet.sync"
 	Download    = "fleet.download"
+	Copy        = "fleet.copy"
 	SecretsList = "fleet.secrets.list"
 	Ports       = "fleet.ports"
 	Screenshot  = "fleet.screenshot"
@@ -56,6 +57,7 @@ var All = []Tool{
 	{Ls, "List a directory on a node", OnNode, true},
 	{Sync, "Push a project to a node workspace, sending deltas only", OnNode, true},
 	{Download, "Pull files or artifacts back to the main machine", OnNode, true},
+	{Copy, "Copy a file or directory from one node to another", OnNode, false},
 	{SecretsList, "Secret names available on a node", OnPlane, true},
 	{Ports, "Forward a remote port locally", OnNode, false},
 	{Screenshot, "Capture a GUI node's screen", OnNode, false},

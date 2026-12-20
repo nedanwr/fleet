@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/nedanwr/fleet/internal/tools"
 )
 
 // A transfer stream is gzip-compressed and holds a JSON header (one line)
@@ -164,7 +167,9 @@ type Extractor struct {
 	Root string
 	// Cache, if set, learns the hash of every file written.
 	Cache *HashCache
-	dirs  map[string]bool // verified directories, relative to Root
+	// Keep refuses to replace a file that is in the way of a directory.
+	Keep bool
+	dirs map[string]bool // verified directories, relative to Root
 }
 
 // Written describes one extracted entry.
@@ -191,19 +196,28 @@ func (x *Extractor) Extract(rel string, hdr *tar.Header, r io.Reader) (Written, 
 	if err := x.mkdirs(path.Dir(rel)); err != nil {
 		return Written{}, err
 	}
-	if fi, err := os.Lstat(full); err == nil && fi.IsDir() {
-		// A directory where a file now goes: replace it if it is empty.
-		if err := os.Remove(full); err != nil {
-			return Written{}, fmt.Errorf("%s: a directory is in the way", rel)
+	// place moves the finished tmp to full, replacing an empty directory.
+	place := func(tmp string) error {
+		if fi, err := os.Lstat(full); err == nil && fi.IsDir() {
+			if err := os.Remove(full); err != nil {
+				return fmt.Errorf("%s: a directory is in the way", rel)
+			}
 		}
+		return os.Rename(tmp, full)
 	}
 	switch hdr.Typeflag {
 	case tar.TypeSymlink:
-		os.Remove(full) //nolint:errcheck // absent is fine
-		if err := os.Symlink(filepath.FromSlash(hdr.Linkname), full); err != nil {
+		// Made beside the target first, so a link the OS refuses leaves
+		// what was there.
+		tmp := filepath.Join(filepath.Dir(full), ".fleet-link-"+rand.Text())
+		if err := os.Symlink(filepath.FromSlash(hdr.Linkname), tmp); err != nil {
 			if runtime.GOOS == "windows" {
 				return Written{}, fmt.Errorf("%s: %w (%v)", rel, ErrSymlinkUnsupported, err)
 			}
+			return Written{}, err
+		}
+		if err := place(tmp); err != nil {
+			os.Remove(tmp) //nolint:errcheck // best effort
 			return Written{}, err
 		}
 		return Written{Rel: rel, Path: full, Link: true}, nil
@@ -236,7 +250,7 @@ func (x *Extractor) Extract(rel string, hdr *tar.Header, r io.Reader) (Written, 
 			return Written{}, err
 		}
 	}
-	if err := os.Rename(tmp.Name(), full); err != nil {
+	if err := place(tmp.Name()); err != nil {
 		return Written{}, err
 	}
 	if x.Cache != nil {
@@ -276,6 +290,8 @@ func (x *Extractor) mkdirs(rel string) error {
 			return err
 		case fi.Mode()&fs.ModeSymlink != 0:
 			return fmt.Errorf("%s is a symlink; refusing to write through it", cur)
+		case !fi.IsDir() && x.Keep:
+			return fmt.Errorf("%s is a file; refusing to replace it with a directory", cur)
 		case !fi.IsDir():
 			if err := os.Remove(full); err != nil {
 				return err
@@ -328,4 +344,55 @@ func (x *Extractor) Remove(rel string) error {
 		delete(x.dirs, d)
 	}
 	return nil
+}
+
+// ExtractDownload unpacks a download stream into dest and returns the
+// paths written (relative to the returned root).
+func ExtractDownload(r io.Reader, dest string, limit int64) ([]string, string, error) {
+	var hdr tools.DownloadHeader
+	// The node enforces the content limit; this bounds the tar framing too.
+	tr, err := Unpack(r, &hdr, 2*limit+64<<20)
+	if err != nil {
+		return nil, "", err
+	}
+	x := &Extractor{Root: dest, Keep: true}
+	name := func(rel string) string { return rel }
+	if hdr.Dir {
+		// Up front, so an empty directory is created and checked too.
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			return nil, "", err
+		}
+	} else {
+		// A file goes to dest, or into dest if that is a directory. Its
+		// name comes from the entry: hdr.Path is in the sender's OS form.
+		name = func(rel string) string { return path.Base(rel) }
+		if fi, err := os.Stat(dest); err != nil || !fi.IsDir() {
+			x.Root = filepath.Dir(dest)
+			name = func(string) string { return filepath.Base(dest) }
+		}
+		if _, err := os.Stat(x.Root); err != nil {
+			return nil, "", fmt.Errorf("%s does not exist", x.Root)
+		}
+	}
+	var files []string
+	root := dest
+	for {
+		th, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return files, root, err
+		}
+		wr, err := x.Extract(name(th.Name), th, tr)
+		if errors.Is(err, ErrSymlinkUnsupported) {
+			continue
+		} else if err != nil {
+			return files, root, err
+		}
+		files = append(files, wr.Rel)
+		if !hdr.Dir {
+			root = wr.Path
+		}
+	}
+	return files, root, nil
 }

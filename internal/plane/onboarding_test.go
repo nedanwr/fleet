@@ -255,6 +255,12 @@ func TestLocalNode(t *testing.T) {
 			t.Fatalf("remote %s %v: %s", tool, args, got)
 		}
 	}
+	for _, args := range []map[string]any{{"from": id, "to": other}, {"from": other, "to": host}} {
+		args["path"], args["dest"] = "f", "f"
+		if got := remote("fleet_copy", args); !strings.Contains(got, "remote MCP tokens cannot use") {
+			t.Fatalf("remote fleet_copy %v: %s", args, got)
+		}
+	}
 	if got := remote("fleet_exec", map[string]any{"node": other, "command": "echo 'hi from other'"}); !strings.Contains(got, "hi from other") {
 		t.Fatalf("remote exec on another node: %s", got)
 	}

@@ -154,6 +154,8 @@ func (r *Runner) Handle(ctx context.Context, call *node.Call) (any, error) {
 		return on(ctx, call, r.sync)
 	case tools.Download:
 		return on(ctx, call, r.download)
+	case tools.Copy:
+		return on(ctx, call, r.receive)
 	}
 	return nil, proto.Errorf(proto.CodeUnsupported, "method %q not implemented by this node", call.Method)
 }
