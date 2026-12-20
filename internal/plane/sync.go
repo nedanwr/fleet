@@ -53,7 +53,7 @@ type syncArgs struct {
 	Node    string   `json:"node" desc:"Node hostname or ID"`
 	Nodes   []string `json:"nodes" desc:"Several nodes at once: hostnames or IDs, \"all\", \"tag:<tag>\" or \"os:<os>\""`
 	Dest    string   `json:"dest" desc:"Destination directory on the node; relative paths are under its workspace (default: workspace/<source name>)"`
-	Delete  *bool    `json:"delete" desc:"Delete files the source no longer has (default true)"`
+	Delete  *bool    `json:"delete" desc:"Delete files on the node that the source no longer has, only in a destination fleet_sync created (default true)"`
 	Exclude []string `json:"exclude" desc:"Extra gitignore-style patterns to leave out"`
 	DryRun  bool     `json:"dry_run" desc:"Report what would change without changing anything"`
 }

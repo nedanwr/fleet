@@ -486,7 +486,7 @@ func (p *Plane) summary(t *target) string {
 	if pr.RunAs != "" {
 		who := "runs as " + pr.RunAs
 		if pr.Elevation != "" {
-			who += " (elevation " + pr.Elevation + ")"
+			who += " (elevation " + elevationText(pr.Elevation) + ")"
 		} else {
 			who += " (no supervisor: cannot elevate)"
 		}
@@ -517,6 +517,18 @@ func indent(s, pre string) string {
 		b.WriteString(pre + line)
 	}
 	return b.String()
+}
+
+// elevationText says what a node's elevation setting means for a command:
+// nothing runs elevated unless the call asks for it.
+func elevationText(e string) string {
+	switch e {
+	case "always":
+		return "on request, without approval"
+	case "approve":
+		return "on request, with approval"
+	}
+	return e
 }
 
 const descContext = `Return one node's full profile (OS, kernel, CPUs, shell, workspace, run identity and elevation setting, package managers, toolchains, running services) and its complete FLEET.md note. Answered from the plane's cache.`
@@ -551,7 +563,7 @@ func (p *Plane) toolContext(ctx context.Context, a *audit, args json.RawMessage)
 	field("shell", pr.Shell)
 	field("workspace", pr.Workspace)
 	field("run as", pr.RunAs)
-	field("elevation", pr.Elevation)
+	field("elevation", elevationText(pr.Elevation))
 	field("fleet-node", pr.Software)
 	field("package managers", strings.Join(pr.PackageManagers, ", "))
 	if len(pr.Toolchains) > 0 {

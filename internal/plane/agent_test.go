@@ -184,7 +184,7 @@ func TestAgentTools(t *testing.T) {
 	}
 
 	// Background jobs, and a foreground call that outlives its wait.
-	out = h.mustTool("fleet_exec", map[string]any{"node": "node-a", "command": "sleep 0.3; echo bg-done", "background": true}, "still running")
+	out = h.mustTool("fleet_exec", map[string]any{"node": "node-a", "command": "sleep 0.3; echo bg-done", "background": true}, "started in the background")
 	id := match(t, jobRE, out)
 	h.mustTool("fleet_job", map[string]any{"node": "node-a", "action": "list"}, id)
 	h.mustTool("fleet_job", map[string]any{"node": "node-a", "action": "wait", "id": id}, "bg-done", "finished")
