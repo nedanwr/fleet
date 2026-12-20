@@ -216,9 +216,11 @@ func (x *Extractor) Extract(rel string, hdr *tar.Header, r io.Reader) (Written, 
 	if err := x.mkdirs(path.Dir(rel)); err != nil {
 		return Written{}, err
 	}
-	// place moves the finished tmp to full, replacing an empty directory.
+	// place moves the finished tmp to full, replacing an empty directory or,
+	// on Windows, a link: it cannot rename over a directory link.
 	place := func(tmp string) error {
-		if fi, err := os.Lstat(full); err == nil && fi.IsDir() {
+		fi, err := os.Lstat(full)
+		if err == nil && (fi.IsDir() || runtime.GOOS == "windows" && fi.Mode()&fs.ModeSymlink != 0) {
 			if err := os.Remove(full); err != nil {
 				return fmt.Errorf("%s: a directory is in the way", rel)
 			}
@@ -403,7 +405,7 @@ func ExtractDownload(r io.Reader, dest string, limit int64) (files, skipped []st
 		} else if err != nil {
 			return files, skipped, root, err
 		}
-		if hdr.Dir && IsMarker(path.Base(th.Name)) {
+		if hdr.Dir && IsMarker(th.Name) {
 			continue // an older node may send one; only fleet_sync writes it
 		}
 		rel := name(th.Name)

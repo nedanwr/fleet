@@ -202,7 +202,7 @@ func TestPackExtract(t *testing.T) {
 	// A directory download never writes a marker, which an older node may
 	// send, nor a link that may lead outside: via escapes through r.
 	pk, _ = NewPacker(&buf, tools.DownloadHeader{Dir: true})
-	for _, rel := range []string{"sub/.fleet-sync", "sub/.FLEET-SYNC", "sub/run.sh"} {
+	for _, rel := range []string{"sub/.fleet-sync", "sub/.FLEET-SYNC", "sub/.Fleet-Sync/cache.txt", "sub/run.sh"} {
 		pk.Add(rel, filepath.Join(src, "run.sh"))
 	}
 	for _, l := range [][2]string{{"sub/up", "../run.sh"}, {"sub/r", ".."}, {"sub/abs", "/etc"}, {"sub/out", "../.."}, {"sub/via", "r/.."}} {
@@ -235,8 +235,8 @@ func TestExtractRefusesSymlinkParent(t *testing.T) {
 	}
 }
 
-// A link replaces a file only once it exists, and Keep leaves a file that
-// is in the way of a directory.
+// A link replaces a file only once it exists, a directory link is replaced,
+// and Keep leaves a file that is in the way of a directory.
 func TestExtractKeepsWhatItCannotReplace(t *testing.T) {
 	dst := t.TempDir()
 	for _, n := range []string{"f", "g"} {
@@ -261,6 +261,22 @@ func TestExtractKeepsWhatItCannotReplace(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(dst, "g")); string(b) != "old" {
 		t.Fatalf("g = %q", b)
+	}
+
+	// A link to a directory is replaced, by a link and then by a file.
+	os.Mkdir(filepath.Join(dst, "d"), 0o755)
+	link := &tar.Header{Typeflag: tar.TypeSymlink, Linkname: "d"}
+	if _, err := x.Extract("l", link, nil); errors.Is(err, ErrSymlinkUnsupported) {
+		return
+	}
+	if _, err := x.Extract("l", link, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.Extract("l", &tar.Header{Typeflag: tar.TypeReg, Size: 1}, strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst, "l")); string(b) != "x" {
+		t.Fatalf("l = %q", b)
 	}
 }
 

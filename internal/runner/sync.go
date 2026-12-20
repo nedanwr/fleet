@@ -89,15 +89,15 @@ func sameDir(a, b string) bool {
 // managed reports whether fleet_sync may delete in dest: it carries a
 // marker fleet_sync wrote, or does not exist yet, or is empty. synced lists
 // the files syncs wrote there, nil if there is no list yet.
-func (r *Runner) managed(dest string) (synced map[string]bool, ok bool) {
+func (r *Runner) managed(dest string) (synced map[string]bool, ok bool, err error) {
 	if r.risky(dest) {
-		return nil, false
+		return nil, false, nil
 	}
-	if synced, ok := readSynced(dest); ok {
-		return synced, true
+	if synced, ok, err := readSynced(dest); ok || err != nil {
+		return synced, ok, err
 	}
 	des, err := os.ReadDir(dest)
-	return nil, errors.Is(err, fs.ErrNotExist) || err == nil && len(des) == 0
+	return nil, errors.Is(err, fs.ErrNotExist) || err == nil && len(des) == 0, nil
 }
 
 func (r *Runner) syncMatcher(ignore map[string]string, exclude []string) (*xfer.Matcher, xfer.RulesFunc, error) {
@@ -109,7 +109,10 @@ func (r *Runner) syncMatcher(ignore map[string]string, exclude []string) (*xfer.
 }
 
 func (r *Runner) syncPlan(dest string, del bool, man *tools.SyncManifest) (*tools.SyncPlanResult, error) {
-	synced, managed := r.managed(dest)
+	synced, managed, err := r.managed(dest)
+	if err != nil {
+		return nil, fileError(err)
+	}
 	res := &tools.SyncPlanResult{Dest: dest, Managed: managed}
 	fi, err := os.Stat(dest)
 	switch {
@@ -202,8 +205,8 @@ func (r *Runner) syncSame(full string, e tools.SyncEntry, fi fs.FileInfo) bool {
 
 func (r *Runner) syncApply(ctx context.Context, dest string, hdr *tools.SyncApplyHeader, tr *tar.Reader) (res *tools.SyncResult, err error) {
 	r.syncMu.Lock()
-	synced, managed := r.managed(dest)
-	if managed && synced == nil { // claim it first, for a concurrent apply
+	synced, managed, err := r.managed(dest)
+	if err == nil && managed && synced == nil { // claim it first, for a concurrent apply
 		err = errors.Join(os.MkdirAll(dest, 0o755), recordSynced(dest, map[string]bool{}))
 	}
 	r.syncMu.Unlock()
@@ -256,7 +259,7 @@ func (r *Runner) syncApply(ctx context.Context, dest string, hdr *tools.SyncAppl
 			return nil, badRequest("reading files: %v", err)
 		}
 		// Only this node writes a marker.
-		if xfer.IsMarker(path.Base(th.Name)) {
+		if xfer.IsMarker(th.Name) {
 			res.Skipped = append(res.Skipped, th.Name+": the name of fleet_sync's marker")
 			continue
 		}
@@ -282,31 +285,41 @@ const oldSyncNote = "This directory is kept in sync by fleet_sync. Files the sou
 
 // readSynced reads dest's marker, ok if fleet_sync wrote it: the files syncs
 // wrote, nil for an older node's. A link or any other file is not ours, and
-// only a file under our note is read past it.
-func readSynced(dest string) (synced map[string]bool, ok bool) {
+// only a file under our note is read past it. err reports a regular file
+// that could not be read.
+func readSynced(dest string) (synced map[string]bool, ok bool, err error) {
 	p := filepath.Join(dest, xfer.Marker)
 	if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
-		return nil, false
+		return nil, false, nil
 	}
-	f, _ := os.Open(p) // nil on error, and reading nil fails
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, false, err
+	}
 	defer f.Close()
-	head, _ := io.ReadAll(io.LimitReader(f, int64(len(syncNote)+1)))
-	if string(head) != syncNote+"\n" {
-		return nil, strings.HasPrefix(string(head), oldSyncNote+"\n")
+	head, err := io.ReadAll(io.LimitReader(f, int64(len(syncNote)+1)))
+	if err != nil || string(head) != syncNote+"\n" {
+		return nil, err == nil && strings.HasPrefix(string(head), oldSyncNote+"\n"), err
 	}
 	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false, err
+	}
 	synced = map[string]bool{}
 	for _, rel := range strings.FieldsFunc(string(b), func(c rune) bool { return c == '\n' }) {
 		synced[rel] = true
 	}
-	return synced, err == nil
+	return synced, true, nil
 }
 
 // recordSynced rewrites dest's marker, unless it isn't fleet_sync's, with
 // wrote and the listed files still there, no name with a newline. Hold syncMu.
 func recordSynced(dest string, wrote map[string]bool) error {
 	p := filepath.Join(dest, xfer.Marker)
-	synced, ok := readSynced(dest)
+	synced, ok, err := readSynced(dest)
+	if err != nil {
+		return err
+	}
 	if _, err := os.Lstat(p); err == nil && !ok {
 		return nil
 	}

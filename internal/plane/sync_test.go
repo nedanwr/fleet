@@ -158,6 +158,12 @@ func TestSyncAndDownload(t *testing.T) {
 			t.Fatalf("unreadable source directory: %+v", r)
 		}
 		h.mustTool("fleet_sync", map[string]any{"source": src3, "node": "node-a", "dest": "nest", "exclude": []string{"/private"}}, "up to date")
+		// So does an unreadable marker, rather than syncing as if unmanaged.
+		os.Chmod(filepath.Join(ws, "nest", ".fleet-sync"), 0)
+		r = h.tool("fleet_sync", map[string]any{"source": src3, "node": "node-a", "dest": "nest", "exclude": []string{"/private"}})
+		if !r.isError || !strings.Contains(r.text, filepath.Join(ws, "nest", ".fleet-sync")+": permission denied") {
+			t.Fatalf("unreadable marker: %+v", r)
+		}
 	}
 
 	// Download a directory and a single file back.

@@ -26,13 +26,16 @@ const IgnoreFile = ".gitignore"
 // Only a node writes one: a file of that name, at any depth, is never sent.
 const Marker = ".fleet-sync"
 
-// IsMarker reports whether a file named name is the marker: in any letter
-// case and, as Windows drops trailing dots and spaces, with them there.
+// IsMarker reports whether name, or any part of it as a slash-separated
+// path, is the marker: in any letter case and, as Windows drops trailing dots
+// and spaces, with them there.
 func IsMarker(name string) bool {
-	if runtime.GOOS == "windows" {
-		name = strings.TrimRight(name, ". ")
-	}
-	return strings.EqualFold(name, Marker)
+	return slices.ContainsFunc(strings.Split(name, "/"), func(part string) bool {
+		if runtime.GOOS == "windows" {
+			part = strings.TrimRight(part, ". ")
+		}
+		return strings.EqualFold(part, Marker)
+	})
 }
 
 // pattern is one compiled gitignore line.
