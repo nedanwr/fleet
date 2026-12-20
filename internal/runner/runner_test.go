@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -174,6 +175,37 @@ func TestJobSteps(t *testing.T) {
 	}
 }
 
+// PowerShell errors arrive as text, not CLIXML, and a command keeps its
+// quotes, both wrapped and run directly (as the supervisor does).
+func TestPowerShellCommand(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("PowerShell test")
+	}
+	const command = `Write-Output "it's \a ""quoted"" café\"; Write-Error boom`
+	check := func(stdout, stderr []byte) {
+		t.Helper()
+		if strings.TrimSpace(string(stdout)) != `it's \a "quoted" café\` ||
+			!strings.Contains(string(stderr), "boom") || strings.Contains(string(stderr), "CLIXML") {
+			t.Fatalf("stdout %q stderr %q", stdout, stderr)
+		}
+	}
+	// Default caps: the error text is longer than newRunner keeps.
+	r := New(Options{Workspace: t.TempDir(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	steps, _ := r.buildSteps(tools.ExecRequest{Command: command})
+	sh, _ := findShell("")
+	<-r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "").done
+	stdout, _ := steps[0].stdout.Bytes()
+	stderr, _ := steps[0].stderr.Bytes()
+	check(stdout, stderr)
+
+	argv := sh.direct(command)
+	var errb bytes.Buffer
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stderr = &errb
+	stdout, _ = cmd.Output()
+	check(stdout, errb.Bytes())
+}
+
 func TestJobTimeout(t *testing.T) {
 	posixOnly(t)
 	r := newRunner(t)
@@ -224,13 +256,7 @@ func TestDisplayCommand(t *testing.T) {
 	// Another program given the same arguments may read them differently.
 	other := ps.direct(script)
 	other[0] = `C:\Temp\other.exe`
-	if got := DisplayCommand(other); !strings.HasSuffix(got, other[6]) {
-		t.Fatalf("got %q", got)
-	}
-	// Base64 direct did not build is shown as is, not decoded.
-	argv := ps.direct("")
-	argv[6] = encodePS("Remove-Item C:\\ -Recurse")
-	if got := DisplayCommand(argv); !strings.HasSuffix(got, argv[6]) {
+	if got := DisplayCommand(other); got != strings.Join(other, " ") {
 		t.Fatalf("got %q", got)
 	}
 	if got := DisplayCommand(shell{Path: "/bin/sh"}.direct("id")); got != "/bin/sh -c id" {

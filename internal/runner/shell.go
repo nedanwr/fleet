@@ -3,7 +3,6 @@ package runner
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -11,7 +10,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"unicode/utf16"
 )
 
 // shell is a command interpreter commands run in.
@@ -176,41 +174,32 @@ exit $__fleet_rc
 // $FLEET_SCRIPT and records state on exit.
 func (s shell) wrapped() []string {
 	if s.powershell() {
-		return []string{s.Path, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-			"-EncodedCommand", encodePS(psWrapper)}
+		return slices.Concat([]string{s.Path}, psFlags, []string{psWrapper})
 	}
 	return []string{s.Path, "-c", posixWrapper}
 }
 
-var psDirectFlags = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"}
+// -Command, not -EncodedCommand: with that, Windows PowerShell writes its
+// errors to a redirected stderr as CLIXML.
+var psFlags = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"}
 
 // direct returns the argv that runs command as is, without state capture,
 // for the supervisor to run elevated.
 func (s shell) direct(command string) []string {
 	if s.powershell() {
-		return slices.Concat([]string{s.Path}, psDirectFlags, []string{encodePS(psPrelude + command)})
+		return slices.Concat([]string{s.Path}, psFlags, []string{psPrelude + command})
 	}
 	return []string{s.Path, "-c", command}
 }
 
 // DisplayCommand renders an elevation request's argv for an admin to
-// approve. For an argv direct built for PowerShell it shows the script as
-// "-Command <script>" in place of "-EncodedCommand <base64>" and leaves out
-// the fixed prelude; it does so only if the program is named as a
-// PowerShell and the script encodes back to exactly that base64, so what
-// is shown is what runs. Anything else is shown as it is.
+// approve. For an argv direct built for PowerShell it leaves out the fixed
+// prelude, only if the program is named as a PowerShell. Anything else is
+// shown as it is.
 func DisplayCommand(argv []string) string {
-	if len(argv) == 7 && slices.Equal(argv[1:6], psDirectFlags) && isPowerShell(argv[0]) {
-		b, err := base64.StdEncoding.DecodeString(argv[6])
-		if err == nil && len(b)%2 == 0 {
-			u := make([]uint16, len(b)/2)
-			for i := range u {
-				u[i] = uint16(b[2*i]) | uint16(b[2*i+1])<<8
-			}
-			script := string(utf16.Decode(u))
-			if cmd, ok := strings.CutPrefix(script, psPrelude); ok && encodePS(script) == argv[6] {
-				argv = append(slices.Clone(argv[:5]), "-Command", cmd)
-			}
+	if n := len(psFlags); len(argv) == n+2 && slices.Equal(argv[1:n+1], psFlags) && isPowerShell(argv[0]) {
+		if cmd, ok := strings.CutPrefix(argv[n+1], psPrelude); ok {
+			argv = append(slices.Clone(argv[:n+1]), cmd)
 		}
 	}
 	return strings.Join(argv, " ")
@@ -246,15 +235,6 @@ func (s shell) writeScript(command string) (string, error) {
 		return "", err
 	}
 	return f.Name(), f.Close()
-}
-
-func encodePS(script string) string {
-	u := utf16.Encode([]rune(script))
-	b := make([]byte, 2*len(u))
-	for i, c := range u {
-		b[2*i], b[2*i+1] = byte(c), byte(c>>8)
-	}
-	return base64.StdEncoding.EncodeToString(b)
 }
 
 // loginEnv asks a login shell for its environment, which picks up PATH
