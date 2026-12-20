@@ -300,20 +300,20 @@ func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage
 	defer cancel()
 	pr, pw := io.Pipe()
 	type extracted struct {
-		files []string
-		root  string
-		err   error
+		files, skipped []string
+		root           string
+		err            error
 	}
 	done := make(chan extracted, 1)
 	go func() {
-		files, root, err := xfer.ExtractDownload(pr, dest, limit)
+		files, skipped, root, err := xfer.ExtractDownload(pr, dest, limit)
 		if err != nil {
 			pr.CloseWithError(err)
 			cancel() // stop the node sending
 		} else {
 			io.Copy(io.Discard, pr) //nolint:errcheck // drain anything after the archive
 		}
-		done <- extracted{files, root, err}
+		done <- extracted{files, skipped, root, err}
 	}()
 	var res tools.DownloadResult
 	wire := tools.DownloadRequest{Path: req.Path, Exclude: req.Exclude, MaxBytes: limit}
@@ -335,12 +335,14 @@ func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage
 	what := "file"
 	if res.Dir {
 		what = fmt.Sprintf("%d file(s)", res.Files)
+	} else if len(x.files) == 0 {
+		what = "0 files" // its only entry was skipped
 	}
 	fmt.Fprintf(&w, "Downloaded %s:%s -> %s (%s, %sB)\n", t.Hostname, res.Path, x.root, what, humanSize(res.Bytes))
 	if res.Dir {
 		listPaths(&w, "files", x.files)
 	}
-	for _, s := range res.Skipped {
+	for _, s := range append(res.Skipped, x.skipped...) {
 		fmt.Fprintf(&w, "  skipped: %s\n", s)
 	}
 	return mcp.Text(w.String()), nil
@@ -348,7 +350,7 @@ func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage
 
 // --- fleet_copy ---
 
-const descCopy = `Copy a file or directory from one node to another. path is on the from node and dest on the to node; relative paths are under that node's workspace. The data streams through the plane without being stored there. dest is treated as fleet_download treats it: a directory is copied recursively into dest (existing files there are overwritten, others kept; a file where a directory goes is an error); a file is written to dest, or into dest if that is an existing directory (dest's parent must exist). .git directories, empty subdirectories and files named .fleet-sync, in any letter case, are left out of a directory copy; a .fleet-sync given as path is still copied. On Unix-like nodes files keep only their executable bit (written 0644 or 0755); on Windows they get the folder's default permissions. Symlinks inside a directory are copied as links; if path itself is a symlink, a directory it points to has its contents copied, while a link to a file is copied as the link. A to node that cannot create symlinks leaves them out. To copy within one node, use cp (Copy-Item on Windows) with fleet_exec. If a copy fails partway, files already written stay.`
+const descCopy = `Copy a file or directory from one node to another. path is on the from node and dest on the to node; relative paths are under that node's workspace. The data streams through the plane without being stored there. dest is treated as fleet_download treats it: a directory is copied recursively into dest (existing files there are overwritten, others kept; a file where a directory goes is an error); a file is written to dest, or into dest if that is an existing directory (dest's parent must exist). .git directories, empty subdirectories and files named .fleet-sync, in any letter case, are left out of a directory copy; a .fleet-sync given as path is still copied. On Unix-like nodes files keep only their executable bit (written 0644 or 0755); on Windows they get the folder's default permissions. Symlinks inside a directory are copied as links; if path itself is a symlink, a directory it points to has its contents copied, while a link to a file is copied as the link. A link whose target is absolute or may lead outside dest is left out, and so are links a Windows to node cannot create; both are listed as skipped. To copy within one node, use cp (Copy-Item on Windows) with fleet_exec. If a copy fails partway, files already written stay.`
 
 type copyArgs struct {
 	From    string   `json:"from" req:"" desc:"Source node hostname or ID"`
@@ -399,10 +401,7 @@ func (p *Plane) toolCopy(ctx context.Context, a *audit, args json.RawMessage) (*
 		what = fmt.Sprintf("%d file(s)", got.Files)
 	}
 	fmt.Fprintf(&w, "Copied %s:%s -> %s:%s (%s, %sB)\n", from.Hostname, res.Path, to.Hostname, got.Path, what, humanSize(res.Bytes))
-	if n := res.Files - got.Files; n > 0 {
-		fmt.Fprintf(&w, "  %d symlink(s) not created: %s cannot create symlinks\n", n, to.Hostname)
-	}
-	for _, s := range res.Skipped {
+	for _, s := range append(res.Skipped, got.Skipped...) {
 		fmt.Fprintf(&w, "  skipped: %s\n", s)
 	}
 	return mcp.Text(w.String()), nil

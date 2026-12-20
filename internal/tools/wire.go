@@ -381,6 +381,7 @@ type CopyRequest struct {
 
 // CopyResult answers a CopyRequest.
 type CopyResult struct {
-	Path  string `json:"path"` // the file or directory written, absolute
-	Files int    `json:"files"`
+	Path    string   `json:"path"` // the file or directory written, absolute
+	Files   int      `json:"files"`
+	Skipped []string `json:"skipped,omitempty"` // symlinks not created, with why
 }

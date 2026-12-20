@@ -354,11 +354,11 @@ func (r *Runner) receive(_ context.Context, call *node.Call, req tools.CopyReque
 	if err != nil {
 		return nil, err
 	}
-	files, root, err := xfer.ExtractDownload(call, dest, req.MaxBytes)
+	files, skipped, root, err := xfer.ExtractDownload(call, dest, req.MaxBytes)
 	if err != nil {
 		return nil, fileError(err)
 	}
-	return &tools.CopyResult{Path: root, Files: len(files)}, nil
+	return &tools.CopyResult{Path: root, Files: len(files), Skipped: skipped}, nil
 }
 
 // download streams a file or directory to the plane.

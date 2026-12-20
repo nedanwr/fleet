@@ -199,15 +199,20 @@ func TestPackExtract(t *testing.T) {
 		t.Fatal("empty parent directory not pruned")
 	}
 
-	// A directory download never writes a marker, which an older node may send.
+	// A directory download never writes a marker, which an older node may
+	// send, nor a link that may lead outside: via escapes through r.
 	pk, _ = NewPacker(&buf, tools.DownloadHeader{Dir: true})
 	for _, rel := range []string{"sub/.fleet-sync", "sub/.FLEET-SYNC", "sub/run.sh"} {
 		pk.Add(rel, filepath.Join(src, "run.sh"))
 	}
+	for _, l := range [][2]string{{"sub/up", "../run.sh"}, {"sub/r", ".."}, {"sub/abs", "/etc"}, {"sub/out", "../.."}, {"sub/via", "r/.."}} {
+		pk.tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: l[0], Linkname: l[1], Format: tar.FormatPAX})
+	}
 	pk.Close()
-	files, _, err := ExtractDownload(&buf, dst, 1<<20)
-	if des, _ := os.ReadDir(filepath.Join(dst, "sub")); err != nil || !slices.Equal(files, []string{"sub/run.sh"}) || len(des) != 1 {
-		t.Fatalf("extracted %v, %v; sub holds %v", files, err, des)
+	files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20)
+	des, _ := os.ReadDir(filepath.Join(dst, "sub"))
+	if err != nil || len(des) != len(files) || len(files)+len(skipped) != 6 || runtime.GOOS != "windows" && len(files) != 3 {
+		t.Fatalf("extracted %v, skipped %v, %v; sub holds %v", files, skipped, err, des)
 	}
 }
 

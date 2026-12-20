@@ -152,13 +152,33 @@ func SafeRel(rel string) (string, error) {
 		return bad(`backslash or colon`)
 	}
 	clean := path.Clean(rel)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
-		return bad("outside the destination")
-	}
-	if filepath.IsAbs(filepath.FromSlash(clean)) || filepath.VolumeName(filepath.FromSlash(clean)) != "" {
-		return bad("absolute")
+	if clean == "." || !filepath.IsLocal(filepath.FromSlash(clean)) {
+		return bad("outside the destination or a reserved name")
 	}
 	return clean, nil
+}
+
+// linkInside reports whether a symlink at rel (clean) to target stays under
+// the root. ".." may only lead target: it then climbs the real directories
+// above the link, never out of one reached through another link.
+func linkInside(rel, target string) bool {
+	t := filepath.ToSlash(target)
+	if path.IsAbs(t) || filepath.VolumeName(target) != "" {
+		return false
+	}
+	up, down := strings.Count(rel, "/"), false
+	for _, c := range strings.Split(t, "/") {
+		switch {
+		case c == "..":
+			if down || up == 0 {
+				return false
+			}
+			up--
+		case c != "" && c != ".":
+			down = true
+		}
+	}
+	return true
 }
 
 // Extractor writes archive entries under a root directory. It never writes
@@ -347,20 +367,21 @@ func (x *Extractor) Remove(rel string) error {
 }
 
 // ExtractDownload unpacks a download stream into dest and returns the
-// paths written (relative to the returned root).
-func ExtractDownload(r io.Reader, dest string, limit int64) ([]string, string, error) {
+// paths written (relative to the returned root) and the symlinks skipped,
+// with why.
+func ExtractDownload(r io.Reader, dest string, limit int64) (files, skipped []string, root string, err error) {
 	var hdr tools.DownloadHeader
 	// The node enforces the content limit; this bounds the tar framing too.
 	tr, err := Unpack(r, &hdr, 2*limit+64<<20)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	x := &Extractor{Root: dest, Keep: true}
 	name := func(rel string) string { return rel }
 	if hdr.Dir {
 		// Up front, so an empty directory is created and checked too.
 		if err := os.MkdirAll(dest, 0o755); err != nil {
-			return nil, "", err
+			return nil, nil, "", err
 		}
 	} else {
 		// A file goes to dest, or into dest if that is a directory. Its
@@ -371,31 +392,37 @@ func ExtractDownload(r io.Reader, dest string, limit int64) ([]string, string, e
 			name = func(string) string { return filepath.Base(dest) }
 		}
 		if _, err := os.Stat(x.Root); err != nil {
-			return nil, "", fmt.Errorf("%s does not exist", x.Root)
+			return nil, nil, "", fmt.Errorf("%s does not exist", x.Root)
 		}
 	}
-	var files []string
-	root := dest
+	root = dest
 	for {
 		th, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
-			return files, root, err
+			return files, skipped, root, err
 		}
 		if hdr.Dir && IsMarker(path.Base(th.Name)) {
 			continue // an older node may send one; only fleet_sync writes it
 		}
-		wr, err := x.Extract(name(th.Name), th, tr)
+		rel := name(th.Name)
+		// The sending node may not plant a link to elsewhere on this machine.
+		if th.Typeflag == tar.TypeSymlink && !linkInside(path.Clean(rel), th.Linkname) {
+			skipped = append(skipped, fmt.Sprintf("%s: a symlink to %s, which may lead outside %s", rel, th.Linkname, x.Root))
+			continue
+		}
+		wr, err := x.Extract(rel, th, tr)
 		if errors.Is(err, ErrSymlinkUnsupported) {
+			skipped = append(skipped, err.Error())
 			continue
 		} else if err != nil {
-			return files, root, err
+			return files, skipped, root, err
 		}
 		files = append(files, wr.Rel)
 		if !hdr.Dir {
 			root = wr.Path
 		}
 	}
-	return files, root, nil
+	return files, skipped, root, nil
 }
