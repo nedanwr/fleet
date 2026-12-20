@@ -175,28 +175,63 @@ func TestJobSteps(t *testing.T) {
 	}
 }
 
-// PowerShell errors arrive as text, not CLIXML, and a command keeps its
-// quotes, both wrapped and run directly (as the supervisor does).
+// PowerShell errors arrive as plain text, not CLIXML or coloured, and a
+// command keeps its quotes, both wrapped and run directly (as the supervisor
+// does). Runs once per installed PowerShell.
 func TestPowerShellCommand(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("PowerShell test")
 	}
+	for _, name := range []string{"powershell", "pwsh"} {
+		if sh, err := findShell(name); err == nil {
+			t.Run(name, func(t *testing.T) { testPowerShell(t, sh) })
+		}
+	}
+}
+
+func testPowerShell(t *testing.T, sh shell) {
 	const command = `Write-Output "it's \a ""quoted"" café\"; Write-Error boom`
 	check := func(stdout, stderr []byte) {
 		t.Helper()
-		if strings.TrimSpace(string(stdout)) != `it's \a "quoted" café\` ||
-			!strings.Contains(string(stderr), "boom") || strings.Contains(string(stderr), "CLIXML") {
+		if e := string(stderr); strings.TrimSpace(string(stdout)) != `it's \a "quoted" café\` ||
+			!strings.Contains(e, "boom") || strings.Contains(e, "CLIXML") || strings.Contains(e, "\x1b") {
 			t.Fatalf("stdout %q stderr %q", stdout, stderr)
 		}
 	}
 	// Default caps: the error text is longer than newRunner keeps.
 	r := New(Options{Workspace: t.TempDir(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	steps, _ := r.buildSteps(tools.ExecRequest{Command: command})
-	sh, _ := findShell("")
 	<-r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "").done
 	stdout, _ := steps[0].stdout.Bytes()
 	stderr, _ := steps[0].stderr.Bytes()
 	check(stdout, stderr)
+	if steps[0].exit != 1 {
+		t.Fatalf("failing last statement: exit %d", steps[0].exit)
+	}
+
+	// The last statement decides, and a native program's own exit code counts
+	// even when it wrote to a redirected stderr. A session keeps cwd and env.
+	st := &state{cwd: r.workspace, env: os.Environ()}
+	var out bytes.Buffer
+	for _, c := range []struct {
+		command string
+		exit    int
+	}{
+		{"mkdir sub > $null; cd sub; $env:GREETING = 'hi'", 0},
+		{`Get-Item nope; "ok"`, 0},
+		{`cmd /c "echo e 1>&2" 2>&1`, 0},
+		{"cmd /c exit 3", 3},
+		{"$env:GREETING = 'ran'; $x =", 1}, // an unfinished line must not run
+		{`"$env:GREETING $(Split-Path -Leaf $PWD)"`, 0},
+	} {
+		out.Reset()
+		if code, err := r.runLocal(context.Background(), sh, st, c.command, &out, &out); err != nil || code != c.exit {
+			t.Fatalf("%s: exit %d, %v: %s", c.command, code, err, out.String())
+		}
+	}
+	if strings.TrimSpace(out.String()) != "hi sub" {
+		t.Fatalf("session state not kept: %q", out.String())
+	}
 
 	argv := sh.direct(command)
 	var errb bytes.Buffer

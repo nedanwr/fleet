@@ -143,19 +143,22 @@ const posixWrapper = `if [ -n "$FLEET_SELF" ]; then
 fi
 . "$FLEET_SCRIPT"`
 
-// psPrelude makes PowerShell write UTF-8 and treat a failing last statement
-// as a failure.
+// psPrelude makes PowerShell keep going after errors and write UTF-8
+// without colour codes, which PowerShell 7 adds to errors.
 const psPrelude = `$ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $ProgressPreference = 'SilentlyContinue'
+if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 `
 
 const psWrapper = psPrelude + `$global:LASTEXITCODE = 0
 $__fleet_ok = $true
 try {
   . $env:FLEET_SCRIPT
-  $__fleet_ok = $?
+  # A native program that writes to a redirected stderr clears $? even when
+  # it exits 0; only its exit code counts.
+  if ($Error.Count -and $Error[0].FullyQualifiedErrorId -in 'NativeCommandError', 'NativeCommandErrorMessage') { $__fleet_ok = $true }
 } catch {
   [Console]::Error.WriteLine(($_ | Out-String))
   $__fleet_ok = $false
@@ -224,6 +227,11 @@ func (s shell) writeScript(command string) (string, error) {
 	data = append(data, command...)
 	if !strings.HasSuffix(command, "\n") {
 		data = append(data, '\n')
+	}
+	if s.powershell() {
+		// $? is lost once the wrapper's dot-source returns. The ; keeps an
+		// unfinished last line from taking this one in.
+		data = append(data, ";$__fleet_ok = $?\n"...)
 	}
 	f, err := os.CreateTemp("", "fleet-cmd-*"+ext)
 	if err != nil {
