@@ -157,10 +157,24 @@ if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 // psOK follows the command and records whether its last statement
 // succeeded: $? is lost once a dot-sourced script returns. A native program
 // that writes to a redirected stderr clears $? even when it exits 0; only
-// its exit code counts. The ; keeps an unfinished last line from taking
-// this in.
+// its exit code counts, if the last statement ran it: the newest error's
+// command is then, at every level, inside the last statement of its block.
+// The user's last statement is third from the end, before the two here. The
+// ; keeps an unfinished last line from taking this in.
 const psOK = `;$__fleet_ok = $?
-if ($Error.Count -and $Error[0].FullyQualifiedErrorId -in 'NativeCommandError', 'NativeCommandErrorMessage') { $__fleet_ok = $true }
+if (-not $__fleet_ok -and $Error.Count -and $Error[0].FullyQualifiedErrorId -in 'NativeCommandError', 'NativeCommandErrorMessage') {
+  $__fleet_i = $Error[0].InvocationInfo
+  $__fleet_t = $MyInvocation.MyCommand.ScriptBlock.Ast.EndBlock
+  $__fleet_p = $__fleet_t.Find({ param($n) $n -is [Management.Automation.Language.CommandAst] -and
+    $n.Extent.StartLineNumber -eq $__fleet_i.ScriptLineNumber -and $n.Extent.StartColumnNumber -eq $__fleet_i.OffsetInLine }, $true)
+  $__fleet_ok = $__fleet_p -and "$($__fleet_i.ScriptName)" -eq "$($__fleet_p.Extent.File)"
+  for (; $__fleet_ok -and $__fleet_p -ne $__fleet_t; $__fleet_p = $__fleet_p.Parent) {
+    $__fleet_b = $__fleet_p.Parent
+    if ($__fleet_b -is [Management.Automation.Language.StatementBlockAst] -or $__fleet_b -is [Management.Automation.Language.NamedBlockAst]) {
+      $__fleet_ok = $__fleet_p -eq $__fleet_b.Statements[$__fleet_b.Statements.Count - $(if ($__fleet_b -eq $__fleet_t) { 3 } else { 1 })]
+    }
+  }
+}
 `
 
 // psRun dot-sources the script source and exits with a native program's
