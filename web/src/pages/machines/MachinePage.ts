@@ -90,7 +90,7 @@ export class UpdateNode extends Command.Service<UpdateNode>()("machines/UpdateNo
         onSuccess: (res) =>
           MachinePageMessage.SucceededUpdateNode({
             message: res.restarting
-              ? `Updating from ${res.from} to ${res.to ?? "the plane's build"}; the node restarts and reconnects by itself.`
+              ? `Updated from ${res.from} to ${res.to ?? "the plane's build"}; the node is back online.`
               : res.to !== undefined && res.to !== res.from
               ? `Runs ${res.from}, newer than ${res.to} that the plane hands out; left as it is.`
               : `Already on ${res.from}.`

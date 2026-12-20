@@ -39,9 +39,9 @@ export class UpdateAllNodes extends Command.Service<UpdateAllNodes>()("machines/
           const failed = results.flatMap((r) => r.ok ? [] : [`${r.hostname}: ${r.reason}`])
           const notices = [
             updating === 1
-              ? "Updating 1 machine; it restarts and reconnects by itself."
+              ? "Updated 1 machine; it is back online."
               : updating > 1
-              ? `Updating ${updating} machines; they restart and reconnect by themselves.`
+              ? `Updated ${updating} machines; they are back online.`
               : skipped.length === 0 && failed.length === 0
               ? "Every machine is already up to date."
               : null,
