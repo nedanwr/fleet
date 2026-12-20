@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // shell is a command interpreter commands run in.
@@ -152,13 +154,23 @@ $ProgressPreference = 'SilentlyContinue'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 `
 
-const psWrapper = psPrelude + `$global:LASTEXITCODE = 0
+// psOK follows the command and records whether its last statement
+// succeeded: $? is lost once a dot-sourced script returns. A native program
+// that writes to a redirected stderr clears $? even when it exits 0; only
+// its exit code counts. The ; keeps an unfinished last line from taking
+// this in.
+const psOK = `;$__fleet_ok = $?
+if ($Error.Count -and $Error[0].FullyQualifiedErrorId -in 'NativeCommandError', 'NativeCommandErrorMessage') { $__fleet_ok = $true }
+`
+
+// psRun dot-sources the script source and exits with a native program's
+// exit code, else 1 if the last statement failed or the script threw. after
+// runs in its finally block.
+func psRun(source, after string) string {
+	return psPrelude + `$global:LASTEXITCODE = 0
 $__fleet_ok = $true
 try {
-  . $env:FLEET_SCRIPT
-  # A native program that writes to a redirected stderr clears $? even when
-  # it exits 0; only its exit code counts.
-  if ($Error.Count -and $Error[0].FullyQualifiedErrorId -in 'NativeCommandError', 'NativeCommandErrorMessage') { $__fleet_ok = $true }
+  . ` + source + `
 } catch {
   [Console]::Error.WriteLine(($_ | Out-String))
   $__fleet_ok = $false
@@ -166,12 +178,19 @@ try {
   $__fleet_rc = $global:LASTEXITCODE
   if ($null -eq $__fleet_rc) { $__fleet_rc = 0 }
   if ($__fleet_rc -eq 0 -and -not $__fleet_ok) { $__fleet_rc = 1 }
-  if ($env:FLEET_SELF) {
-    & $env:FLEET_SELF ` + EnvDumpCommand + ` $env:FLEET_STATE (Get-Location -PSProvider FileSystem).ProviderPath *> $null
-  }
-}
+` + after + `}
 exit $__fleet_rc
 `
+}
+
+var psWrapper = psRun("$env:FLEET_SCRIPT", `  if ($env:FLEET_SELF) {
+    & $env:FLEET_SELF `+EnvDumpCommand+` $env:FLEET_STATE (Get-Location -PSProvider FileSystem).ProviderPath *> $null
+  }
+`)
+
+// psDecode starts the source of an elevated command: the script as base64,
+// so it is parsed on its own and cannot reach into the code around it.
+const psDecode = `([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('`
 
 // wrapped returns the argv that runs the command file named by
 // $FLEET_SCRIPT and records state on exit.
@@ -186,22 +205,29 @@ func (s shell) wrapped() []string {
 // errors to a redirected stderr as CLIXML.
 var psFlags = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"}
 
-// direct returns the argv that runs command as is, without state capture,
-// for the supervisor to run elevated.
+// direct returns the argv that runs command as the wrapper does, without
+// state capture, for the supervisor to run elevated.
 func (s shell) direct(command string) []string {
 	if s.powershell() {
-		return slices.Concat([]string{s.Path}, psFlags, []string{psPrelude + command})
+		src := psDecode + base64.StdEncoding.EncodeToString([]byte(command+"\n"+psOK)) + "'))))"
+		return slices.Concat([]string{s.Path}, psFlags, []string{psRun(src, "")})
 	}
 	return []string{s.Path, "-c", command}
 }
 
 // DisplayCommand renders an elevation request's argv for an admin to
-// approve. For an argv direct built for PowerShell it leaves out the fixed
-// prelude, only if the program is named as a PowerShell. Anything else is
-// shown as it is.
+// approve. For an argv direct built for PowerShell it shows the command in
+// place of the script around it: only if the program is named as a
+// PowerShell and direct builds exactly that argv from the command. Anything
+// else is shown as it is.
 func DisplayCommand(argv []string) string {
-	if n := len(psFlags); len(argv) == n+2 && slices.Equal(argv[1:n+1], psFlags) && isPowerShell(argv[0]) {
-		if cmd, ok := strings.CutPrefix(argv[n+1], psPrelude); ok {
+	if n := len(psFlags); len(argv) == n+2 && isPowerShell(argv[0]) {
+		_, rest, _ := strings.Cut(argv[n+1], psDecode)
+		enc, _, _ := strings.Cut(rest, "'")
+		b, _ := base64.StdEncoding.DecodeString(enc)
+		cmd := strings.TrimSuffix(string(b), "\n"+psOK)
+		// Invalid UTF-8 survives the rebuild but not PowerShell's decoding.
+		if utf8.ValidString(cmd) && slices.Equal(shell{Name: "powershell", Path: argv[0]}.direct(cmd), argv) {
 			argv = append(slices.Clone(argv[:n+1]), cmd)
 		}
 	}
@@ -229,9 +255,7 @@ func (s shell) writeScript(command string) (string, error) {
 		data = append(data, '\n')
 	}
 	if s.powershell() {
-		// $? is lost once the wrapper's dot-source returns. The ; keeps an
-		// unfinished last line from taking this one in.
-		data = append(data, ";$__fleet_ok = $?\n"...)
+		data = append(data, psOK...)
 	}
 	f, err := os.CreateTemp("", "fleet-cmd-*"+ext)
 	if err != nil {
