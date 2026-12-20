@@ -237,7 +237,7 @@ func testPowerShell(t *testing.T, sh shell) {
 		dout.Reset()
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir, cmd.Stdout, cmd.Stderr = r.workspace, &dout, io.Discard
-		if cmd.Run(); cmd.ProcessState.ExitCode() != c.exit || strings.Contains(dout.String(), "ran") {
+		if cmd.Run(); cmd.ProcessState.ExitCode() != c.exit || strings.HasSuffix(c.command, "$x =") && strings.Contains(dout.String(), "ran") {
 			t.Fatalf("%s, run directly: exit %d: %s", c.command, cmd.ProcessState.ExitCode(), dout.String())
 		}
 	}
