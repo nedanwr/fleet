@@ -383,6 +383,9 @@ func ExtractDownload(r io.Reader, dest string, limit int64) ([]string, string, e
 		} else if err != nil {
 			return files, root, err
 		}
+		if hdr.Dir && IsMarker(path.Base(th.Name)) {
+			continue // an older node may send one; only fleet_sync writes it
+		}
 		wr, err := x.Extract(name(th.Name), th, tr)
 		if errors.Is(err, ErrSymlinkUnsupported) {
 			continue

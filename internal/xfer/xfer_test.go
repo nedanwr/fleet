@@ -32,6 +32,10 @@ a/**
 \#hash
 trailing
 [Tt]emp?
+报告.txt
+?录.md
+\测试
+!保留.log
 `)).With("sub", []byte("local.txt\n/anchored\n"))
 	cases := []struct {
 		rel   string
@@ -55,6 +59,10 @@ trailing
 		{"trailing", false, true, "trailing spaces trimmed"},
 		{"Temp1", false, true, "character class"},
 		{"temp12", false, false, "? is one character"},
+		{"报告.txt", false, true, "non-ASCII literal"},
+		{"目录.md", false, true, "? is one non-ASCII character"},
+		{"测试", false, true, "escaped non-ASCII"},
+		{"保留.log", false, false, "non-ASCII negation"},
 		{"sub/local.txt", false, true, "nested rules"},
 		{"local.txt", false, false, "nested rules stay in their dir"},
 		{"sub/anchored", false, true, "anchored to the nested dir"},
@@ -189,6 +197,17 @@ func TestPackExtract(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dst, "a")); !os.IsNotExist(err) {
 		t.Fatal("empty parent directory not pruned")
+	}
+
+	// A directory download never writes a marker, which an older node may send.
+	pk, _ = NewPacker(&buf, tools.DownloadHeader{Dir: true})
+	for _, rel := range []string{"sub/.fleet-sync", "sub/.FLEET-SYNC", "sub/run.sh"} {
+		pk.Add(rel, filepath.Join(src, "run.sh"))
+	}
+	pk.Close()
+	files, _, err := ExtractDownload(&buf, dst, 1<<20)
+	if des, _ := os.ReadDir(filepath.Join(dst, "sub")); err != nil || !slices.Equal(files, []string{"sub/run.sh"}) || len(des) != 1 {
+		t.Fatalf("extracted %v, %v; sub holds %v", files, err, des)
 	}
 }
 

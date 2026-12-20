@@ -45,14 +45,14 @@ func localPath(ctx context.Context, p, what string) (string, error) {
 
 // --- fleet_sync ---
 
-const descSync = `Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default the destination mirrors the source: files the source no longer has are deleted, but only in a destination fleet_sync created, and never ones the ignore rules cover (build output on the node is kept). The default destination is the node's workspace/<source directory name>. source is a path on this machine; local agents only.`
+const descSync = `Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default files the source no longer has are deleted, but only at paths an earlier fleet_sync wrote, only in a destination fleet_sync created or found empty, and never ones the ignore rules cover. Files at other paths, such as ones that were already there or made on the node (build output, logs), are kept; the list is by path, so a file the node makes at a path an earlier sync wrote is deleted once the source no longer has it. Files named .fleet-sync are never sent. Nodes before v0.1.0-beta.5 delete every file the source no longer has, except ignored ones, in a destination fleet_sync created or found empty. The default destination is the node's workspace/<source directory name>. source is a path on this machine; local agents only.`
 
 type syncArgs struct {
 	Source  string   `json:"source" req:"" desc:"Absolute local directory to push"`
 	Node    string   `json:"node" desc:"Node hostname or ID"`
 	Nodes   []string `json:"nodes" desc:"Several nodes at once: hostnames or IDs, \"all\", \"tag:<tag>\" or \"os:<os>\""`
 	Dest    string   `json:"dest" desc:"Destination directory on the node; relative paths are under its workspace (default: workspace/<source name>)"`
-	Delete  *bool    `json:"delete" desc:"Delete files on the node that the source no longer has, only in a destination fleet_sync created (default true)"`
+	Delete  *bool    `json:"delete" desc:"Delete files on the node that the source no longer has, only at paths an earlier fleet_sync wrote and only in a destination fleet_sync created or found empty (default true)"`
 	Exclude []string `json:"exclude" desc:"Extra gitignore-style patterns to leave out"`
 	DryRun  bool     `json:"dry_run" desc:"Report what would change without changing anything"`
 }
@@ -183,24 +183,30 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.
 	head := func(verb string) {
 		fmt.Fprintf(&w, "%s: %s %s -> %s in %s\n", t.Hostname, verb, src, plan.Dest, ms(p.now().Sub(start).Milliseconds()))
 	}
-	counts := func(sent, removed string) {
+	counts := func(sent, removed string, n int) {
 		fmt.Fprintf(&w, "  %s file(s) %s (%s), %s %s, %s unchanged\n",
-			num(len(plan.Need)), sent, humanSize(need)+"B", num(len(plan.Remove)), removed, num(plan.Unchanged))
+			num(len(plan.Need)), sent, humanSize(need)+"B", num(n), removed, num(plan.Unchanged))
 	}
 	tail := func() {
 		listPaths(&w, "sent", plan.Need)
 		listPaths(&w, "deleted", plan.Remove)
 		if plan.Kept > 0 {
-			why := "delete is off"
-			if del && !plan.Managed {
-				why = "the destination was not created by fleet_sync, so nothing is deleted there"
+			why := "fleet_sync did not write them, or wrote them before it kept a list"
+			switch {
+			case !del:
+				why = "delete is off"
+			case !plan.Managed:
+				why = "the destination was not created by fleet_sync nor empty when it first synced there, so nothing is deleted there"
 			}
 			fmt.Fprintf(&w, "  %s file(s) on the node are not in the source and were left in place (%s)\n", num(plan.Kept), why)
+		}
+		if plan.Unlisted {
+			fmt.Fprintf(&w, "  an older fleet-node synced here without listing the files it wrote: files already here are not deleted unless a later sync writes them again\n")
 		}
 	}
 	if args.DryRun {
 		head("would sync")
-		counts("to send", "to delete")
+		counts("to send", "to delete", len(plan.Remove))
 		tail()
 		return w.String(), nil
 	}
@@ -223,7 +229,7 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.
 		return "", callErr(t, err)
 	}
 	head("synced")
-	counts("sent", "deleted")
+	counts("sent", "deleted", res.Removed)
 	tail()
 	for _, s := range res.Skipped {
 		fmt.Fprintf(&w, "  skipped: %s\n", s)
@@ -342,7 +348,7 @@ func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage
 
 // --- fleet_copy ---
 
-const descCopy = `Copy a file or directory from one node to another. path is on the from node and dest on the to node; relative paths are under that node's workspace. The data streams through the plane without being stored there. dest is treated as fleet_download treats it: a directory is copied recursively into dest (existing files there are overwritten, others kept; a file where a directory goes is an error); a file is written to dest, or into dest if that is an existing directory (dest's parent must exist). .git directories, empty subdirectories and a fleet_sync marker at the root are left out. On Unix-like nodes files keep only their executable bit (written 0644 or 0755); on Windows they get the folder's default permissions. Symlinks inside a directory are copied as links; if path itself is a symlink, a directory it points to has its contents copied, while a link to a file is copied as the link. A to node that cannot create symlinks leaves them out. To copy within one node, use cp (Copy-Item on Windows) with fleet_exec. If a copy fails partway, files already written stay.`
+const descCopy = `Copy a file or directory from one node to another. path is on the from node and dest on the to node; relative paths are under that node's workspace. The data streams through the plane without being stored there. dest is treated as fleet_download treats it: a directory is copied recursively into dest (existing files there are overwritten, others kept; a file where a directory goes is an error); a file is written to dest, or into dest if that is an existing directory (dest's parent must exist). .git directories, empty subdirectories and files named .fleet-sync, in any letter case, are left out of a directory copy; a .fleet-sync given as path is still copied. On Unix-like nodes files keep only their executable bit (written 0644 or 0755); on Windows they get the folder's default permissions. Symlinks inside a directory are copied as links; if path itself is a symlink, a directory it points to has its contents copied, while a link to a file is copied as the link. A to node that cannot create symlinks leaves them out. To copy within one node, use cp (Copy-Item on Windows) with fleet_exec. If a copy fails partway, files already written stay.`
 
 type copyArgs struct {
 	From    string   `json:"from" req:"" desc:"Source node hostname or ID"`

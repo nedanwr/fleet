@@ -64,6 +64,7 @@ type Runner struct {
 	headCap   int
 	tailCap   int
 	hashes    xfer.HashCache // file hashes of sync destinations
+	syncMu    sync.Mutex     // guards rewriting sync markers
 
 	envMu   sync.Mutex
 	envAt   time.Time
