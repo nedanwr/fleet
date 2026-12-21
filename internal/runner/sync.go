@@ -285,11 +285,13 @@ const oldSyncNote = "This directory is kept in sync by fleet_sync. Files the sou
 
 // readSynced reads dest's marker, ok if fleet_sync wrote it: the files syncs
 // wrote, nil for an older node's. A link or any other file is not ours, and
-// only a file under our note is read past it. err reports a regular file
-// that could not be read.
+// only a file under our note is read past it. err reports a marker that
+// could not be reached or read.
 func readSynced(dest string) (synced map[string]bool, ok bool, err error) {
 	p := filepath.Join(dest, xfer.Marker)
-	if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+	if fi, err := os.Lstat(p); errors.Is(err, fs.ErrPermission) {
+		return nil, false, err
+	} else if err != nil || !fi.Mode().IsRegular() {
 		return nil, false, nil
 	}
 	f, err := os.Open(p)

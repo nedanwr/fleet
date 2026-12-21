@@ -164,9 +164,17 @@ func TestSyncAndDownload(t *testing.T) {
 		if !r.isError || !strings.Contains(r.text, filepath.Join(ws, "nest", ".fleet-sync")+": permission denied") {
 			t.Fatalf("unreadable marker: %+v", r)
 		}
+		// And a destination that lists the marker but can't reach it.
+		os.Chmod(filepath.Join(ws, "nest", "sub"), 0o644)
+		t.Cleanup(func() { os.Chmod(filepath.Join(ws, "nest", "sub"), 0o755) })
+		r = h.tool("fleet_sync", map[string]any{"source": t.TempDir(), "node": "node-a", "dest": "nest/sub"})
+		if !r.isError || !strings.Contains(r.text, filepath.Join(ws, "nest", "sub", ".fleet-sync")+": permission denied") {
+			t.Fatalf("unsearchable destination: %+v", r)
+		}
 	}
 
-	// Download a directory and a single file back.
+	// Download a directory and a single file back; a skipped link is not counted.
+	os.Symlink("/etc/hosts", filepath.Join(dest, "build", "abs"))
 	local := t.TempDir()
 	h.mustTool("fleet_download", map[string]any{"node": "node-a", "path": "proj/build", "dest": filepath.Join(local, "build")},
 		"Downloaded node-a:", "1 file(s)")

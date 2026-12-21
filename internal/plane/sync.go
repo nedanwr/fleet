@@ -333,10 +333,8 @@ func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage
 	}
 	var w strings.Builder
 	what := "file"
-	if res.Dir {
-		what = fmt.Sprintf("%d file(s)", res.Files)
-	} else if len(x.files) == 0 {
-		what = "0 files" // its only entry was skipped
+	if res.Dir || len(x.files) == 0 {
+		what = fmt.Sprintf("%d file(s)", len(x.files))
 	}
 	fmt.Fprintf(&w, "Downloaded %s:%s -> %s (%s, %sB)\n", t.Hostname, res.Path, x.root, what, humanSize(res.Bytes))
 	if res.Dir {
