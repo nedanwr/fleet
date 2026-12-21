@@ -44,3 +44,22 @@ export const failureMessage = (cause: Cause.Cause<unknown>): string => {
   }
   return "Something went wrong talking to the plane."
 }
+
+export const Icon = <M>(h: Html.H<M>, d: string) =>
+  h.svg.attrs({ viewBox: "0 0 24 24", "aria-hidden": "true" }).children(h.path.attr("d", d))
+
+const colors = [
+  "#89d6b5", "#efdb79", "#c6cc80", "#82ced5", "#df9fba", "#bfa8e3", "#efbd72",
+  "#aab2e4", "#93c5e4", "#9bd48b", "#f2a6ab", "#ef9381", "#ffa56e"
+]
+
+export const MachineTile = <M>(h: Html.H<M>, node: NodeStatus) => {
+  let hash = 0
+  for (const c of node.id) hash = (hash * 31 + c.charCodeAt(0)) >>> 0
+  return h.span.class("tile").attr("aria-hidden", "true").style({ color: colors[hash % colors.length] })
+    .children(node.hostname.charAt(0).toUpperCase())
+}
+
+export const Live = <M>(h: Html.H<M>) =>
+  h.span.class("live").children(StatusDot(h, true), "Live",
+    h.time(new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })))

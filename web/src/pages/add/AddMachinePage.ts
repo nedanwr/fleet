@@ -89,7 +89,7 @@ const AddMachinePageDef = Html.component({
 
 const installCommandCard = AddMachinePageDef.fragment((h, model: AddMachinePageModel) => {
   const install = model.token?.install
-  return h.section.class("card").children(
+  return h.section.children(
     h.h2("Install command"),
     h.p.class("muted").children(
       "Run one command on the new machine. It downloads fleet-node from this plane over your tailnet, pairs it, asks which user agent commands run as, and starts the service."
@@ -107,7 +107,7 @@ const installCommandCard = AddMachinePageDef.fragment((h, model: AddMachinePageM
         onEmit: { Selected: ({ value }) => AddMachinePageMessage.SelectedPlatformTab({ value }) },
         view: (tabs) =>
           tabs.root(h.div.class("tabs")).children(
-            tabs.list(h.div.class("tab-list")).children(
+            tabs.list(h.div.class("segments")).children(
               tabs.tab({ element: h.button.class("tab"), value: "unix" }).children("Linux & macOS"),
               tabs.tab({ element: h.button.class("tab"), value: "windows" }).children("Windows")
             ),
@@ -195,7 +195,7 @@ const pushCard = AddMachinePageDef.fragment((h, model: AddMachinePageModel) => {
   const ready = model.target.trim() !== "" &&
     (model.runAs !== "user" || model.runAsUser.trim() !== "") &&
     (model.runAs !== "root" || model.rootConfirmed)
-  return h.section.class("card").children(
+  return h.section.children(
     h.h2("Install over SSH"),
     h.p.class("muted").children(
       "The plane connects with your own ssh config and agent, detects the OS, copies fleet-node, installs it and disconnects. Connect as root, a user with passwordless sudo, or a Windows administrator."

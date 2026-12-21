@@ -2,7 +2,7 @@ import { Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Badge, failureMessage, formatTime } from "../../components/view.ts"
+import { Badge, failureMessage, formatTime, Live } from "../../components/view.ts"
 import type { AuditEntry } from "../../domain/Fleet.ts"
 import { ListAudit, ListNodes } from "../../queries.ts"
 import { machineUrl } from "../../routes.ts"
@@ -38,7 +38,7 @@ export const AuditPageNoDeps = Html.component({
         ? h.span.class("muted").children("—")
         : Badge(h, e.exit_code === 0 ? "good" : "danger").children(String(e.exit_code))
       return h.tr.key(String(e.id)).children(
-        h.td.class("nowrap", "small").children(formatTime(e.at)),
+        h.td.class("nowrap", "mono").children(formatTime(e.at)),
         h.td.class("small", "nowrap").children(via(e.via)),
         h.td.class("mono", "tool").children(e.tool.replace(/^fleet\./, "")),
         h.td.class("nowrap").children(
@@ -48,7 +48,7 @@ export const AuditPageNoDeps = Html.component({
         ),
         h.td.class("small", "identity").children(e.identity ?? "", e.elevated === true && Badge(h, "warn").children("elevated")),
         h.td(result),
-        h.td.class("nowrap", "small").children(duration(e.duration_ms)),
+        h.td.class("nowrap", "mono").children(duration(e.duration_ms)),
         h.td.class("cmd-cell").children(
           h.code.attr("title", e.command ?? "").children(e.command ?? ""),
           e.error !== undefined && h.div.class("error", "small").children(e.error)
@@ -58,6 +58,12 @@ export const AuditPageNoDeps = Html.component({
     return h.div.class("page").children(
       h.header.class("page-head").children(
         h.h1("Audit log"),
+        AsyncResult.isSuccess(h.queries.audit) && Live(h)
+      ),
+      h.div.class("audit-tools").children(
+        h.p.class("page-intro").children(
+          "Every tool call agents make, with the node, the user it ran as, and whether it was elevated. Secret values never appear here."
+        ),
         h.label.class("filter").children(
           h.span.class("muted").children("Machine"),
           h.select.on("change", ({ value }) => AuditPageMessage.PickedNode({ node: value })).children(
@@ -70,16 +76,13 @@ export const AuditPageNoDeps = Html.component({
           )
         )
       ),
-      h.p.class("page-intro").children(
-        "Every tool call agents make, with the node, the user it ran as, and whether it was elevated. Secret values never appear here."
-      ),
       AsyncResult.match(h.queries.audit, {
         onInitial: () => h.p.class("muted").children("Loading…"),
         onFailure: ({ cause }) => h.p.class("error").attr("role", "alert").children(failureMessage(cause)),
         onSuccess: ({ value: entries }) =>
           entries.length === 0
-            ? h.div.class("card", "empty").children(h.p("No tool calls recorded yet."))
-            : h.div.class("card", "flush", "scroll").children(
+            ? h.div.class("empty").children(h.p("No tool calls recorded yet."))
+            : h.div.class("scroll").children(
               h.table.class("table").children(
                 h.thead(h.tr(
                   h.th("Time"),

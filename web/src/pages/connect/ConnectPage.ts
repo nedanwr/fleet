@@ -184,7 +184,7 @@ export const ConnectPageNoDeps = ConnectPageDef.make({
     const mcpUrl = plane?.mcp_url ?? model.created?.url
     return h.div.class("page").children(
       h.header.class("page-head").children(h.h1("Connect an agent")),
-      h.section.class("card").children(
+      h.section.children(
         h.h2("An agent on this machine"),
         h.p.class("muted").children(
           "Agents start ",
@@ -196,7 +196,7 @@ export const ConnectPageNoDeps = ConnectPageDef.make({
           "If fleet isn't on the agent's PATH, use its full path. Then ask the agent to call fleet_machines."
         )
       ),
-      h.section.class("card").children(
+      h.section.children(
         h.h2("An agent on another machine"),
         h.p.class("muted").children(
           "A remote agent on your tailnet reaches the plane's MCP endpoint over HTTP with a token.",

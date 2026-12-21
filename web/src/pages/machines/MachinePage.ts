@@ -3,7 +3,7 @@ import { Html } from "@effect/ui/html"
 import { RadioGroup } from "@effect/ui-kit"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { ago, Badge, failureMessage, formatTime, StatusDot, statusText } from "../../components/view.ts"
+import { ago, Badge, failureMessage, formatTime, Live, MachineTile, StatusDot, statusText } from "../../components/view.ts"
 import { AuditTag, type NodeStatus, NodesTag, type Profile, runsAsRoot } from "../../domain/Fleet.ts"
 import { GetPlane, ListAudit, ListNodes } from "../../queries.ts"
 import { AppRoute } from "../../routes.ts"
@@ -186,7 +186,7 @@ const ElevationCard = MachinePageDef.fragment((h, node: NodeStatus) => {
   const supervised = p.elevation !== undefined && p.elevation !== ""
   const locked = p.elevation_locked === true
   const disabled = !supervised || locked || !node.online || h.isRunning(SetElevation)
-  return h.section.class("card").children(
+  return h.section.children(
     h.h2("Elevation"),
     h.p.class("muted").children(
       "Agents run admin commands with ",
@@ -231,7 +231,7 @@ const ElevationCard = MachinePageDef.fragment((h, node: NodeStatus) => {
 const SoftwareCard = MachinePageDef.fragment((h, node: NodeStatus, planeVersion: string | undefined) => {
   const p = node.profile ?? {}
   const busy = h.isRunning(UpdateNode)
-  return h.section.class("card").children(
+  return h.section.children(
     h.h2("Node software"),
     h.p.class("muted").children(
       "Runs ",
@@ -270,7 +270,7 @@ const noteView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | n
   const saved = node.note ?? ""
   const value = draft ?? saved
   const dirty = draft !== null && draft !== saved
-  return h.section.class("card").children(
+  return h.section.children(
     h.h2("FLEET.md"),
     h.p.class("muted").children(
       "A note agents read before they act on this machine, such as \"build box; never touch /data\"."
@@ -293,7 +293,7 @@ const noteView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | n
 
 const tagsView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | null) => {
   const saved = (node.tags ?? []).join(", ")
-  return h.section.class("card").children(
+  return h.section.children(
     h.h2("Tags"),
     h.p.class("muted").children("Agents can pick machines by tag, and secrets can be scoped to one."),
     h.form.class("inline").on("submit", MachinePageMessage.SubmittedTags()).children(
@@ -306,7 +306,7 @@ const tagsView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | n
 })
 
 const activityView = MachinePageDef.fragment((h) =>
-  h.section.class("card").children(
+  h.section.children(
     h.h2("Recent agent activity"),
     AsyncResult.match(h.queries.audit, {
       onInitial: () => h.p.class("muted").children("Loading…"),
@@ -408,16 +408,18 @@ export const MachinePageNoDeps = MachinePageDef.make({
           h.header.class("page-head").children(
             h.div.class("machine-head").children(
               h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("back").children("← All machines"),
-              h.h1.class("machine").children(StatusDot(h, node.online), node.hostname),
+              h.h1.class("machine").children(MachineTile(h, node), node.hostname),
               h.p.class("machine-meta").children(
-                h.span(statusText(node)),
+                StatusDot(h, node.online), h.span(statusText(node)),
                 p.os_version !== undefined && h.span(p.os_version),
                 isLocal && Badge(h, "neutral").children("this machine"),
                 h.span.class("mono").attr("title", "Node ID").children(node.id)
               )
             ),
-            h.button.attr("type", "button").class("button", "danger").on("click", MachinePageMessage.ClickedRevoke())
-              .children("Revoke")
+            h.div.class("actions").children(Live(h),
+              h.button.attr("type", "button").class("button", "danger").on("click", MachinePageMessage.ClickedRevoke())
+                .children("Revoke")
+            )
           ),
           runsAsRoot(p) && h.div.class("banner", "danger").attr("role", "alert").children(
             h.strong(`Agent commands run as ${p.run_as ?? "root"}.`),
@@ -432,7 +434,7 @@ export const MachinePageNoDeps = MachinePageDef.make({
               tagsView(h, node, model.tagsDraft)
             ),
             h.div.class("stack").children(
-              h.section.class("card").children(
+              h.section.children(
                 h.h2("Profile"),
                 h.p.class("muted").children(
                   "Agent work runs as ",

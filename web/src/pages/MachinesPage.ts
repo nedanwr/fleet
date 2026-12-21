@@ -2,13 +2,16 @@ import { Command, Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Badge, failureMessage, platformOf, StatusDot, statusText } from "../components/view.ts"
+import { Badge, failureMessage, Icon, Live, MachineTile, platformOf, StatusDot, statusText } from "../components/view.ts"
 import { AuditTag, type NodeStatus, NodesTag, runsAsRoot, updatableNodes } from "../domain/Fleet.ts"
 import { GetPlane, ListNodes } from "../queries.ts"
 import { FleetApi } from "../services/FleetApi.ts"
 import { AppRoute, machineUrl } from "../routes.ts"
 
+const Filter = Schema.Literals(["All", "Online", "Offline"])
+
 export const MachinesPageMessage = UiSchema.TaggedEnum({
+  Filtered: { filter: Filter },
   ClickedUpdateAll: { nodes: Schema.Array(Schema.Struct({ id: Schema.String, hostname: Schema.String })) },
   FinishedUpdateAll: { notice: Schema.NullOr(Schema.String), error: Schema.NullOr(Schema.String) }
 })
@@ -58,6 +61,7 @@ export class UpdateAllNodes extends Command.Service<UpdateAllNodes>()("machines/
 export const MachinesPageNoDeps = Html.component({
   name: "MachinesPage",
   model: Schema.Struct({
+    filter: Filter,
     notice: Schema.NullOr(Schema.String),
     error: Schema.NullOr(Schema.String)
   }),
@@ -67,8 +71,9 @@ export const MachinesPageNoDeps = Html.component({
     plane: { query: GetPlane, args: () => ({}) }
   }
 }).make({
-  init: () => ({ notice: null, error: null }),
+  init: () => ({ filter: "All", notice: null, error: null }),
   update: {
+    Filtered: ($, { filter }) => $.evolve({ filter }),
     ClickedUpdateAll: ($, { nodes }) => $.evolve({ notice: null, error: null }).run(UpdateAllNodes.make({ nodes })),
     FinishedUpdateAll: ($, { error, notice }) => $.evolve({ notice, error })
   },
@@ -80,12 +85,12 @@ export const MachinesPageNoDeps = Html.component({
       return h.tr.key(node.id).children(
         h.td(
           h.div.class("host-line").children(
+            MachineTile(h, node),
             h.a.attr("href", machineUrl(node.id)).class("machine").children(
-              StatusDot(h, node.online),
-              h.span.class("host").children(node.hostname)
+              node.hostname
             ),
             h.span.class("status").children(
-              statusText(node),
+              StatusDot(h, node.online), statusText(node),
               node.id === localId && Badge(h, "neutral").children("this machine"),
               node.update_available === true &&
                 Badge(h, "warn").children(
@@ -119,14 +124,18 @@ export const MachinesPageNoDeps = Html.component({
     const online = nodes.filter((n) => n.online).length
     const updatable = updatableNodes(nodes, localId)
     const updatingAll = h.isRunning(UpdateAllNodes)
+    const addMachine = h.a.attr("href", AppRoute.print(AppRoute.Add())).class("button", "primary", "add-machine")
+      .children(Icon(h, "M5 12h14M12 5v14"), "Add machine")
+    const visible = nodes.filter((n) => model.filter === "All" || n.online === (model.filter === "Online"))
     return h.div.class("page").children(
-      h.header.class("page-head").children(
-        h.div(
-          h.h1("Machines"),
-          nodes.length > 0 && h.p.class("lede").children(
-            h.strong(`${online} of ${nodes.length}`),
-            nodes.length === 1 ? " machine online" : " machines online"
-          )
+      h.header.class("page-head").children(h.h1("Machines"), AsyncResult.isSuccess(h.queries.nodes) && Live(h)),
+      nodes.length > 0 && h.div.class("toolbar").children(
+        h.div.class("filters").children(
+          Filter.literals.map((filter) => h.button.key(filter).class("tab")
+            .attr("aria-pressed", model.filter === filter ? "true" : "false")
+            .on("click", MachinesPageMessage.Filtered({ filter })).children(
+              filter, h.span.class("mono").children(String(filter === "All" ? nodes.length : filter === "Online" ? online : nodes.length - online))
+            ))
         ),
         h.div.class("actions").children(
           (updatable.length > 0 || updatingAll) &&
@@ -139,7 +148,7 @@ export const MachinesPageNoDeps = Html.component({
               })
             )
             .children(updatingAll ? "Updating…" : `Update all (${updatable.length})`),
-          h.a.attr("href", AppRoute.print(AppRoute.Add())).class("button", "primary").children("Add machine")
+          addMachine
         )
       ),
       model.notice !== null && h.p.class("banner", "good").attr("role", "status").children(model.notice),
@@ -149,13 +158,13 @@ export const MachinesPageNoDeps = Html.component({
         onFailure: ({ cause }) => h.p.class("error").attr("role", "alert").children(failureMessage(cause)),
         onSuccess: ({ value: nodes }) =>
           nodes.length === 0
-            ? h.div.class("card", "empty").children(
+            ? h.div.class("empty").children(
               h.h2("No machines yet"),
               h.p("Add a machine with a one-line install command, or let the plane install it over SSH."),
-              h.a.attr("href", AppRoute.print(AppRoute.Add())).class("button", "primary").children("Add machine")
+              addMachine
             )
-            : h.div.class("card", "flush").children(
-              h.table.class("table", "roster").children(
+            : visible.length === 0 ? h.p.class("muted").children(`No ${model.filter.toLowerCase()} machines.`)
+            : h.table.class("table", "roster").children(
                 h.thead(h.tr(
                   h.th("Machine"),
                   h.th("Platform"),
@@ -163,9 +172,8 @@ export const MachinesPageNoDeps = Html.component({
                   h.th("Elevation"),
                   h.th("Tags")
                 )),
-                h.tbody(nodes.map(row))
+                h.tbody(visible.map(row))
               )
-            )
       })
     )
   }
