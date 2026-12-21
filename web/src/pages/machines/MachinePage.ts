@@ -1,6 +1,6 @@
 import { Command, Component, Head, Router, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
-import { RadioGroup } from "@effect/ui-kit"
+import { Select } from "@effect/ui-kit"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { ago, Badge, elevationItems, elevationLabel, failureMessage, formatTime, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, StatusDot, statusText } from "../../components/view.ts"
@@ -19,10 +19,13 @@ export const MachinePageMessage = UiSchema.TaggedEnum({
   SubmittedTags: {},
   SucceededSaveTags: {},
   FailedSaveTags: { reason: Schema.String },
+  ChangedElevationMenu: { open: Schema.Boolean },
   PickedElevation: { value: Schema.String },
   SucceededSetElevation: { elevation: Schema.String },
   FailedSetElevation: { reason: Schema.String },
   ClickedUpdate: {},
+  ClickedCancelUpdate: {},
+  ClickedConfirmUpdate: {},
   SucceededUpdateNode: { message: Schema.String },
   FailedUpdateNode: { reason: Schema.String },
   ClickedRevoke: {},
@@ -126,6 +129,8 @@ const MachinePageDef = Html.component({
     // null while the user hasn't edited, so the saved value shows.
     noteDraft: Schema.NullOr(Schema.String),
     tagsDraft: Schema.NullOr(Schema.String),
+    elevationOpen: Schema.Boolean,
+    confirmingUpdate: Schema.Boolean,
     confirmingRevoke: Schema.Boolean,
     notice: Schema.NullOr(Schema.String),
     error: Schema.NullOr(Schema.String)
@@ -134,7 +139,7 @@ const MachinePageDef = Html.component({
   queries: {
     nodes: { query: ListNodes, args: () => ({}) },
     plane: { query: GetPlane, args: () => ({}) },
-    audit: { query: ListAudit, args: ({ props }) => ({ node: props.id, limit: 15 }) }
+    audit: { query: ListAudit, args: ({ props }) => ({ node: props.id, limit: 5 }) }
   }
 })
 
@@ -146,118 +151,94 @@ const ProfileList = MachinePageDef.fragment((h, node: NodeStatus) => {
   const row = (label: string, value: string | undefined) =>
     value !== undefined && value !== "" && h.div.key(label).children(h.dt(label), h.dd.class("mono").children(value))
   const toolchains = Object.entries(p.toolchains ?? {}).sort(([a], [b]) => a.localeCompare(b))
-  return h.dl.class("facts").children(
-    row("System", p.os_version ?? p.os),
-    row("Architecture", p.arch),
-    row("Kernel", p.kernel),
-    row("CPUs", p.cpus?.toString()),
-    row("Agent account", p.run_as ?? "unknown"),
-    row("Shell", p.shell),
-    row("Workspace", p.workspace),
-    row("Node version", p.software),
-    row("Tailscale device", node.tailscale_id),
-    row("Key", node.key_fingerprint),
-    row("Paired", formatTime(node.paired_at)),
-    toolchains.length > 0 && h.div.key("toolchains").children(
-      h.dt("Toolchains"),
-      h.dd.class("chips").children(toolchains.map(([name, v]) => h.span.key(name).class("tag").children(`${name} ${v}`)))
+  return h.section.children(
+    h.h2("Technical details"),
+    h.dl.class("facts").children(
+      row("Architecture", p.arch),
+      row("Kernel", p.kernel),
+      row("CPUs", p.cpus?.toString()),
+      toolchains.length > 0 && h.div.key("toolchains").children(
+        h.dt("Toolchains"),
+        h.dd.class("chips").children(toolchains.map(([name, v]) => h.span.key(name).class("tag").children(`${name} ${v}`)))
+      ),
+      (p.package_managers ?? []).length > 0 && h.div.key("pm").children(
+        h.dt("Package managers"),
+        h.dd.class("chips").children((p.package_managers ?? []).map((m) => h.span.key(m).class("tag").children(m)))
+      ),
+      (p.services ?? []).length > 0 && h.div.key("services").children(
+        h.dt("Services"),
+        h.dd(h.details(
+          h.summary(`${(p.services ?? []).length} running`),
+          h.p.class("mono", "small").children((p.services ?? []).join(", "))
+        ))
+      )
     ),
-    (p.package_managers ?? []).length > 0 && h.div.key("pm").children(
-      h.dt("Package managers"),
-      h.dd.class("chips").children((p.package_managers ?? []).map((m) => h.span.key(m).class("tag").children(m)))
-    ),
-    (p.services ?? []).length > 0 && h.div.key("services").children(
-      h.dt("Services"),
-      h.dd(h.details(
-        h.summary(`${(p.services ?? []).length} running`),
-        h.p.class("mono", "small").children((p.services ?? []).join(", "))
-      ))
+    h.details.class("hint").children(
+      h.summary("Paths, identifiers and key"),
+      h.dl.class("facts").children(
+        row("Shell", p.shell),
+        row("Workspace", p.workspace),
+        row("Node ID", node.id),
+        row("Tailscale device", node.tailscale_id),
+        row("Key", node.key_fingerprint),
+        row("Paired", formatTime(node.paired_at))
+      )
     )
   )
 })
 
-const ElevationCard = MachinePageDef.fragment((h, node: NodeStatus) => {
-  const p = node.profile ?? {}
-  const supervised = p.elevation !== undefined && p.elevation !== ""
-  const locked = p.elevation_locked === true
-  const disabled = !supervised || locked || !node.online || h.isRunning(SetElevation)
-  return h.section.children(
-    h.h2("Elevation"),
-    h.p.class("muted").children(
-      "Agents run admin commands with ",
-      h.code("elevate: true"),
-      " or ",
-      h.code("sudo"),
-      ". The node's supervisor runs them as root without a password, per this setting."
-    ),
-    !supervised
-      ? h.p.class("notice").children(
-        "This node runs without a supervisor, so it cannot run elevated commands."
-      )
-      : RadioGroup(h, {
-        props: {
-          value: p.elevation ?? null,
-          items: elevationItems.map(({ value }) => ({ value })),
-          name: "elevation",
-          disabled
-        },
-        onEmit: { Picked: ({ value }) => MachinePageMessage.PickedElevation({ value }) },
-        view: (radioGroup) =>
-          radioGroup.root(h.div.class("choices").attr("aria-label", "Elevation")).children(
-            elevationItems.map(({ help, label, value }) =>
-              h.label.key(value).class("choice").children(
-                radioGroup.radio({ element: h.button.class("radio"), value }).children(
-                  radioGroup.indicator({ element: h.span.class("radio-dot"), value })
-                ),
-                h.span(h.strong(label), h.span.class("muted").children(help))
-              )
+const ElevationValue = MachinePageDef.fragment((h, node: NodeStatus, open: boolean) => {
+  const value = node.profile?.elevation
+  if (!value) return h.span.attr("title", "This node cannot run elevated commands.").children("No supervisor")
+  const reason = node.profile?.elevation_locked
+    ? "Locked by an admin. On this machine, run fleet node config --elevation <setting> to change it."
+    : !node.online ? "The machine must be online to change elevation."
+    : h.isRunning(SetElevation) ? "Saving elevation…" : undefined
+  if (reason) return h.span.attr("title", reason).children(elevationLabel(value))
+  return Select(h, {
+    props: { open, value, items: elevationItems, alignItemWithTrigger: false, align: "end", sideOffset: 8 },
+    onEmit: {
+      RequestedOpen: () => MachinePageMessage.ChangedElevationMenu({ open: true }),
+      RequestedClose: () => MachinePageMessage.ChangedElevationMenu({ open: false }),
+      Picked: ({ value }) => MachinePageMessage.PickedElevation({ value: String(value) }),
+      Settled: () => undefined
+    },
+    view: (select) => h.div(
+      select.trigger(h.button.class("elevation-trigger").attr("aria-label", `Elevation for ${node.hostname}`))
+        .children(select.value(h.span)),
+      select.positioner(h.div.class("elevation-menu")).children(
+        select.popup(h.div).children(
+          elevationItems.map(({ help, label, value }) =>
+            select.item({ element: h.div, value }).children(
+              select.itemText(h.div).children(label),
+              h.div.class("muted", "small").children(help)
             )
           )
-      }),
-    locked && h.p.class("notice").children(
-      "Locked by an admin on this machine. Change it there with ",
-      h.code("fleet node config --elevation <setting>"),
-      "."
-    ),
-    supervised && !locked && !node.online && h.p.class("muted").children("The machine must be online to change this.")
-  )
+        )
+      )
+    )
+  })
 })
 
-const SoftwareCard = MachinePageDef.fragment((h, node: NodeStatus, planeVersion: string | undefined) => {
-  const p = node.profile ?? {}
+const updateLabel = (node: NodeStatus) => `Update ${node.hostname} to ${node.update_target ?? "the plane’s build"}`
+
+const VersionRow = MachinePageDef.fragment((h, node: NodeStatus, isLocal: boolean, planeVersion: string | undefined) => {
   const busy = h.isRunning(UpdateNode)
-  return h.section.children(
-    h.h2("Node software"),
-    h.p.class("muted").children(
-      "Runs ",
-      h.strong(p.software ?? "an unknown version"),
-      planeVersion !== undefined ? `; the plane runs ${planeVersion}.` : "."
-    ),
-    node.newer_than_plane === true && h.p.class("muted").children(
-      "Newer than the plane: node releases can ship without a plane update."
-    ),
-    node.update_available === true
-      ? h.div.class("stack").children(
-        h.p.class("muted").children(
-          "Updating sends the node release the plane hands out",
-          node.update_target !== undefined ? ` (${node.update_target})` : "",
-          " to the machine. Its supervisor checks the release signature ",
-          "(or that elevation is set to “Always allowed”) before installing it and restarting."
-        ),
-        h.div.class("actions").children(
-          h.button.attr("type", "button").class("button", "primary").disabled(!node.online || busy)
-            .on("click", MachinePageMessage.ClickedUpdate())
-            .children(
-              busy ? "Updating…" : node.update_target !== undefined ? `Update to ${node.update_target}` : "Update node"
-            )
-        ),
-        !node.online && h.p.class("muted").children("The machine must be online to update.")
-      )
-      : h.p.class("muted").children(
-        node.update_target !== undefined
-          ? `Up to date: the plane hands out ${node.update_target}.`
-          : "Up to date with the plane."
-      )
+  const version = node.profile?.software ?? "unknown"
+  return h.div(
+    h.dt("Node version"),
+    h.dd.class("actions", "small").children(
+      !isLocal && node.update_available === true
+        ? h.button.attr("type", "button").class("version-update", "mono", "danger").disabled(!node.online || busy)
+          .attr("aria-label", busy ? "Updating…" : updateLabel(node))
+          .attr("title", node.online ? updateLabel(node) : "This machine is offline. Connect it to update.")
+          .on("click", MachinePageMessage.ClickedUpdate())
+          .children(busy ? "Updating…" : version)
+        : h.code(version),
+      !isLocal && node.newer_than_plane === true && h.span.class("muted")
+        .attr("title", `${planeVersion ? `The plane runs ${planeVersion}. ` : ""}Node releases can ship without a plane update.`)
+        .children("Newer than the plane")
+    )
   )
 })
 
@@ -303,7 +284,10 @@ const tagsView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | n
 
 const activityView = MachinePageDef.fragment((h) =>
   h.section.children(
-    h.h2("Recent agent activity"),
+    h.div.class("section-head").children(
+      h.h2("Recent agent activity"),
+      h.a.attr("href", AppRoute.print(AppRoute.Audit())).children("Full audit log")
+    ),
     AsyncResult.match(h.queries.audit, {
       onInitial: () => h.p.class("muted").children("Loading…"),
       onFailure: ({ cause }) => h.p.class("error").children(failureMessage(cause)),
@@ -314,20 +298,32 @@ const activityView = MachinePageDef.fragment((h) =>
             h.li.key(String(e.id)).children(
               h.span.class("muted", "mono").children(`${ago(e.at)} ago`),
               h.span.class("tool").children(e.tool.replace(/^fleet\./, "")),
-              h.span.class("cmd-wrap").children(
-                h.code.class("cmd").attr("title", e.command ?? "").children(e.command ?? ""),
-                e.elevated === true && Badge(h, "warn").children("elevated")
-              ),
+              e.elevated === true ? Badge(h, "warn").children("elevated") : h.span(),
+              h.code.class("cmd").attr("title", e.command ?? "").children(e.command ?? ""),
               e.error !== undefined
                 ? Badge(h, "danger").children("error")
-                : e.exit_code !== undefined && e.exit_code !== 0
-                ? Badge(h, "danger").children(`exit ${e.exit_code}`)
+                : e.exit_code !== undefined
+                ? Badge(h, e.exit_code === 0 ? "good" : "danger").children(`exit ${e.exit_code}`)
                 : h.span()
             )
           ))
-    }),
-    h.a.attr("href", AppRoute.print(AppRoute.Audit())).children("Full audit log")
+    })
   ))
+
+const updateDialog = MachinePageDef.fragment((h, node: NodeStatus, open: boolean) =>
+  h.dialog.class("dialog", "update-dialog").attr("aria-label", updateLabel(node)).modal(open)
+    .on("cancel", MachinePageMessage.ClickedCancelUpdate())
+    .on("close", MachinePageMessage.ClickedCancelUpdate())
+    .children(
+      h.h2(`${updateLabel(node)}?`),
+      h.p("The supervisor checks the release, installs it and restarts the node. The node reconnects automatically."),
+      h.div.class("actions").children(
+        h.button.attr("type", "button").class("button").on("click", MachinePageMessage.ClickedCancelUpdate())
+          .children("Cancel"),
+        h.button.attr("type", "button").class("button", "primary").disabled(!node.online || h.isRunning(UpdateNode))
+          .on("click", MachinePageMessage.ClickedConfirmUpdate()).children("Update")
+      )
+    ))
 
 const revokeDialog = MachinePageDef.fragment((h, node: NodeStatus, open: boolean, isLocal: boolean) =>
   h.dialog.class("dialog").attr("aria-label", `Revoke ${node.hostname}?`).modal(open)
@@ -350,7 +346,7 @@ const revokeDialog = MachinePageDef.fragment((h, node: NodeStatus, open: boolean
     ))
 
 export const MachinePageNoDeps = MachinePageDef.make({
-  init: () => ({ noteDraft: null, tagsDraft: null, confirmingRevoke: false, notice: null, error: null }),
+  init: () => ({ noteDraft: null, tagsDraft: null, elevationOpen: false, confirmingUpdate: false, confirmingRevoke: false, notice: null, error: null }),
   update: {
     UpdatedNote: ($, { note }) => $.evolve({ noteDraft: note }),
     ClickedSaveNote: ($) =>
@@ -368,11 +364,15 @@ export const MachinePageNoDeps = MachinePageDef.make({
           .run(SaveTags.make({ id: $.props.id, tags: parseTags($.model.tagsDraft) })),
     SucceededSaveTags: ($) => $.evolve({ tagsDraft: null, notice: "Tags saved." }),
     FailedSaveTags: ($, { reason }) => $.evolve({ error: reason }),
+    ChangedElevationMenu: ($, { open }) => $.evolve({ elevationOpen: open }),
     PickedElevation: ($, { value }) =>
-      $.evolve({ error: null, notice: null }).run(SetElevation.make({ id: $.props.id, elevation: value })),
+      $.evolve({ elevationOpen: false, error: null, notice: null }).run(SetElevation.make({ id: $.props.id, elevation: value })),
     SucceededSetElevation: ($, { elevation }) => $.evolve({ notice: `Elevation set to “${elevationLabel(elevation)}”.` }),
     FailedSetElevation: ($, { reason }) => $.evolve({ error: reason }),
-    ClickedUpdate: ($) => $.evolve({ error: null, notice: null }).run(UpdateNode.make({ id: $.props.id })),
+    ClickedUpdate: ($) => $.evolve({ confirmingUpdate: true }),
+    ClickedCancelUpdate: ($) => $.evolve({ confirmingUpdate: false }),
+    ClickedConfirmUpdate: ($) =>
+      $.evolve({ confirmingUpdate: false, error: null, notice: null }).run(UpdateNode.make({ id: $.props.id })),
     SucceededUpdateNode: ($, { message }) => $.evolve({ notice: message }),
     FailedUpdateNode: ($, { reason }) => $.evolve({ error: reason }),
     ClickedRevoke: ($) => $.evolve({ confirmingRevoke: true }),
@@ -409,13 +409,14 @@ export const MachinePageNoDeps = MachinePageDef.make({
               h.h1.class("machine").children(MachineTile(h, nodes.indexOf(node)), node.hostname),
               h.p.class("machine-meta").children(
                 StatusDot(h, node.online, stale), h.span(statusText(node, stale)),
-                p.os_version !== undefined && h.span(p.os_version),
-                h.span.class("mono").attr("title", "Node ID").children(node.id)
+                h.span(p.os_version ?? p.os ?? ""),
+                (isLocal || node.tags?.includes("plane")) && PlaneHostTag(h)
               )
             ),
-            h.div.class("actions").children(
-              h.button.attr("type", "button").class("button", "danger").on("click", MachinePageMessage.ClickedRevoke())
-                .children("Revoke")
+            h.dl.class("facts").children(
+              VersionRow(h, node, isLocal, planeVersion),
+              h.div(h.dt("Agent account"), h.dd.class("mono").children(p.run_as ?? "unknown")),
+              h.div(h.dt("Elevation"), h.dd(ElevationValue(h, node, model.elevationOpen)))
             )
           ),
           StaleNotice(h, h.queries.nodes),
@@ -425,21 +426,17 @@ export const MachinePageNoDeps = MachinePageDef.make({
           ),
           model.notice !== null && h.p.class("banner", "good").attr("role", "status").children(model.notice),
           model.error !== null && h.p.class("banner", "danger").attr("role", "alert").children(model.error),
-          h.div.class("grid").children(
-            h.div.class("stack").children(
-              noteView(h, node, model.noteDraft),
-              ElevationCard(h, node),
-              tagsView(h, node, model.tagsDraft, isLocal)
-            ),
-            h.div.class("stack").children(
-              h.section.children(
-                h.h2("Profile"),
-                ProfileList(h, node)
-              ),
-              !isLocal && SoftwareCard(h, node, planeVersion),
-              activityView(h)
-            )
+          activityView(h),
+          h.div.class("grid", "machine-details").children(
+            ProfileList(h, node),
+            noteView(h, node, model.noteDraft),
+            tagsView(h, node, model.tagsDraft, isLocal)
           ),
+          h.div.class("actions").children(
+            h.button.attr("type", "button").class("button", "danger").on("click", MachinePageMessage.ClickedRevoke())
+              .children("Revoke")
+          ),
+          updateDialog(h, node, model.confirmingUpdate),
           revokeDialog(h, node, model.confirmingRevoke, isLocal)
         )
       }
