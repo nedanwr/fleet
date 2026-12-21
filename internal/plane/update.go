@@ -20,6 +20,11 @@ import (
 // updateTimeout bounds an UpdateNode round trip, transfer included.
 const updateTimeout = 5 * time.Minute
 
+// updateReconnect bounds the wait for an updated node to reconnect. The
+// Windows service manager restarts a node up to a minute after it exits
+// (see supervisor.InstallService).
+var updateReconnect = 2 * time.Minute
+
 // NodeBinary is a node binary the plane can hand out, with its release
 // signature when it comes from a signed release.
 type NodeBinary struct {
@@ -252,20 +257,59 @@ func (p *Plane) UpdateNode(ctx context.Context, ref string) (gateway.UpdateResul
 		Manifest:    bin.Manifest,
 		ManifestSig: bin.ManifestSig,
 	}
-	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
+	// The session the update goes to, so its reconnect is a new one.
+	p.mu.Lock()
+	old := p.sessions[t.ID]
+	p.mu.Unlock()
+	cctx, cancel := context.WithTimeout(ctx, updateTimeout)
 	defer cancel()
-	err = p.Call(ctx, t.ID, gateway.MethodUpdate, req, f, nil, &res)
+	err = nodeOffline(t.ID)
+	if old != nil {
+		err = old.call(cctx, gateway.MethodUpdate, req, f, nil, &res)
+	}
 	to := bin.Version
 	if to == "" {
 		to = "unsigned build " + bin.File.SHA256[:12]
 	}
-	cmd := fmt.Sprintf("update %s -> %s", t.Profile.Software, to)
-	if err := p.auditAdmin(ctx, t, "node.update", cmd, start, err,
-		"update itself; reinstall it from the dashboard's Add machine page"); err != nil {
-		return res, err
+	if err == nil {
+		p.log.Info("node updating", "node", t.ID, "from", res.From, "to", to, "trust", res.Trust)
+		err = p.awaitUpdated(ctx, t, old, bin.Version, &res)
 	}
-	p.log.Info("node updating", "node", t.ID, "from", res.From, "to", to, "trust", res.Trust)
-	return res, nil
+	cmd := fmt.Sprintf("update %s -> %s", t.Profile.Software, to)
+	return res, p.auditAdmin(ctx, t, "node.update", cmd, start, err,
+		"update itself; reinstall it from the dashboard's Add machine page")
+}
+
+// awaitUpdated waits for node t to reconnect after an update to want (""
+// for an unsigned build) with a session other than old, and sets res.To to
+// the version it came back with.
+func (p *Plane) awaitUpdated(ctx context.Context, t *target, old *session, want string, res *gateway.UpdateResult) error {
+	deadline := time.Now().Add(updateReconnect)
+	for {
+		p.mu.Lock()
+		s, closed := p.sessions[t.ID], p.closed
+		p.mu.Unlock()
+		switch {
+		case closed:
+			return proto.Errorf(proto.CodeUnavailable, "the plane shut down before %s came back", t.Hostname)
+		case s != nil && s != old && want != "" && s.software != want:
+			// The old worker may reconnect before its supervisor restarts it.
+			if s.software == t.Profile.Software && time.Now().Before(deadline) {
+				break
+			}
+			return proto.Errorf(proto.CodeUnavailable, "%s came back on %s, not %s; see the fleet-node log on it", t.Hostname, s.software, want)
+		case s != nil && s != old:
+			res.To = s.software
+			return nil
+		case time.Now().After(deadline):
+			return proto.Errorf(proto.CodeUnavailable, "%s has not come back within %s; check 'fleet node status' on it", t.Hostname, updateReconnect)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 // updateAvailable reports whether a node running software would get a

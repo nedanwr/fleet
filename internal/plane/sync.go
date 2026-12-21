@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,7 +25,7 @@ import (
 // name one: a remote agent's paths would mean nothing here, and its token
 // must not open the plane machine's files.
 func localPath(ctx context.Context, p, what string) (string, error) {
-	if strings.HasPrefix(viaOf(ctx), "token:") {
+	if !localCaller(ctx) {
 		return "", fmt.Errorf("%s reads and writes files on the plane's machine, so it is only available to local agents ('fleet plane mcp')", what)
 	}
 	switch {
@@ -46,14 +45,14 @@ func localPath(ctx context.Context, p, what string) (string, error) {
 
 // --- fleet_sync ---
 
-const descSync = `Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default the destination mirrors the source: files the source no longer has are deleted, but only in a destination fleet_sync created, and never ones the ignore rules cover (build output on the node is kept). The default destination is the node's workspace/<source directory name>. source is a path on this machine; local agents only.`
+const descSync = `Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default files the source no longer has are deleted, but only at paths an earlier fleet_sync wrote, only in a destination fleet_sync created or found empty, and never ones the ignore rules cover. Files at other paths, such as ones that were already there or made on the node (build output, logs), are kept; the list is by path, so a file the node makes at a path an earlier sync wrote is deleted once the source no longer has it. Files named .fleet-sync are never sent. Nodes before v0.1.0-beta.5 delete every file the source no longer has, except ignored ones, in a destination fleet_sync created or found empty. The default destination is the node's workspace/<source directory name>. source is a path on this machine; local agents only.`
 
 type syncArgs struct {
 	Source  string   `json:"source" req:"" desc:"Absolute local directory to push"`
 	Node    string   `json:"node" desc:"Node hostname or ID"`
 	Nodes   []string `json:"nodes" desc:"Several nodes at once: hostnames or IDs, \"all\", \"tag:<tag>\" or \"os:<os>\""`
 	Dest    string   `json:"dest" desc:"Destination directory on the node; relative paths are under its workspace (default: workspace/<source name>)"`
-	Delete  *bool    `json:"delete" desc:"Delete files the source no longer has (default true)"`
+	Delete  *bool    `json:"delete" desc:"Delete files on the node that the source no longer has, only at paths an earlier fleet_sync wrote and only in a destination fleet_sync created or found empty (default true)"`
 	Exclude []string `json:"exclude" desc:"Extra gitignore-style patterns to leave out"`
 	DryRun  bool     `json:"dry_run" desc:"Report what would change without changing anything"`
 }
@@ -184,24 +183,30 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.
 	head := func(verb string) {
 		fmt.Fprintf(&w, "%s: %s %s -> %s in %s\n", t.Hostname, verb, src, plan.Dest, ms(p.now().Sub(start).Milliseconds()))
 	}
-	counts := func(sent, removed string) {
+	counts := func(sent, removed string, n int) {
 		fmt.Fprintf(&w, "  %s file(s) %s (%s), %s %s, %s unchanged\n",
-			num(len(plan.Need)), sent, humanSize(need)+"B", num(len(plan.Remove)), removed, num(plan.Unchanged))
+			num(len(plan.Need)), sent, humanSize(need)+"B", num(n), removed, num(plan.Unchanged))
 	}
 	tail := func() {
 		listPaths(&w, "sent", plan.Need)
 		listPaths(&w, "deleted", plan.Remove)
 		if plan.Kept > 0 {
-			why := "delete is off"
-			if del && !plan.Managed {
-				why = "the destination was not created by fleet_sync, so nothing is deleted there"
+			why := "fleet_sync did not write them, or wrote them before it kept a list"
+			switch {
+			case !del:
+				why = "delete is off"
+			case !plan.Managed:
+				why = "the destination was not created by fleet_sync nor empty when it first synced there, so nothing is deleted there"
 			}
 			fmt.Fprintf(&w, "  %s file(s) on the node are not in the source and were left in place (%s)\n", num(plan.Kept), why)
+		}
+		if plan.Unlisted {
+			fmt.Fprintf(&w, "  an older fleet-node synced here without listing the files it wrote: files already here are not deleted unless a later sync writes them again\n")
 		}
 	}
 	if args.DryRun {
 		head("would sync")
-		counts("to send", "to delete")
+		counts("to send", "to delete", len(plan.Remove))
 		tail()
 		return w.String(), nil
 	}
@@ -224,7 +229,7 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.
 		return "", callErr(t, err)
 	}
 	head("synced")
-	counts("sent", "deleted")
+	counts("sent", "deleted", res.Removed)
 	tail()
 	for _, s := range res.Skipped {
 		fmt.Fprintf(&w, "  skipped: %s\n", s)
@@ -295,20 +300,20 @@ func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage
 	defer cancel()
 	pr, pw := io.Pipe()
 	type extracted struct {
-		files []string
-		root  string
-		err   error
+		files, skipped []string
+		root           string
+		err            error
 	}
 	done := make(chan extracted, 1)
 	go func() {
-		files, root, err := extractDownload(pr, dest, limit)
+		files, skipped, root, err := xfer.ExtractDownload(pr, dest, limit)
 		if err != nil {
 			pr.CloseWithError(err)
 			cancel() // stop the node sending
 		} else {
 			io.Copy(io.Discard, pr) //nolint:errcheck // drain anything after the archive
 		}
-		done <- extracted{files, root, err}
+		done <- extracted{files, skipped, root, err}
 	}()
 	var res tools.DownloadResult
 	wire := tools.DownloadRequest{Path: req.Path, Exclude: req.Exclude, MaxBytes: limit}
@@ -328,63 +333,104 @@ func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage
 	}
 	var w strings.Builder
 	what := "file"
-	if res.Dir {
-		what = fmt.Sprintf("%d file(s)", res.Files)
+	if res.Dir || len(x.files) == 0 {
+		what = fmt.Sprintf("%d file(s)", len(x.files))
 	}
 	fmt.Fprintf(&w, "Downloaded %s:%s -> %s (%s, %sB)\n", t.Hostname, res.Path, x.root, what, humanSize(res.Bytes))
 	if res.Dir {
 		listPaths(&w, "files", x.files)
 	}
-	for _, s := range res.Skipped {
+	for _, s := range append(res.Skipped, x.skipped...) {
 		fmt.Fprintf(&w, "  skipped: %s\n", s)
 	}
 	return mcp.Text(w.String()), nil
 }
 
-// extractDownload unpacks a download stream into dest and returns the
-// paths written (relative to the returned root).
-func extractDownload(r io.Reader, dest string, limit int64) ([]string, string, error) {
-	var hdr tools.DownloadHeader
-	// The node enforces the content limit; this bounds the tar framing too.
-	tr, err := xfer.Unpack(r, &hdr, 2*limit+64<<20)
+// --- fleet_copy ---
+
+const descCopy = `Copy a file or directory from one node to another. path is on the from node and dest on the to node; relative paths are under that node's workspace. The data streams through the plane without being stored there. dest is treated as fleet_download treats it: a directory is copied recursively into dest (existing files there are overwritten, others kept; a file where a directory goes is an error); a file is written to dest, or into dest if that is an existing directory (dest's parent must exist). .git directories, empty subdirectories and files named .fleet-sync, in any letter case, are left out of a directory copy; a .fleet-sync given as path is still copied. On Unix-like nodes files keep only their executable bit (written 0644 or 0755); on Windows they get the folder's default permissions. Symlinks inside a directory are copied as links; if path itself is a symlink, a directory it points to has its contents copied, while a link to a file is copied as the link. A link whose target is absolute or may lead outside dest is left out, and so are links a Windows to node cannot create; both are listed as skipped. To copy within one node, use cp (Copy-Item on Windows) with fleet_exec. If a copy fails partway, files already written stay.`
+
+type copyArgs struct {
+	From    string   `json:"from" req:"" desc:"Source node hostname or ID"`
+	Path    string   `json:"path" req:"" desc:"File or directory on the from node"`
+	To      string   `json:"to" req:"" desc:"Destination node hostname or ID, another node than from"`
+	Dest    string   `json:"dest" req:"" desc:"Path on the to node to write to"`
+	Exclude []string `json:"exclude" desc:"Gitignore-style patterns to leave out of a directory"`
+	MaxMB   float64  `json:"max_mb" desc:"Fail if the content exceeds this many MB (default 1024, max 16384)"`
+}
+
+func (p *Plane) toolCopy(ctx context.Context, a *audit, args json.RawMessage) (*mcp.Result, error) {
+	var req copyArgs
+	if err := decode(args, &req); err != nil {
+		return nil, err
+	}
+	from, err := p.online(ctx, a, req.From)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	x := &xfer.Extractor{Root: dest}
-	name := func(rel string) string { return rel }
-	if !hdr.Dir {
-		// A file goes to dest, or into dest if that is a directory.
-		base := path.Base(filepath.ToSlash(hdr.Path))
-		if fi, err := os.Stat(dest); err == nil && fi.IsDir() {
-			x.Root = dest
-			name = func(string) string { return base }
-		} else {
-			x.Root = filepath.Dir(dest)
-			name = func(string) string { return filepath.Base(dest) }
-		}
-		if _, err := os.Stat(x.Root); err != nil {
-			return nil, "", fmt.Errorf("%s does not exist", x.Root)
-		}
+	to, err := p.online(ctx, a, req.To)
+	if err != nil {
+		return nil, err
 	}
-	var files []string
-	root := dest
-	for {
-		th, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			return files, root, err
-		}
-		wr, err := x.Extract(name(th.Name), th, tr)
-		if errors.Is(err, xfer.ErrSymlinkUnsupported) {
-			continue
-		} else if err != nil {
-			return files, root, err
-		}
-		files = append(files, wr.Rel)
-		if !hdr.Dir {
-			root = wr.Path
-		}
+	a.Command = fmt.Sprintf("copy %s:%s -> %s:%s", from.Hostname, req.Path, to.Hostname, req.Dest)
+	if from.ID == to.ID {
+		return nil, fmt.Errorf("%s is both the source and the destination; fleet_copy copies between two nodes. To copy within one node, run cp (Copy-Item on Windows) with fleet_exec", from.Hostname)
 	}
-	return files, root, nil
+	limit := int64(req.MaxMB * (1 << 20))
+	if limit <= 0 {
+		limit = tools.DefaultDownloadSize
+	}
+	res, got, err := p.copy(ctx, from, to, req, limit)
+	// One record per node, so the copy shows up under both.
+	for _, t := range []*target{from, to} {
+		e := a.AuditEntry
+		e.NodeID, e.Hostname, e.Identity = t.ID, t.Hostname, t.Profile.RunAs
+		if err != nil {
+			e.Error = firstLine(err.Error())
+		}
+		a.extra = append(a.extra, e)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var w strings.Builder
+	what := "file"
+	if res.Dir || got.Files == 0 {
+		what = fmt.Sprintf("%d file(s)", got.Files)
+	}
+	fmt.Fprintf(&w, "Copied %s:%s -> %s:%s (%s, %sB)\n", from.Hostname, res.Path, to.Hostname, got.Path, what, humanSize(res.Bytes))
+	for _, s := range append(res.Skipped, got.Skipped...) {
+		fmt.Fprintf(&w, "  skipped: %s\n", s)
+	}
+	return mcp.Text(w.String()), nil
+}
+
+// copy streams a download from one node into the other's receiving end.
+func (p *Plane) copy(ctx context.Context, from, to *target, req copyArgs, limit int64) (tools.DownloadResult, tools.CopyResult, error) {
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pr, pw := io.Pipe()
+	var got tools.CopyResult
+	done := make(chan error, 1)
+	go func() {
+		err := p.Call(cctx, to.ID, tools.Copy, tools.CopyRequest{Dest: req.Dest, MaxBytes: limit}, pr, nil, &got)
+		pr.Close() // stop the source if the destination gave up
+		if err != nil {
+			cancel()
+		}
+		done <- err
+	}()
+	var res tools.DownloadResult
+	wire := tools.DownloadRequest{Path: req.Path, Exclude: req.Exclude, MaxBytes: limit}
+	err := p.Call(cctx, from.ID, tools.Download, wire, nil, func(ch proto.Channel, data []byte) {
+		if ch == proto.ChannelData {
+			pw.Write(data) //nolint:errcheck // a failed destination reports itself
+		}
+	}, &res)
+	pw.CloseWithError(err)
+	rerr := <-done
+	if err != nil && (rerr == nil || ctx.Err() != nil || !errors.Is(err, context.Canceled)) {
+		return res, got, callErr(from, err)
+	}
+	return res, got, callErr(to, rerr)
 }

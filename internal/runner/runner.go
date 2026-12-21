@@ -64,6 +64,7 @@ type Runner struct {
 	headCap   int
 	tailCap   int
 	hashes    xfer.HashCache // file hashes of sync destinations
+	syncMu    sync.Mutex     // guards rewriting sync markers
 
 	envMu   sync.Mutex
 	envAt   time.Time
@@ -154,6 +155,8 @@ func (r *Runner) Handle(ctx context.Context, call *node.Call) (any, error) {
 		return on(ctx, call, r.sync)
 	case tools.Download:
 		return on(ctx, call, r.download)
+	case tools.Copy:
+		return on(ctx, call, r.receive)
 	}
 	return nil, proto.Errorf(proto.CodeUnsupported, "method %q not implemented by this node", call.Method)
 }

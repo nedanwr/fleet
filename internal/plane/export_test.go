@@ -1,5 +1,12 @@
 package plane
 
+import (
+	"testing"
+	"time"
+
+	"github.com/nedanwr/fleet/internal/gateway"
+)
+
 // PendingCalls returns a probe counting the calls the plane has open on
 // nodeID's current session, which it keeps watching after the session ends.
 func (p *Plane) PendingCalls(nodeID string) func() int {
@@ -36,4 +43,28 @@ func (p *Plane) DropFeatures(nodeID string) (restore func()) {
 	old := h.Features
 	h.Features = nil
 	return func() { h.Features = old }
+}
+
+// SetMCPBridgeWait sets how long MCPBridge waits for a plane to start, until
+// the test ends.
+func SetMCPBridgeWait(t testing.TB, d time.Duration) {
+	old := mcpBridgeWait
+	mcpBridgeWait = d
+	t.Cleanup(func() { mcpBridgeWait = old })
+}
+
+// Disconnect closes nodeID's session, as a node restarting does.
+func (p *Plane) Disconnect(nodeID string) {
+	p.mu.Lock()
+	s := p.sessions[nodeID]
+	p.mu.Unlock()
+	s.close(gateway.CloseReplaced, "restarting")
+}
+
+// SetUpdateReconnect sets how long UpdateNode waits for a node to come
+// back, until the test ends.
+func SetUpdateReconnect(t testing.TB, d time.Duration) {
+	old := updateReconnect
+	updateReconnect = d
+	t.Cleanup(func() { updateReconnect = old })
 }

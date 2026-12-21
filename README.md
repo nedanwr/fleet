@@ -43,11 +43,11 @@ or by letting the plane install over SSH with your own ssh config and agent (als
 Connect your agent (the dashboard's **Connect agent** page has snippets for Claude Code, Codex and Cursor, and creates tokens for remote agents):
 
 ```sh
-claude mcp add fleet -- fleet plane mcp     # Claude Code
+claude mcp add --scope user fleet -- fleet plane mcp  # Claude Code
 codex mcp add fleet -- fleet plane mcp      # Codex
 ```
 
-Agents then get `fleet_machines`, `fleet_context`, `fleet_snapshot`, `fleet_exec`, `fleet_exec_many`, `fleet_job`, `fleet_output`, `fleet_shell`, `fleet_read`, `fleet_write`, `fleet_ls`, `fleet_sync`, `fleet_download` and `fleet_secrets_list`. The dashboard shows each machine's status and profile, edits its `FLEET.md` (the note agents read before acting), sets its elevation setting, and shows the audit log of everything agents did. A remote agent on the tailnet can use `https://fleet.<tailnet>.ts.net/mcp` with a token (start the plane with `--https`).
+Agents then get `fleet_machines`, `fleet_context`, `fleet_snapshot`, `fleet_exec`, `fleet_exec_many`, `fleet_job`, `fleet_output`, `fleet_shell`, `fleet_read`, `fleet_write`, `fleet_ls`, `fleet_sync`, `fleet_download`, `fleet_copy` and `fleet_secrets_list`. The dashboard shows each machine's status and profile, edits its `FLEET.md` (the note agents read before acting), sets its elevation setting, and shows the audit log of everything agents did. A remote agent on the tailnet can use `https://fleet.<tailnet>.ts.net/mcp` with a token (start the plane with `--https`). A token cannot use the plane's own machine: its built-in node, or another node there that the plane recognises by tailnet address or hostname. It misses a node there with a different hostname whose Tailscale has no network interface (userspace networking).
 
 Store a secret a node's commands may use without the agent ever seeing it; agents pass it as `env: {"PGPASSWORD": "secret://prod-db"}` and the value is redacted from output:
 

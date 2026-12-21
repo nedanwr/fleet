@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
+	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/tools"
@@ -42,7 +45,7 @@ func (r *Runner) sync(ctx context.Context, call *node.Call, req tools.SyncReques
 			return nil, badRequest("%v", err)
 		}
 		defer io.Copy(io.Discard, call) //nolint:errcheck // drain on error
-		return r.syncApply(dest, &hdr, tr)
+		return r.syncApply(ctx, dest, &hdr, tr)
 	}
 	return nil, badRequest("unknown sync action %q", req.Action)
 }
@@ -83,20 +86,18 @@ func sameDir(a, b string) bool {
 	return strings.EqualFold(a, b)
 }
 
-// managed reports whether fleet_sync may delete in dest: it carries the
-// marker, or does not exist yet, or is empty.
-func (r *Runner) managed(dest string) bool {
+// managed reports whether fleet_sync may delete in dest: it carries a
+// marker fleet_sync wrote, or does not exist yet, or is empty. synced lists
+// the files syncs wrote there, nil if there is no list yet.
+func (r *Runner) managed(dest string) (synced map[string]bool, ok bool, err error) {
 	if r.risky(dest) {
-		return false
+		return nil, false, nil
 	}
-	if _, err := os.Lstat(filepath.Join(dest, xfer.Marker)); err == nil {
-		return true
+	if synced, ok, err := readSynced(dest); ok || err != nil {
+		return synced, ok, err
 	}
 	des, err := os.ReadDir(dest)
-	if errors.Is(err, fs.ErrNotExist) {
-		return true
-	}
-	return err == nil && len(des) == 0
+	return nil, errors.Is(err, fs.ErrNotExist) || err == nil && len(des) == 0, nil
 }
 
 func (r *Runner) syncMatcher(ignore map[string]string, exclude []string) (*xfer.Matcher, xfer.RulesFunc, error) {
@@ -108,7 +109,11 @@ func (r *Runner) syncMatcher(ignore map[string]string, exclude []string) (*xfer.
 }
 
 func (r *Runner) syncPlan(dest string, del bool, man *tools.SyncManifest) (*tools.SyncPlanResult, error) {
-	res := &tools.SyncPlanResult{Dest: dest, Managed: r.managed(dest)}
+	synced, managed, err := r.managed(dest)
+	if err != nil {
+		return nil, fileError(err)
+	}
+	res := &tools.SyncPlanResult{Dest: dest, Managed: managed}
 	fi, err := os.Stat(dest)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -139,6 +144,7 @@ func (r *Runner) syncPlan(dest string, del bool, man *tools.SyncManifest) (*tool
 	if err != nil {
 		return nil, fileError(err)
 	}
+	res.Unlisted = managed && synced == nil && len(local) > 0 // an older node's marker
 	inSource := make(map[string]bool, len(man.Entries))
 	for _, e := range man.Entries {
 		if _, err := xfer.SafeRel(e.Path); err != nil {
@@ -156,10 +162,19 @@ func (r *Runner) syncPlan(dest string, del bool, man *tools.SyncManifest) (*tool
 		if fi.IsDir() || inSource[rel] {
 			continue
 		}
-		if del && res.Managed {
+		if del && res.Managed && synced[rel] {
 			res.Remove = append(res.Remove, rel)
 		} else {
 			res.Kept++
+		}
+	}
+	// The apply refuses to replace a file in the way of a directory, unless
+	// it removes that file first: say so now, where the walk can see it.
+	for _, rel := range res.Need {
+		for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+			if fi := local[d]; fi != nil && !fi.IsDir() && !(del && managed && synced[d]) {
+				return nil, badRequest("%s on the node is a file where the source has a directory; move or delete it", d)
+			}
 		}
 	}
 	return res, nil
@@ -188,8 +203,16 @@ func (r *Runner) syncSame(full string, e tools.SyncEntry, fi fs.FileInfo) bool {
 	return err == nil && h == e.Hash
 }
 
-func (r *Runner) syncApply(dest string, hdr *tools.SyncApplyHeader, tr *tar.Reader) (*tools.SyncResult, error) {
-	managed := r.managed(dest)
+func (r *Runner) syncApply(ctx context.Context, dest string, hdr *tools.SyncApplyHeader, tr *tar.Reader) (res *tools.SyncResult, err error) {
+	r.syncMu.Lock()
+	synced, managed, err := r.managed(dest)
+	if err == nil && managed && synced == nil { // claim it first, for a concurrent apply
+		err = errors.Join(os.MkdirAll(dest, 0o755), recordSynced(dest, map[string]bool{}))
+	}
+	r.syncMu.Unlock()
+	if err != nil {
+		return nil, fileError(err)
+	}
 	if len(hdr.Remove) > 0 && !managed {
 		return nil, badRequest("refusing to delete in %s: it was not created by fleet_sync", dest)
 	}
@@ -197,14 +220,27 @@ func (r *Runner) syncApply(dest string, hdr *tools.SyncApplyHeader, tr *tar.Read
 	if err != nil {
 		return nil, err
 	}
-	res := &tools.SyncResult{Dest: dest}
-	x := &xfer.Extractor{Root: dest, Cache: &r.hashes}
+	res = &tools.SyncResult{Dest: dest}
+	x := &xfer.Extractor{Root: dest, Cache: &r.hashes, Keep: true}
+	wrote := map[string]bool{}
+	if managed {
+		defer func() { // even if this apply fails partway
+			r.syncMu.Lock()
+			defer r.syncMu.Unlock()
+			if werr := recordSynced(dest, wrote); werr != nil && err == nil {
+				res, err = nil, fileError(fmt.Errorf("listing the synced files in %s: %w", xfer.Marker, werr))
+			}
+		}()
+	}
 	for _, rel := range hdr.Remove {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		clean, err := xfer.SafeRel(rel)
 		if err != nil {
 			return nil, badRequest("%v", err)
 		}
-		if ignoredBy(m, hdr.Ignore, clean) || clean == xfer.Marker {
+		if !synced[clean] || ignoredBy(m, hdr.Ignore, clean) {
 			continue
 		}
 		if err := x.Remove(clean); err != nil {
@@ -212,15 +248,20 @@ func (r *Runner) syncApply(dest string, hdr *tools.SyncApplyHeader, tr *tar.Read
 		}
 		res.Removed++
 	}
-	if err := os.MkdirAll(dest, 0o755); err != nil {
-		return nil, fileError(err)
-	}
 	for {
 		th, err := tr.Next()
+		if err == nil {
+			err = ctx.Err()
+		}
 		if errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
 			return nil, badRequest("reading files: %v", err)
+		}
+		// Only this node writes a marker.
+		if xfer.IsMarker(th.Name) {
+			res.Skipped = append(res.Skipped, th.Name+": the name of fleet_sync's marker")
+			continue
 		}
 		w, err := x.Extract(th.Name, th, tr)
 		if errors.Is(err, xfer.ErrSymlinkUnsupported) {
@@ -229,19 +270,69 @@ func (r *Runner) syncApply(dest string, hdr *tools.SyncApplyHeader, tr *tar.Read
 		} else if err != nil {
 			return nil, fileError(err)
 		}
+		wrote[w.Rel] = true
 		res.Written++
 		res.Bytes += w.Bytes
 	}
-	if managed {
-		marker := filepath.Join(dest, xfer.Marker)
-		if _, err := os.Lstat(marker); errors.Is(err, fs.ErrNotExist) {
-			note := "This directory is kept in sync by fleet_sync. Files the source does not have are deleted on sync.\n"
-			if err := os.WriteFile(marker, []byte(note), 0o644); err != nil {
-				r.log.Warn("writing sync marker", "dest", dest, "err", err)
-			}
+	return res, nil
+}
+
+// syncNote heads the marker; the paths syncs wrote follow, one per line.
+const syncNote = "This directory is kept in sync by fleet_sync. A sync deletes only the files listed below, which syncs wrote, once the source no longer has them."
+
+// oldSyncNote is the whole marker of nodes before v0.1.0-beta.5.
+const oldSyncNote = "This directory is kept in sync by fleet_sync. Files the source does not have are deleted on sync."
+
+// readSynced reads dest's marker, ok if fleet_sync wrote it: the files syncs
+// wrote, nil for an older node's. A link or any other file is not ours, and
+// only a file under our note is read past it. err reports a marker that
+// could not be reached or read.
+func readSynced(dest string) (synced map[string]bool, ok bool, err error) {
+	p := filepath.Join(dest, xfer.Marker)
+	if fi, err := os.Lstat(p); errors.Is(err, fs.ErrPermission) {
+		return nil, false, err
+	} else if err != nil || !fi.Mode().IsRegular() {
+		return nil, false, nil
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	head, err := io.ReadAll(io.LimitReader(f, int64(len(syncNote)+1)))
+	if err != nil || string(head) != syncNote+"\n" {
+		return nil, err == nil && strings.HasPrefix(string(head), oldSyncNote+"\n"), err
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false, err
+	}
+	synced = map[string]bool{}
+	for _, rel := range strings.FieldsFunc(string(b), func(c rune) bool { return c == '\n' }) {
+		synced[rel] = true
+	}
+	return synced, true, nil
+}
+
+// recordSynced rewrites dest's marker, unless it isn't fleet_sync's, with
+// wrote and the listed files still there, no name with a newline. Hold syncMu.
+func recordSynced(dest string, wrote map[string]bool) error {
+	p := filepath.Join(dest, xfer.Marker)
+	synced, ok, err := readSynced(dest)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(p); err == nil && !ok {
+		return nil
+	}
+	for rel := range synced {
+		if !wrote[rel] {
+			fi, err := os.Lstat(filepath.Join(dest, filepath.FromSlash(rel)))
+			wrote[rel] = err == nil && !fi.IsDir() || err != nil && !errors.Is(err, fs.ErrNotExist)
 		}
 	}
-	return res, nil
+	maps.DeleteFunc(wrote, func(rel string, ok bool) bool { return !ok || strings.Contains(rel, "\n") })
+	return keys.WriteFileAtomic(p, []byte(syncNote+"\n"+strings.Join(slices.Sorted(maps.Keys(wrote)), "\n")+"\n"), 0o644)
 }
 
 // ignoredBy reports whether rel is covered by the source's ignore rules,
@@ -266,6 +357,23 @@ func ignoredBy(m *xfer.Matcher, ignore map[string]string, rel string) bool {
 		dir = cur
 	}
 	return false
+}
+
+// receive writes a download stream from another node, the receiving half
+// of fleet_copy.
+func (r *Runner) receive(_ context.Context, call *node.Call, req tools.CopyRequest) (*tools.CopyResult, error) {
+	if req.Dest == "" {
+		return nil, badRequest("dest is required")
+	}
+	dest, err := r.path(req.Dest)
+	if err != nil {
+		return nil, err
+	}
+	files, skipped, root, err := xfer.ExtractDownload(call, dest, req.MaxBytes)
+	if err != nil {
+		return nil, fileError(err)
+	}
+	return &tools.CopyResult{Path: root, Files: len(files), Skipped: skipped}, nil
 }
 
 // download streams a file or directory to the plane.

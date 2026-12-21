@@ -7,11 +7,13 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -21,7 +23,20 @@ const IgnoreFile = ".gitignore"
 
 // Marker is the file fleet_sync keeps at the root of a destination it
 // created. Only a marked (or empty) destination has files deleted from it.
+// Only a node writes one: a file of that name, at any depth, is never sent.
 const Marker = ".fleet-sync"
+
+// IsMarker reports whether name, or any part of it as a slash-separated
+// path, is the marker: in any letter case and, as Windows drops trailing dots
+// and spaces, with them there.
+func IsMarker(name string) bool {
+	return slices.ContainsFunc(strings.Split(name, "/"), func(part string) bool {
+		if runtime.GOOS == "windows" {
+			part = strings.TrimRight(part, ". ")
+		}
+		return strings.EqualFold(part, Marker)
+	})
+}
 
 // pattern is one compiled gitignore line.
 type pattern struct {
@@ -211,8 +226,8 @@ func globSegment(b *strings.Builder, s string) {
 				b.WriteRune(r)
 			}
 			b.WriteByte(']')
-		default:
-			b.WriteString(regexp.QuoteMeta(string(c)))
+		default: // raw bytes, so UTF-8 characters are written back whole
+			b.WriteString(regexp.QuoteMeta(s[i : i+1]))
 		}
 	}
 }
@@ -253,7 +268,8 @@ type WalkFunc func(rel string, d fs.DirEntry) error
 
 // Walk walks root, skipping .git, the sync marker and everything m and the
 // rules from rules ignore. Symlinks are reported, never followed.
-// Unreadable subdirectories are skipped.
+// A directory it cannot read is an error, so that what it holds is never
+// taken for gone; an ignored one is never opened.
 func Walk(root string, m *Matcher, rules RulesFunc, fn WalkFunc) error {
 	var walk func(dir string, m *Matcher) error
 	walk = func(dir string, m *Matcher) error {
@@ -263,15 +279,14 @@ func Walk(root string, m *Matcher, rules RulesFunc, fn WalkFunc) error {
 			}
 		}
 		des, err := os.ReadDir(filepath.Join(root, filepath.FromSlash(dir)))
-		if err != nil {
-			if dir == "" {
-				return err
-			}
-			return nil
+		if err != nil && dir != "" {
+			return fmt.Errorf("%w; exclude /%s to leave it out", err, dir)
+		} else if err != nil {
+			return err
 		}
 		for _, d := range des {
 			name := d.Name()
-			if name == ".git" || (dir == "" && name == Marker) {
+			if name == ".git" || IsMarker(name) {
 				continue
 			}
 			rel := path.Join(dir, name)

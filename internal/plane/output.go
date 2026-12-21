@@ -185,6 +185,8 @@ func (p *Plane) renderExec(ctx context.Context, w *strings.Builder, nodeID strin
 	keep := res.State != tools.JobRunning && res.Tail == 0
 	cut := execCut(res)
 	switch {
+	case res.Job != "" && res.State == tools.JobRunning && res.Tail == 0:
+		fmt.Fprintf(w, "job %s: started in the background. Check it with fleet_job (action \"wait\", id %q).\n", res.Job, res.Job)
 	case res.Job != "" && res.State == tools.JobRunning:
 		fmt.Fprintf(w, "job %s: still running after %s. Check it with fleet_job (action \"wait\", id %q); it keeps running meanwhile.\n",
 			res.Job, ms(res.DurationMS), res.Job)

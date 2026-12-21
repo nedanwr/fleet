@@ -19,6 +19,7 @@ var seeds = []string{
 	INSERT INTO outputs VALUES ('o1', 'n1', 100, 9999999999, x'6f7574');
 	INSERT INTO audit (at, via, tool, node_id, command) VALUES (100, 'local', 'fleet.exec', 'n1', 'make');
 	INSERT INTO mcp_tokens (id, name, hash, created_at) VALUES ('m1', 'codex', x'68', 100);`,
+	`INSERT INTO secrets VALUES ('S', x'6e', x'76', '*', 100, 100);`,
 }
 
 // rawDB opens path without migrating.

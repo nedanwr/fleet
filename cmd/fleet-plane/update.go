@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/fleetcmd"
@@ -275,10 +276,12 @@ in an order signed by the plane: from --node-binaries if set, else the
 newest node release that works with this plane (serve's --node-release
 picks another), which may be newer than the plane itself. The node's
 supervisor checks the release signature (or that its elevation is
-always), installs it and restarts. <node> is a node ID or hostname; --all
-updates every online node that runs an older (or, for development builds,
-a different) version. Run it where the plane runs. This machine's own
-node runs inside the plane and updates with it: 'fleet plane update'.
+always), installs it and restarts; this waits up to 2 minutes for each
+node to come back and fails if one does not, or not on that version.
+<node> is a node ID or hostname; --all updates every online node that
+runs an older (or, for development builds, a different) version. Run it
+where the plane runs. This machine's own node runs inside the plane and
+updates with it: 'fleet plane update'.
 
 Flags:
 `)
@@ -324,25 +327,29 @@ Flags:
 			return nil
 		}
 	}
+	fmt.Fprintln(os.Stderr, "Updating; this waits for each node to restart and reconnect...")
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	failed := 0
 	for _, t := range targets {
-		res, err := ac.UpdateNode(ctx, t)
-		switch {
-		case err != nil:
-			failed++
-			fmt.Fprintf(os.Stderr, "%s: %v\n", t, err)
-		case !res.Restarting && res.To != "" && res.To != res.From:
-			fmt.Fprintf(os.Stderr, "%s: runs %s, newer than %s that this plane hands out; left as it is\n", t, res.From, res.To)
-		case !res.Restarting:
-			fmt.Fprintf(os.Stderr, "%s: already runs %s\n", t, res.From)
-		default:
-			to := res.To
-			if to == "" {
-				to = "the plane's build"
+		wg.Go(func() {
+			res, err := ac.UpdateNode(ctx, t)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err != nil:
+				failed++
+				fmt.Fprintf(os.Stderr, "%s: %v\n", t, err)
+			case !res.Restarting && res.To != "" && res.To != res.From:
+				fmt.Fprintf(os.Stderr, "%s: runs %s, newer than %s that this plane hands out; left as it is\n", t, res.From, res.To)
+			case !res.Restarting:
+				fmt.Fprintf(os.Stderr, "%s: already runs %s\n", t, res.From)
+			default:
+				fmt.Fprintf(os.Stderr, "%s: updated %s -> %s (%s); back online\n", t, res.From, res.To, res.Trust)
 			}
-			fmt.Fprintf(os.Stderr, "%s: updating %s -> %s (%s); it restarts and reconnects by itself\n", t, res.From, to, res.Trust)
-		}
+		})
 	}
+	wg.Wait()
 	if failed > 0 {
 		return fmt.Errorf("%d of %d updates failed", failed, len(targets))
 	}

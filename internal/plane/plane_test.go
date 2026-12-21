@@ -1,6 +1,7 @@
 package plane_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,8 +31,11 @@ import (
 )
 
 // device fakes Tailscale WhoIs: every connection appears to come from the
-// device currently set.
-type device struct{ id atomic.Value }
+// device currently set, signed in as login (default owner@example.com), at
+// addrs.
+type device struct{ id, login, addrs atomic.Value }
+
+var elsewhere = []netip.Addr{netip.MustParseAddr("192.0.2.1")} // TEST-NET-1: no machine's own
 
 func (d *device) set(id string) { d.id.Store(id) }
 
@@ -39,7 +44,9 @@ func (d *device) WhoIs(context.Context, string) (plane.Peer, error) {
 	if id == "" {
 		return plane.Peer{}, errors.New("not on tailnet")
 	}
-	return plane.Peer{NodeID: id, Name: "dev-" + id}, nil
+	login, _ := d.login.Load().(string)
+	addrs, _ := d.addrs.Load().([]netip.Addr)
+	return plane.Peer{NodeID: id, Name: "dev-" + id, Login: cmp.Or(login, "owner@example.com"), Addrs: addrs}, nil
 }
 
 func quietLogger() *slog.Logger {
@@ -77,6 +84,7 @@ func startHarness(t *testing.T, extra plane.Config, withURL bool) *harness {
 	key, _ := keys.Generate()
 	h := &harness{t: t, dir: t.TempDir(), key: key, dev: &device{}, extra: extra, withURL: withURL}
 	h.dev.set("ts-1")
+	h.dev.addrs.Store(elsewhere)
 	h.start()
 	t.Cleanup(h.stop)
 	return h

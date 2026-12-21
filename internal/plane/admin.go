@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/gateway"
@@ -38,7 +39,8 @@ type TokenResponse struct {
 	Install     *InstallCommands `json:"install,omitempty"`
 }
 
-// AdminHandler serves the admin API.
+// AdminHandler serves the admin API, on the admin socket and to the
+// dashboard.
 func (p *Plane) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /admin/tokens", func(w http.ResponseWriter, r *http.Request) {
@@ -98,27 +100,6 @@ func (p *Plane) AdminHandler() http.Handler {
 		if res.Restarting {
 			p.RestartPlane() //nolint:errcheck // UpdatePlane checked it can
 		}
-	})
-	// 'fleet plane update' replaces the binary itself and reports it here.
-	mux.HandleFunc("POST /admin/plane/update/audit", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Update     string `json:"update"`
-			Error      string `json:"error"`
-			DurationMS int64  `json:"duration_ms"`
-		}
-		if !decodeBody(w, r, 4096, &req) {
-			return
-		}
-		if req.Update == "" || req.DurationMS < 0 || req.DurationMS > 86_400_000 {
-			httpError(w, http.StatusBadRequest, "bad request body")
-			return
-		}
-		start := p.now().Add(-time.Duration(req.DurationMS) * time.Millisecond)
-		if err := p.auditPlaneUpdate(r.Context(), "cli", start, req.Update, req.Error); err != nil {
-			httpError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /admin/plane/restart", func(w http.ResponseWriter, r *http.Request) {
 		if err := p.RestartPlane(); err != nil {
@@ -279,6 +260,51 @@ func (p *Plane) AdminHandler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// SocketHandler is AdminHandler plus the calls served on the admin socket
+// only, which just the plane's own user can open: which tailnet devices may
+// open the dashboard, and the CLI's report of its plane update.
+func (p *Plane) SocketHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/", p.AdminHandler())
+	// 'fleet plane update' replaces the binary itself and reports it here.
+	mux.HandleFunc("POST /admin/plane/update/audit", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Update     string `json:"update"`
+			Error      string `json:"error"`
+			DurationMS int64  `json:"duration_ms"`
+		}
+		if !decodeBody(w, r, 4096, &req) {
+			return
+		}
+		if req.Update == "" || req.DurationMS < 0 || req.DurationMS > 86_400_000 {
+			httpError(w, http.StatusBadRequest, "bad request body")
+			return
+		}
+		start := p.now().Add(-time.Duration(req.DurationMS) * time.Millisecond)
+		if err := p.auditPlaneUpdate(r.Context(), "cli", start, req.Update, req.Error); err != nil {
+			httpError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /admin/dashboard/devices", func(w http.ResponseWriter, r *http.Request) {
+		list, err := p.store.DashboardDevices(r.Context())
+		respond(w, list, err)
+	})
+	mux.HandleFunc("POST /admin/dashboard/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
+		d, err := p.AllowDashboard(r.Context(), r.PathValue("id"))
+		if err != nil {
+			httpError(w, protoStatus(err), protoMessage(err))
+			return
+		}
+		writeJSON(w, http.StatusOK, d)
+	})
+	mux.HandleFunc("DELETE /admin/dashboard/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
+		deleted(w, p.store.DisallowDashboard(r.Context(), r.PathValue("id")), "no such device")
+	})
+	return mux
 }
 
 // decodeBody decodes a JSON body of at most limit bytes into v, answering
@@ -580,6 +606,21 @@ func (c *AdminClient) RevokeMCPToken(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/admin/mcp-tokens/"+url.PathEscape(id), nil, nil)
 }
 
+// DashboardDevices lists the tailnet devices allowed to open the dashboard.
+func (c *AdminClient) DashboardDevices(ctx context.Context) ([]store.DashboardDevice, error) {
+	return call[[]store.DashboardDevice](c, ctx, http.MethodGet, "/admin/dashboard/devices", nil)
+}
+
+// AllowDashboard lets a tailnet device, by its Tailscale ID, open the
+// dashboard.
+func (c *AdminClient) AllowDashboard(ctx context.Context, id string) (store.DashboardDevice, error) {
+	return call[store.DashboardDevice](c, ctx, http.MethodPost, "/admin/dashboard/devices/"+url.PathEscape(id), nil)
+}
+
+func (c *AdminClient) DisallowDashboard(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodDelete, "/admin/dashboard/devices/"+url.PathEscape(id), nil, nil)
+}
+
 // Secrets lists the vault's secrets, without values.
 func (c *AdminClient) Secrets(ctx context.Context) ([]SecretInfo, error) {
 	return call[[]SecretInfo](c, ctx, http.MethodGet, "/admin/secrets", nil)
@@ -594,22 +635,44 @@ func (c *AdminClient) DeleteSecret(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodDelete, "/admin/secrets/"+url.PathEscape(name), nil, nil)
 }
 
+// mcpBridgeWait bounds how long MCPBridge waits for a plane that is still
+// starting. Its admin socket opens only after the tailnet join, which took
+// 18s on a loaded boot.
+var mcpBridgeWait = 30 * time.Second
+
 // MCPBridge returns a function that forwards one JSON-RPC message to the
 // plane's MCP endpoint and returns the answer, for the stdio bridge. It has
 // no timeout: tool calls may run for minutes, and cancelling ctx cancels
-// the call.
+// the call. Until it first reaches the plane, it retries a failed dial for
+// up to mcpBridgeWait; a failed dial sent nothing, so no message is
+// delivered twice.
 func MCPBridge(socket string) func(ctx context.Context, msg []byte) ([]byte, error) {
 	hc := unixClient(socket, 0)
+	var reached atomic.Bool
 	return func(ctx context.Context, msg []byte) ([]byte, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://plane"+MCPPath, bytes.NewReader(msg))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		res, err := hc.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("fleet-plane is not reachable at %s; start it with 'fleet plane serve' (%v)", socket, err)
+		deadline := time.Now().Add(mcpBridgeWait)
+		var res *http.Response
+		for {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://plane"+MCPPath, bytes.NewReader(msg))
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			if res, err = hc.Do(req); err == nil {
+				reached.Store(true)
+				break
+			}
+			// Give up rather than dial at or past the deadline.
+			var op *net.OpError
+			if reached.Load() || !errors.As(err, &op) || op.Op != "dial" || errors.Is(err, os.ErrPermission) || time.Until(deadline) <= 250*time.Millisecond {
+				return nil, fmt.Errorf("fleet-plane is not reachable at %s; start it with 'fleet plane serve' (%v)", socket, err)
+			}
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		defer res.Body.Close()
 		body, err := io.ReadAll(res.Body)

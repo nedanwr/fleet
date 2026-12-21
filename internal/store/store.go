@@ -110,6 +110,12 @@ var migrations = []string{
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
 	);`,
+	`CREATE TABLE dashboard_devices (
+		tailscale_id TEXT PRIMARY KEY,
+		login        TEXT NOT NULL,
+		name         TEXT NOT NULL,
+		allowed_at   INTEGER NOT NULL
+	);`,
 }
 
 // Open opens or creates the database at path and applies migrations.
@@ -205,6 +211,11 @@ func (s *Store) PairNode(ctx context.Context, tokenHash []byte, n Node, now time
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO nodes (id, public_key, tailscale_id, hostname, paired_at) VALUES (?, ?, ?, ?, ?)`,
 		n.ID, []byte(n.PublicKey), n.TailscaleID, n.Hostname, now.Unix()); err != nil {
+		return err
+	}
+	// A node may not open the dashboard, even once it is revoked, until it
+	// is allowed again.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM dashboard_devices WHERE tailscale_id = ?`, n.TailscaleID); err != nil {
 		return err
 	}
 	if len(n.Profile) > 0 {
@@ -346,4 +357,56 @@ func (s *Store) TokenUsedBy(ctx context.Context, hash []byte) (string, error) {
 		return "", ErrNotFound
 	}
 	return id.String, err
+}
+
+// DashboardDevice is a tailnet device allowed to open the dashboard.
+type DashboardDevice struct {
+	TailscaleID string    `json:"tailscale_id"` // stable node ID
+	Login       string    `json:"login"`        // its user's login, or its tags, when allowed
+	Name        string    `json:"name"`
+	AllowedAt   time.Time `json:"allowed_at"`
+}
+
+// AllowDashboard records d, replacing any earlier record of the device.
+func (s *Store) AllowDashboard(ctx context.Context, d DashboardDevice) error {
+	// In one statement, so a pairing cannot slip in between check and insert.
+	return s.execOne(ctx, `INSERT OR REPLACE INTO dashboard_devices (tailscale_id, login, name, allowed_at)
+		SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE tailscale_id = ?1)`,
+		d.TailscaleID, d.Login, d.Name, d.AllowedAt.Unix())
+}
+
+// DisallowDashboard removes a device's record.
+func (s *Store) DisallowDashboard(ctx context.Context, tailscaleID string) error {
+	return s.execOne(ctx, `DELETE FROM dashboard_devices WHERE tailscale_id = ?`, tailscaleID)
+}
+
+// DashboardDevices lists the devices allowed to open the dashboard.
+func (s *Store) DashboardDevices(ctx context.Context) ([]DashboardDevice, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT tailscale_id, login, name, allowed_at FROM dashboard_devices ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DashboardDevice{}
+	for rows.Next() {
+		var (
+			d  DashboardDevice
+			at int64
+		)
+		if err := rows.Scan(&d.TailscaleID, &d.Login, &d.Name, &at); err != nil {
+			return nil, err
+		}
+		d.AllowedAt = time.Unix(at, 0)
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// DashboardAccess returns the login a device was allowed the dashboard
+// with ("" if it was not) and whether it is paired as a node.
+func (s *Store) DashboardAccess(ctx context.Context, tailscaleID string) (login string, node bool, err error) {
+	var l sql.NullString
+	err = s.db.QueryRowContext(ctx, `SELECT (SELECT login FROM dashboard_devices WHERE tailscale_id = ?1),
+		EXISTS (SELECT 1 FROM nodes WHERE tailscale_id = ?1)`, tailscaleID).Scan(&l, &node)
+	return l.String, node, err
 }

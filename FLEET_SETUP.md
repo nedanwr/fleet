@@ -61,7 +61,7 @@ On first start the plane needs a Tailscale login. Run without a terminal (as you
 Register Fleet as an MCP server in your own harness, then restart or reload so the tools appear:
 
 ```sh
-claude mcp add fleet -- fleet plane mcp     # Claude Code
+claude mcp add --scope user fleet -- fleet plane mcp  # Claude Code
 codex mcp add fleet -- fleet plane mcp      # Codex
 ```
 
@@ -70,8 +70,10 @@ Cursor: add `{"mcpServers": {"fleet": {"command": "fleet", "args": ["plane", "mc
 If you run on a *different* machine on the tailnet, use the HTTP endpoint instead: the plane must be started with `--https`, and you need a token (`fleet plane mcp-token create <name>`, or the dashboard's **Connect agent** page, which also shows the exact snippet per agent):
 
 ```sh
-claude mcp add --transport http fleet https://fleet.<tailnet>.ts.net/mcp --header "Authorization: Bearer <token>"
+claude mcp add --transport http --scope user fleet https://fleet.<tailnet>.ts.net/mcp --header "Authorization: Bearer <token>"
 ```
+
+A token cannot use the plane's own machine: its built-in node, or another node there that the plane recognises by tailnet address or hostname. It misses a node there with a different hostname whose Tailscale has no network interface (userspace networking).
 
 **Check:** you have tools named `fleet_machines`, `fleet_exec` and so on. Call `fleet_machines`: it lists at least the main machine.
 

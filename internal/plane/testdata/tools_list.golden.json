@@ -541,7 +541,7 @@
           "readOnlyHint": false,
           "destructiveHint": true
         },
-        "description": "Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default the destination mirrors the source: files the source no longer has are deleted, but only in a destination fleet_sync created, and never ones the ignore rules cover (build output on the node is kept). The default destination is the node's workspace/\u003csource directory name\u003e. source is a path on this machine; local agents only.",
+        "description": "Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default files the source no longer has are deleted, but only at paths an earlier fleet_sync wrote, only in a destination fleet_sync created or found empty, and never ones the ignore rules cover. Files at other paths, such as ones that were already there or made on the node (build output, logs), are kept; the list is by path, so a file the node makes at a path an earlier sync wrote is deleted once the source no longer has it. Files named .fleet-sync are never sent. Nodes before v0.1.0-beta.5 delete every file the source no longer has, except ignored ones, in a destination fleet_sync created or found empty. The default destination is the node's workspace/\u003csource directory name\u003e. source is a path on this machine; local agents only.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -566,7 +566,7 @@
             },
             "delete": {
               "type": "boolean",
-              "description": "Delete files the source no longer has (default true)"
+              "description": "Delete files on the node that the source no longer has, only at paths an earlier fleet_sync wrote and only in a destination fleet_sync created or found empty (default true)"
             },
             "exclude": {
               "type": "array",
@@ -628,6 +628,53 @@
           "additionalProperties": false
         },
         "name": "fleet_download"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true
+        },
+        "description": "Copy a file or directory from one node to another. path is on the from node and dest on the to node; relative paths are under that node's workspace. The data streams through the plane without being stored there. dest is treated as fleet_download treats it: a directory is copied recursively into dest (existing files there are overwritten, others kept; a file where a directory goes is an error); a file is written to dest, or into dest if that is an existing directory (dest's parent must exist). .git directories, empty subdirectories and files named .fleet-sync, in any letter case, are left out of a directory copy; a .fleet-sync given as path is still copied. On Unix-like nodes files keep only their executable bit (written 0644 or 0755); on Windows they get the folder's default permissions. Symlinks inside a directory are copied as links; if path itself is a symlink, a directory it points to has its contents copied, while a link to a file is copied as the link. A link whose target is absolute or may lead outside dest is left out, and so are links a Windows to node cannot create; both are listed as skipped. To copy within one node, use cp (Copy-Item on Windows) with fleet_exec. If a copy fails partway, files already written stay.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "from": {
+              "type": "string",
+              "description": "Source node hostname or ID"
+            },
+            "path": {
+              "type": "string",
+              "description": "File or directory on the from node"
+            },
+            "to": {
+              "type": "string",
+              "description": "Destination node hostname or ID, another node than from"
+            },
+            "dest": {
+              "type": "string",
+              "description": "Path on the to node to write to"
+            },
+            "exclude": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Gitignore-style patterns to leave out of a directory"
+            },
+            "max_mb": {
+              "type": "number",
+              "description": "Fail if the content exceeds this many MB (default 1024, max 16384)"
+            }
+          },
+          "required": [
+            "from",
+            "path",
+            "to",
+            "dest"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_copy"
       },
       {
         "annotations": {

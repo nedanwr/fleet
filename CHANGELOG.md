@@ -2,6 +2,48 @@
 
 Notable changes in each release. Versions follow [semantic versioning](https://semver.org); before 1.0, minor releases may change commands and behaviour. Release binaries are on the [releases page](https://github.com/nedanwr/fleet/releases).
 
+## v0.1.0-beta.5 (2026-12-21)
+
+### Upgrading from beta.4
+
+- Run `fleet plane update` (or use the dashboard's Plane page), then `fleet node update --all`.
+- The plane's database moves to schema version 4 on its first start. An older plane then refuses to start on it ("database schema v4 is newer than this build"), so you can't go back to beta.4 with the same state folder.
+- `fleet_copy` needs this release on the node it copies to. An older node refuses the copy.
+
+### Added
+
+- The dashboard can also be opened from other devices on your tailnet, at the plane's `https://` MagicDNS name. It is off until the plane's service runs with `--https` (`fleet plane service install --https`). A device that opens it is refused at first, and the page shows its Tailscale ID; allow it on the plane's machine with `fleet plane dashboard allow <tailscale-id>`. `fleet plane dashboard list` shows the allowed devices and `fleet plane dashboard revoke` removes one. A device keeps access while it stays on the same Tailscale user or tags. Fleet nodes may not open it. `http://localhost:7700` works as before.
+- `fleet_copy` copies a file or directory from one node to another. The data goes through the plane and is not stored there. Nothing at the destination is deleted, except an empty folder where a file goes; files with the same name are overwritten. A directory copy leaves out `.git` directories and empty subdirectories. Symlinks that may lead outside the destination, and on Windows symlinks the destination can't create, are left out and listed as skipped. A copy within one node is refused: use `cp` (`Copy-Item` on Windows) with `fleet_exec`.
+
+### Security
+
+- `fleet_download` and `fleet_copy` no longer create a symlink from the sending node whose target is absolute or may lead outside the destination (`..` past its top, `..` after another part of the target, or a link already in the destination that leads outside); they list it as skipped. The receiving side also stops a transfer whose files hold more than `max_mb`, whatever the sending node sent. Before, a node could put a link to anywhere on the plane's machine into the download folder. On Windows, `fleet_download` now also lists the symlinks the plane's machine can't create, which it left out without a word. `fleet_sync` still creates the source's links as they are.
+- A remote MCP token can no longer use the plane's own machine: its built-in node, or another node there that the plane recognises by tailnet address or hostname. It misses a node there with a different hostname whose Tailscale runs without a network interface (userspace networking). A node that has not connected since the plane started is refused to tokens until it does.
+
+### Fixed
+
+- The Claude Code command in the README, the setup guide, the CLI help and the dashboard's Connect page now registers Fleet for all folders (`claude mcp add --scope user`). Without it, Fleet worked only in the folder where you ran the command. A registration made with the old command still applies to that folder only. Codex has no such option and is unchanged.
+- `fleet plane mcp` waits up to 30 seconds for a plane that is still starting, so an agent started at login gets its Fleet tools.
+- Windows: PowerShell errors arrive as plain text, not as `#< CLIXML`, and without colour codes in PowerShell 7.
+- Windows: a PowerShell command whose last statement fails now exits 1 and stops a command list. Before, `Write-Error` or `Get-Item` on a missing path as the last statement exited 0. This includes a last statement with `-ErrorAction SilentlyContinue`. A program that writes to a redirected stderr (`2>&1`) and exits 0 still exits 0. In Windows PowerShell 5.1 a last statement that fails without recording an error (`-ErrorAction Ignore`) still exits 0 if such a program wrote to stderr in that statement's `if` condition or in an earlier pass of its loop. A command that leaves through a top-level `return` exits 0 unless a program it ran set a nonzero exit code, even if the returned expression or the statement before it failed (`return (Get-Item nope -ErrorAction Ignore)`). A command made only of named blocks (`begin { } end { }`) no longer parses.
+- Windows: elevated PowerShell commands run the way other commands do and give the same exit codes. Before, a program that exited 3 came back as 1; in Windows PowerShell 5.1 a program that wrote to `2>&1` and exited 0 came back as 1; a command ending in `return` or `throw` got PowerShell's own exit code; and after an error that stops a statement (a .NET method that throws, say) the rest of the command still ran. `fleet node approvals` still shows only the command the agent asked to run. While a node and its supervisor run different releases during an update, it shows the whole command line, with the command encoded.
+- `fleet_download` no longer deletes a file that stands where a folder goes, or an existing file when a symlink can't be created.
+- `fleet_sync` stops with an error on a source folder or file it can't read, instead of deleting the node's copies. Directory copies with `fleet_copy` and `fleet_download` stop on a folder they can't list, instead of leaving it out.
+- `fleet_sync` stops with an error when it can't read the destination's `.fleet-sync`, instead of syncing as if `fleet_sync` had not created that destination. This does not apply to the node's workspace itself, home directory or filesystem root, where `fleet_sync` never deletes.
+- Ignore and `exclude` patterns with non-ASCII characters, such as `报告.txt`, now match; before, `fleet_sync` could delete such an ignored file on the node.
+- Clearer texts for agents: `fleet_sync`'s `delete` says it only deletes at paths an earlier sync wrote, in a destination `fleet_sync` created or found empty; the elevation setting reads "on request, without approval" or "on request, with approval" instead of "always" or "approve"; a background `fleet_exec` says "started in the background" instead of "still running after 0ms".
+
+### Changed
+
+- `fleet node update` waits up to two minutes for each node to restart and reconnect, and reports the version it came back on. It fails if a node does not come back, or comes back on a release other than the one it was sent, and the audit log records that. A build without a release signature counts any reconnect as success. With `--all` the nodes update in parallel. The dashboard's update buttons wait the same way.
+- A node given by a hostname that several nodes share must now be given by its ID.
+- `fleet_sync` deletes a file on the node only if an earlier sync wrote a file at that path and the source no longer has it. Files at other paths, such as logs and reports made on the node, are kept even when the ignore rules don't cover them, and so is a file that was already there, even with the same content as the source's, unless a later sync writes it. The destination's `.fleet-sync` now lists the paths syncs wrote. In a destination an older node synced, the files already there are kept the same way. A `.fleet-sync` whose first line isn't `fleet_sync`'s note is left in place, and that destination counts as not created by `fleet_sync`. Files named `.fleet-sync`, in any letter case and at any depth, are no longer sent; directory copies with `fleet_copy` and `fleet_download` leave them out too. A file on the node in the way of a new folder from the source is no longer replaced, unless a sync wrote it and `delete` is on: the sync stops at that path, and files it wrote before that stay. Nodes need this release for it; an older node still deletes every file the source no longer has, except ignored ones, in a destination `fleet_sync` created or found empty, and none of those with `delete: false`. In any destination, also with `delete: false`, an older node still replaces a file in the way of a new folder from the source.
+
+### Known issues
+
+- `fleet_sync` lists the files it wrote by path: a file the node later makes at a path an earlier sync wrote, which the source no longer has, can be deleted by a later sync.
+- Not tested outside automated tests: the tailnet dashboard on a real tailnet or in a browser, a real remote MCP client, `fleet_copy` between real machines, the new `fleet_sync` delete rule through a real node, a plane on Windows, and `fleet node update` waiting for a real node. Elevated PowerShell commands: the tests that run their command line are in the suite CI runs on Windows, and were run by hand on one Windows 11 ARM64 VM (Windows PowerShell 5.1 and PowerShell 7.7.1); a few more cases were checked only by hand on that VM. None went through a real supervisor or its approval prompt. On Linux nodes the new features were only compiled and vetted, not run.
+
 ## v0.1.0-beta.4 (2026-12-18)
 
 ### Security

@@ -281,9 +281,10 @@ type SyncRequest struct {
 	// workspace. Default: the workspace's subdirectory Name.
 	Dest string `json:"dest,omitempty"`
 	Name string `json:"name,omitempty"`
-	// Delete removes files the source no longer has. The node only deletes
-	// in a destination fleet_sync created (or an empty one), and never
-	// touches files the source's ignore rules cover.
+	// Delete removes files the source no longer has that an earlier sync
+	// wrote. The node only deletes in a destination fleet_sync created (or
+	// an empty one), and never touches files the source's ignore rules
+	// cover.
 	Delete bool `json:"delete,omitempty"`
 }
 
@@ -312,9 +313,13 @@ type SyncPlanResult struct {
 	Remove    []string `json:"remove,omitempty"`
 	Unchanged int      `json:"unchanged"`
 	// Kept counts files only the node has that are left in place: delete
-	// was off, or the destination was not created by fleet_sync.
+	// was off, the destination was not created by fleet_sync, or no sync
+	// wrote them.
 	Kept    int  `json:"kept,omitempty"`
 	Managed bool `json:"managed,omitempty"` // deletions are allowed in Dest
+	// Unlisted: Dest's marker, from an older node, does not list the files
+	// syncs wrote, so nothing there is deleted; an apply starts the list.
+	Unlisted bool `json:"unlisted,omitempty"`
 }
 
 // SyncApplyHeader leads an apply call's input.
@@ -364,4 +369,19 @@ type DownloadResult struct {
 	Files   int      `json:"files"`
 	Bytes   int64    `json:"bytes"`
 	Skipped []string `json:"skipped,omitempty"` // unreadable entries, with why
+}
+
+// CopyRequest is the receiving half of a copy between nodes: its input is
+// the source node's download stream, written at Dest as fleet_download
+// writes it.
+type CopyRequest struct {
+	Dest     string `json:"dest"`
+	MaxBytes int64  `json:"max_bytes"` // the limit the source was given
+}
+
+// CopyResult answers a CopyRequest.
+type CopyResult struct {
+	Path    string   `json:"path"` // the file or directory written, absolute
+	Files   int      `json:"files"`
+	Skipped []string `json:"skipped,omitempty"` // symlinks not created, with why
 }

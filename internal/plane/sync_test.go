@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +53,7 @@ func TestSyncAndDownload(t *testing.T) {
 	writeFile(t, src, "build/out", "local build output")
 	writeFile(t, src, "debug.log", "noise")
 	writeFile(t, src, ".git/HEAD", "ref: refs/heads/main\n")
+	writeFile(t, src, ".FLEET-SYNC", "not the marker, in any case")
 
 	out := h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a"},
 		"node-a: synced", "3 file(s) sent")
@@ -78,17 +80,17 @@ func TestSyncAndDownload(t *testing.T) {
 	os.Remove(filepath.Join(src, "pkg", "a.go"))
 
 	h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a", "dry_run": true},
-		"would sync", "1 file(s) to send", "2 to delete")
+		"would sync", "1 file(s) to send", "1 to delete")
 	if !exists(filepath.Join(dest, "stray.txt")) {
 		t.Fatal("dry run changed the destination")
 	}
 	h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a"},
-		"1 file(s) sent", "2 deleted", "sent: main.go")
+		"1 file(s) sent", "1 deleted", "sent: main.go", "1 file(s) on the node", "fleet_sync did not write them")
 	if b, _ := os.ReadFile(filepath.Join(dest, "main.go")); !strings.Contains(string(b), "func main") {
 		t.Fatalf("main.go not updated: %q", b)
 	}
-	if exists(filepath.Join(dest, "pkg")) || exists(filepath.Join(dest, "stray.txt")) {
-		t.Fatal("deleted files survived")
+	if exists(filepath.Join(dest, "pkg")) || !exists(filepath.Join(dest, "stray.txt")) {
+		t.Fatal("a file the source dropped survived, or one made on the node was deleted")
 	}
 	if !exists(filepath.Join(dest, "build", "artifact")) {
 		t.Fatal("ignored build output on the node was deleted")
@@ -98,13 +100,81 @@ func TestSyncAndDownload(t *testing.T) {
 	// A destination fleet_sync did not create is never pruned.
 	other := filepath.Join(ws, "existing")
 	writeFile(t, other, "mine.txt", "keep me")
+	writeFile(t, other, ".fleet-sync", "my own notes")
 	h.mustTool("fleet_sync", map[string]any{"source": src, "node": "node-a", "dest": "existing"},
 		"left in place", "not created by fleet_sync")
-	if !exists(filepath.Join(other, "mine.txt")) || !exists(filepath.Join(other, "main.go")) {
+	notes, _ := os.ReadFile(filepath.Join(other, ".fleet-sync"))
+	if !exists(filepath.Join(other, "mine.txt")) || !exists(filepath.Join(other, "main.go")) || string(notes) != "my own notes" {
 		t.Fatal("unmanaged destination mishandled")
 	}
 
-	// Download a directory and a single file back.
+	// A marker from an older node lists no files. A file already in place,
+	// even one the source has, is never taken as written by sync.
+	src2 := t.TempDir()
+	writeFile(t, src2, "a.txt", "a")
+	writeFile(t, src2, "b.txt", "b")
+	if runtime.GOOS != "windows" { // a name can't end in "\r" there
+		writeFile(t, src2, "a.txt\r", "listed as itself, not as a.txt")
+	}
+	writeFile(t, ws, "legacy/.fleet-sync", "This directory is kept in sync by fleet_sync. Files the source does not have are deleted on sync.\n")
+	writeFile(t, ws, "legacy/a.txt", "a")
+	writeFile(t, ws, "legacy/old.txt", "from an older sync")
+	h.mustTool("fleet_sync", map[string]any{"source": src2, "node": "node-a", "dest": "legacy"}, "0 deleted", "an older fleet-node")
+	os.Remove(filepath.Join(src2, "a.txt"))
+	os.Remove(filepath.Join(src2, "b.txt"))
+	os.Remove(filepath.Join(src2, "a.txt\r"))
+	h.mustTool("fleet_sync", map[string]any{"source": src2, "node": "node-a", "dest": "legacy"}, "deleted: ")
+	if !exists(filepath.Join(ws, "legacy", "a.txt")) || !exists(filepath.Join(ws, "legacy", "old.txt")) || exists(filepath.Join(ws, "legacy", "b.txt")) {
+		t.Fatal("legacy destination mishandled")
+	}
+	// A node file where the source has a directory stops the sync first.
+	writeFile(t, src2, "a.txt/x", "x")
+	if r := h.tool("fleet_sync", map[string]any{"source": src2, "node": "node-a", "dest": "legacy"}); !r.isError || !strings.Contains(r.text, "a.txt on the node is a file") {
+		t.Fatalf("a file in the way: %+v", r)
+	}
+
+	// Only the node writes a marker: one in the source, at any depth, is not
+	// sent, so it can't claim node files for a later sync into that folder.
+	src3, sub := t.TempDir(), t.TempDir()
+	writeFile(t, src3, "top.txt", "t")
+	writeFile(t, sub, "x", "x")
+	h.mustTool("fleet_sync", map[string]any{"source": src3, "node": "node-a", "dest": "nest"})
+	h.mustTool("fleet_sync", map[string]any{"source": sub, "node": "node-a", "dest": "nest/sub"})
+	writeFile(t, src3, "sub/.fleet-sync", "This directory is kept in sync by fleet_sync. A sync deletes only the files listed below, which syncs wrote, once the source no longer has them.\nreport\n")
+	writeFile(t, ws, "nest/sub/report", "made on the node")
+	h.mustTool("fleet_sync", map[string]any{"source": src3, "node": "node-a", "dest": "nest"}, "up to date", "2 file(s) on the node")
+	h.mustTool("fleet_sync", map[string]any{"source": sub, "node": "node-a", "dest": "nest/sub"})
+	if !exists(filepath.Join(ws, "nest", "sub", "report")) || !exists(filepath.Join(ws, "nest", "sub", ".fleet-sync")) {
+		t.Fatal("a marker from the source claimed a node file")
+	}
+	// An unreadable source directory fails the sync, deleting nothing.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		writeFile(t, src3, "private/report", "r")
+		h.mustTool("fleet_sync", map[string]any{"source": src3, "node": "node-a", "dest": "nest"}, "1 file(s) sent")
+		os.Chmod(filepath.Join(src3, "private"), 0)
+		t.Cleanup(func() { os.Chmod(filepath.Join(src3, "private"), 0o755) })
+		r := h.tool("fleet_sync", map[string]any{"source": src3, "node": "node-a", "dest": "nest"})
+		if !r.isError || !strings.Contains(r.text, filepath.Join(src3, "private")+": permission denied; exclude /private") || !exists(filepath.Join(ws, "nest", "private", "report")) {
+			t.Fatalf("unreadable source directory: %+v", r)
+		}
+		h.mustTool("fleet_sync", map[string]any{"source": src3, "node": "node-a", "dest": "nest", "exclude": []string{"/private"}}, "up to date")
+		// So does an unreadable marker, rather than syncing as if unmanaged.
+		os.Chmod(filepath.Join(ws, "nest", ".fleet-sync"), 0)
+		r = h.tool("fleet_sync", map[string]any{"source": src3, "node": "node-a", "dest": "nest", "exclude": []string{"/private"}})
+		if !r.isError || !strings.Contains(r.text, filepath.Join(ws, "nest", ".fleet-sync")+": permission denied") {
+			t.Fatalf("unreadable marker: %+v", r)
+		}
+		// And a destination that lists the marker but can't reach it.
+		os.Chmod(filepath.Join(ws, "nest", "sub"), 0o644)
+		t.Cleanup(func() { os.Chmod(filepath.Join(ws, "nest", "sub"), 0o755) })
+		r = h.tool("fleet_sync", map[string]any{"source": t.TempDir(), "node": "node-a", "dest": "nest/sub"})
+		if !r.isError || !strings.Contains(r.text, filepath.Join(ws, "nest", "sub", ".fleet-sync")+": permission denied") {
+			t.Fatalf("unsearchable destination: %+v", r)
+		}
+	}
+
+	// Download a directory and a single file back; a skipped link is not counted.
+	os.Symlink("/etc/hosts", filepath.Join(dest, "build", "abs"))
 	local := t.TempDir()
 	h.mustTool("fleet_download", map[string]any{"node": "node-a", "path": "proj/build", "dest": filepath.Join(local, "build")},
 		"Downloaded node-a:", "1 file(s)")
@@ -126,22 +196,80 @@ func TestSyncAndDownload(t *testing.T) {
 		t.Fatal("relative source accepted")
 	}
 
-	// Remote agents cannot reach the plane machine's files.
+	// Only callers known to be local can reach the plane machine's files.
 	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": "fleet_sync", "arguments": map[string]any{"source": src, "node": "node-a"}}})
-	if res := string(h.p.MCP().Handle(plane.WithVia(context.Background(), "token:laptop"), b)); !strings.Contains(res, "only available to local agents") {
-		t.Fatalf("remote agent allowed to sync: %s", res)
+	for _, ctx := range []context.Context{plane.WithVia(context.Background(), "token:laptop"), context.Background()} {
+		if res := string(h.p.MCP().Handle(ctx, b)); !strings.Contains(res, "only available to local agents") {
+			t.Fatalf("restricted caller allowed to sync: %s", res)
+		}
 	}
 }
 
 func TestSyncSeveralNodes(t *testing.T) {
 	h := newHarness(t)
-	h.startNode("node-a")
+	wsA := h.startNode("node-a")
 	h.dev.set("ts-2")
-	h.startNode("node-b")
+	wsB := h.startNode("node-b")
 	src := t.TempDir()
 	writeFile(t, src, "f.txt", "x")
+	writeFile(t, src, "sub/g.txt", "y")
 	h.mustTool("fleet_sync", map[string]any{"source": src, "nodes": []string{"all"}}, "node-a: synced", "node-b: synced")
+
+	// Copy between nodes: into an existing directory, files in the way are
+	// overwritten and others kept, as fleet_download does.
+	src = filepath.Base(src)
+	writeFile(t, wsA, src+"/f.txt", "from a")
+	writeFile(t, wsB, "copy/f.txt", "old")
+	writeFile(t, wsB, "copy/mine.txt", "keep me")
+	h.mustTool("fleet_copy", map[string]any{"from": "node-a", "path": src, "to": "node-b", "dest": "copy"},
+		"Copied node-a:", "-> node-b:"+filepath.Join(wsB, "copy"), "2 file(s)")
+	for rel, want := range map[string]string{"f.txt": "from a", "sub/g.txt": "y", "mine.txt": "keep me"} {
+		if b, _ := os.ReadFile(filepath.Join(wsB, "copy", filepath.FromSlash(rel))); string(b) != want {
+			t.Fatalf("copy/%s = %q, want %q", rel, b, want)
+		}
+	}
+	entries, _ := h.st.Audit(context.Background(), store.AuditQuery{Limit: 2})
+	if len(entries) != 2 || entries[0].Tool != tools.Copy || entries[1].Hostname == entries[0].Hostname ||
+		entries[0].Command != entries[1].Command || !strings.Contains(entries[0].Command, "node-a:"+src+" -> node-b:copy") {
+		t.Fatalf("audit: %+v", entries)
+	}
+	// A file into an existing directory, then to a new name.
+	h.mustTool("fleet_copy", map[string]any{"from": "node-b", "path": "copy/mine.txt", "to": "node-a", "dest": src + "/sub"})
+	h.mustTool("fleet_copy", map[string]any{"from": "node-a", "path": src + "/sub/mine.txt", "to": "node-b", "dest": "renamed.txt"})
+	if b, _ := os.ReadFile(filepath.Join(wsB, "renamed.txt")); string(b) != "keep me" {
+		t.Fatalf("renamed.txt = %q", b)
+	}
+	// A destination that fails ends the copy with its error.
+	if r := h.tool("fleet_copy", map[string]any{"from": "node-a", "path": src, "to": "node-b", "dest": "copy/f.txt"}); !r.isError || !strings.Contains(r.text, "node-b:") {
+		t.Fatalf("copy onto a file: %s", r.text)
+	}
+	// Refused: a file in the way of a directory, an empty dest, a copy within
+	// one node, an empty directory onto a file.
+	writeFile(t, wsB, "other/sub", "a file")
+	os.MkdirAll(filepath.Join(wsA, "empty"), 0o755)
+	for _, c := range []struct{ from, path, to, dest, want string }{
+		{"node-a", src, "node-b", "other", "refusing to replace"},
+		{"node-a", src, "node-b", "", "dest is required"},
+		{"node-a", src + "/f.txt", "node-a", "same.txt", "node-a is both the source and the destination"},
+		{"node-a", "empty", "node-b", "copy/f.txt", "node-b:"},
+	} {
+		r := h.tool("fleet_copy", map[string]any{"from": c.from, "path": c.path, "to": c.to, "dest": c.dest})
+		if !r.isError || !strings.Contains(r.text, c.want) {
+			t.Fatalf("copy %v: %s", c, r.text)
+		}
+	}
+	for rel, want := range map[string]string{"copy/f.txt": "from a", "other/sub": "a file"} {
+		if b, _ := os.ReadFile(filepath.Join(wsB, filepath.FromSlash(rel))); string(b) != want {
+			t.Fatalf("failed copy changed %s to %q", rel, b)
+		}
+	}
+	if exists(filepath.Join(wsA, "same.txt")) {
+		t.Fatal("refused copy within one node wrote its destination")
+	}
+	if h.mustTool("fleet_copy", map[string]any{"from": "node-a", "path": "empty", "to": "node-b", "dest": "new"}); !exists(filepath.Join(wsB, "new")) {
+		t.Fatal("empty directory not created")
+	}
 }
 
 // A node that asks for a path the manifest does not list gets nothing.

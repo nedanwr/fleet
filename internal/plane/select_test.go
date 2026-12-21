@@ -21,7 +21,7 @@ type doneCounter struct {
 func (c doneCounter) Done() <-chan struct{} { c.n.Add(1); return c.Context.Done() }
 
 func TestSelectNodesLoadsOnce(t *testing.T) {
-	ctx := context.Background()
+	ctx := WithVia(context.Background(), "local")
 	p, st := newTestPlane(t, Config{})
 	now := time.Now()
 	for _, h := range []string{"web-1", "web-2", "db"} {

@@ -11,7 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // shell is a command interpreter commands run in.
@@ -145,19 +145,46 @@ const posixWrapper = `if [ -n "$FLEET_SELF" ]; then
 fi
 . "$FLEET_SCRIPT"`
 
-// psPrelude makes PowerShell write UTF-8 and treat a failing last statement
-// as a failure.
+// psPrelude makes PowerShell keep going after errors and write UTF-8
+// without colour codes, which PowerShell 7 adds to errors.
 const psPrelude = `$ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $ProgressPreference = 'SilentlyContinue'
+if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 `
 
-const psWrapper = psPrelude + `$global:LASTEXITCODE = 0
+// psOK follows the command and records whether its last statement
+// succeeded: $? is lost once a dot-sourced script returns. A native program
+// that writes to a redirected stderr clears $? even when it exits 0; only
+// its exit code counts, if the last statement ran it: the newest error's
+// command is then, at every level, inside the last statement of its block.
+// The user's last statement is third from the end, before the two here. The
+// ; keeps an unfinished last line from taking this in.
+const psOK = `;$__fleet_ok = $?
+if (-not $__fleet_ok -and $Error.Count -and $Error[0].FullyQualifiedErrorId -in 'NativeCommandError', 'NativeCommandErrorMessage') {
+  $__fleet_i = $Error[0].InvocationInfo
+  $__fleet_t = $MyInvocation.MyCommand.ScriptBlock.Ast.EndBlock
+  $__fleet_p = $__fleet_t.Find({ param($n) $n -is [Management.Automation.Language.CommandAst] -and
+    $n.Extent.StartLineNumber -eq $__fleet_i.ScriptLineNumber -and $n.Extent.StartColumnNumber -eq $__fleet_i.OffsetInLine }, $true)
+  $__fleet_ok = $__fleet_p -and "$($__fleet_i.ScriptName)" -eq "$($__fleet_p.Extent.File)"
+  for (; $__fleet_ok -and $__fleet_p -ne $__fleet_t; $__fleet_p = $__fleet_p.Parent) {
+    $__fleet_b = $__fleet_p.Parent
+    if ($__fleet_b -is [Management.Automation.Language.StatementBlockAst] -or $__fleet_b -is [Management.Automation.Language.NamedBlockAst]) {
+      $__fleet_ok = $__fleet_p -eq $__fleet_b.Statements[$__fleet_b.Statements.Count - $(if ($__fleet_b -eq $__fleet_t) { 3 } else { 1 })]
+    }
+  }
+}
+`
+
+// psRun dot-sources the script source and exits with a native program's
+// exit code, else 1 if the last statement failed or the script threw. after
+// runs in its finally block.
+func psRun(source, after string) string {
+	return psPrelude + `$global:LASTEXITCODE = 0
 $__fleet_ok = $true
 try {
-  . $env:FLEET_SCRIPT
-  $__fleet_ok = $?
+  . ` + source + `
 } catch {
   [Console]::Error.WriteLine(($_ | Out-String))
   $__fleet_ok = $false
@@ -165,52 +192,57 @@ try {
   $__fleet_rc = $global:LASTEXITCODE
   if ($null -eq $__fleet_rc) { $__fleet_rc = 0 }
   if ($__fleet_rc -eq 0 -and -not $__fleet_ok) { $__fleet_rc = 1 }
-  if ($env:FLEET_SELF) {
-    & $env:FLEET_SELF ` + EnvDumpCommand + ` $env:FLEET_STATE (Get-Location -PSProvider FileSystem).ProviderPath *> $null
-  }
-}
+` + after + `}
 exit $__fleet_rc
 `
+}
+
+var psWrapper = psRun("$env:FLEET_SCRIPT", `  if ($env:FLEET_SELF) {
+    & $env:FLEET_SELF `+EnvDumpCommand+` $env:FLEET_STATE (Get-Location -PSProvider FileSystem).ProviderPath *> $null
+  }
+`)
+
+// psDecode starts the source of an elevated command: the script as base64,
+// so it is parsed on its own and cannot reach into the code around it.
+const psDecode = `([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('`
 
 // wrapped returns the argv that runs the command file named by
 // $FLEET_SCRIPT and records state on exit.
 func (s shell) wrapped() []string {
 	if s.powershell() {
-		return []string{s.Path, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-			"-EncodedCommand", encodePS(psWrapper)}
+		return slices.Concat([]string{s.Path}, psFlags, []string{psWrapper})
 	}
 	return []string{s.Path, "-c", posixWrapper}
 }
 
-var psDirectFlags = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"}
+// -Command, not -EncodedCommand: with that, Windows PowerShell writes its
+// errors to a redirected stderr as CLIXML.
+var psFlags = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"}
 
-// direct returns the argv that runs command as is, without state capture,
-// for the supervisor to run elevated.
+// direct returns the argv that runs command as the wrapper does, without
+// state capture, for the supervisor to run elevated.
 func (s shell) direct(command string) []string {
 	if s.powershell() {
-		return slices.Concat([]string{s.Path}, psDirectFlags, []string{encodePS(psPrelude + command)})
+		src := psDecode + base64.StdEncoding.EncodeToString([]byte(command+"\n"+psOK)) + "'))))"
+		return slices.Concat([]string{s.Path}, psFlags, []string{psRun(src, "")})
 	}
 	return []string{s.Path, "-c", command}
 }
 
 // DisplayCommand renders an elevation request's argv for an admin to
-// approve. For an argv direct built for PowerShell it shows the script as
-// "-Command <script>" in place of "-EncodedCommand <base64>" and leaves out
-// the fixed prelude; it does so only if the program is named as a
-// PowerShell and the script encodes back to exactly that base64, so what
-// is shown is what runs. Anything else is shown as it is.
+// approve. For an argv direct built for PowerShell it shows the command in
+// place of the script around it: only if the program is named as a
+// PowerShell and direct builds exactly that argv from the command. Anything
+// else is shown as it is.
 func DisplayCommand(argv []string) string {
-	if len(argv) == 7 && slices.Equal(argv[1:6], psDirectFlags) && isPowerShell(argv[0]) {
-		b, err := base64.StdEncoding.DecodeString(argv[6])
-		if err == nil && len(b)%2 == 0 {
-			u := make([]uint16, len(b)/2)
-			for i := range u {
-				u[i] = uint16(b[2*i]) | uint16(b[2*i+1])<<8
-			}
-			script := string(utf16.Decode(u))
-			if cmd, ok := strings.CutPrefix(script, psPrelude); ok && encodePS(script) == argv[6] {
-				argv = append(slices.Clone(argv[:5]), "-Command", cmd)
-			}
+	if n := len(psFlags); len(argv) == n+2 && isPowerShell(argv[0]) {
+		_, rest, _ := strings.Cut(argv[n+1], psDecode)
+		enc, _, _ := strings.Cut(rest, "'")
+		b, _ := base64.StdEncoding.DecodeString(enc)
+		cmd := strings.TrimSuffix(string(b), "\n"+psOK)
+		// Invalid UTF-8 survives the rebuild but not PowerShell's decoding.
+		if utf8.ValidString(cmd) && slices.Equal(shell{Name: "powershell", Path: argv[0]}.direct(cmd), argv) {
+			argv = append(slices.Clone(argv[:n+1]), cmd)
 		}
 	}
 	return strings.Join(argv, " ")
@@ -236,6 +268,9 @@ func (s shell) writeScript(command string) (string, error) {
 	if !strings.HasSuffix(command, "\n") {
 		data = append(data, '\n')
 	}
+	if s.powershell() {
+		data = append(data, psOK...)
+	}
 	f, err := os.CreateTemp("", "fleet-cmd-*"+ext)
 	if err != nil {
 		return "", err
@@ -246,15 +281,6 @@ func (s shell) writeScript(command string) (string, error) {
 		return "", err
 	}
 	return f.Name(), f.Close()
-}
-
-func encodePS(script string) string {
-	u := utf16.Encode([]rune(script))
-	b := make([]byte, 2*len(u))
-	for i, c := range u {
-		b[2*i], b[2*i+1] = byte(c), byte(c>>8)
-	}
-	return base64.StdEncoding.EncodeToString(b)
 }
 
 // loginEnv asks a login shell for its environment, which picks up PATH

@@ -1,6 +1,9 @@
 package plane
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
@@ -8,6 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nedanwr/fleet/internal/gateway"
+	"github.com/nedanwr/fleet/internal/proto"
+	"github.com/nedanwr/fleet/internal/store"
 	"github.com/nedanwr/fleet/internal/version"
 )
 
@@ -51,21 +57,121 @@ func (p *Plane) Info() PlaneInfo {
 // that change anything, or refresh the update check, must carry UIHeader and, if the browser sends an
 // Origin, come from the dashboard's own.
 func (p *Plane) UIHandler(static fs.FS) http.Handler {
+	return p.dashboard(static, "http", func(w http.ResponseWriter, r *http.Request) *http.Request {
+		if !loopbackHost(r.Host) {
+			httpError(w, http.StatusForbidden, "the dashboard only answers on localhost")
+			return nil
+		}
+		return r.WithContext(WithVia(r.Context(), "dashboard"))
+	})
+}
+
+// TailnetHandler serves Handler's endpoints and, at every other path, the
+// dashboard at host, the plane's MagicDNS name, for the tailnet devices
+// allowed with 'fleet plane dashboard allow' that are not nodes. Serve uses
+// it on the HTTPS listener only.
+func (p *Plane) TailnetHandler(static fs.FS, host string) http.Handler {
+	node := p.Handler()
+	ui := p.dashboard(static, "https", func(w http.ResponseWriter, r *http.Request) *http.Request {
+		if !strings.EqualFold(r.Host, host) {
+			httpError(w, http.StatusForbidden, "the dashboard only answers at "+host)
+			return nil
+		}
+		via, refusal := p.dashboardPeer(r)
+		if refusal != "" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(refusal + "\n")) //nolint:errcheck
+			return nil
+		}
+		return r.WithContext(WithVia(r.Context(), via))
+	})
+	// Handler's paths, whatever the method, so a wrong one still gets its 405.
+	mux := http.NewServeMux()
+	for _, pat := range []string{gateway.PairPath, gateway.ConnectPath, MCPPath, InstallPath, InstallPath + ".sh", InstallPS1Path, DownloadPath, strings.TrimSuffix(DownloadPath, "/")} {
+		mux.Handle(pat, node)
+	}
+	mux.Handle("/", ui)
+	return mux
+}
+
+// dashboardPeer resolves the tailnet device behind r and returns how its
+// actions are audited, or why it may not open the dashboard. WhoIs is asked
+// on every request, so a device paired or retagged since is refused at once.
+func (p *Plane) dashboardPeer(r *http.Request) (via, refusal string) {
+	peer, err := p.identity.WhoIs(r.Context(), r.RemoteAddr)
+	if err != nil || peer.Login == "" {
+		return "", "This request did not come from a known tailnet device."
+	}
+	login, node, err := p.store.DashboardAccess(r.Context(), peer.NodeID)
+	switch {
+	case err != nil:
+		p.log.Error("checking dashboard access", "err", err)
+		return "", "internal error"
+	case node:
+		return "", peer.Name + " is a Fleet node, so it may not open the dashboard."
+	case login != peer.Login:
+		p.mu.Lock()
+		if p.refused == nil {
+			p.refused = map[string]Peer{}
+		}
+		if _, ok := p.refused[peer.NodeID]; !ok && len(p.refused) >= maxRefused {
+			for id := range p.refused {
+				delete(p.refused, id)
+				break
+			}
+		}
+		p.refused[peer.NodeID] = peer
+		p.mu.Unlock()
+		return "", fmt.Sprintf("%s (%s, Tailscale ID %s) may not open the Fleet dashboard.\n\n"+
+			"To allow it, run on the plane's machine:\n\n  fleet plane dashboard allow %s", peer.Name, peer.Login, peer.NodeID, peer.NodeID)
+	}
+	return "dashboard:" + peer.Login + "/" + peer.NodeID, ""
+}
+
+// maxRefused bounds Plane.refused: when it is full, a new device replaces one.
+const maxRefused = 64
+
+// AllowDashboard lets the tailnet device tsID, refused the dashboard since
+// the plane started, open it while it keeps the same user or tags.
+func (p *Plane) AllowDashboard(ctx context.Context, tsID string) (store.DashboardDevice, error) {
+	p.mu.Lock()
+	peer, ok := p.refused[tsID]
+	p.mu.Unlock()
+	if !ok {
+		return store.DashboardDevice{}, &proto.Error{Code: proto.CodeNotFound, Message: "device " + tsID +
+			" has not opened the dashboard since the plane started; open it there first"}
+	}
+	d := store.DashboardDevice{TailscaleID: tsID, Login: peer.Login, Name: peer.Name, AllowedAt: p.now()}
+	if err := p.store.AllowDashboard(ctx, d); errors.Is(err, store.ErrNotFound) {
+		return d, &proto.Error{Code: proto.CodeDenied, Message: peer.Name + " is a Fleet node"}
+	} else if err != nil {
+		return d, err
+	}
+	p.mu.Lock()
+	delete(p.refused, tsID)
+	p.mu.Unlock()
+	p.log.Info("device allowed on the dashboard", "device", peer.Name, "login", peer.Login, "tailscale_id", tsID)
+	return d, nil
+}
+
+// dashboard serves the web app and the admin API to the requests admit
+// returns, with Origin checked against scheme.
+func (p *Plane) dashboard(static fs.FS, scheme string, admit func(http.ResponseWriter, *http.Request) *http.Request) http.Handler {
 	if static == nil {
 		static = emptyFS{}
 	}
 	api := p.AdminHandler()
 	files := http.FileServerFS(static)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !loopbackHost(r.Host) {
-			httpError(w, http.StatusForbidden, "the dashboard only answers on localhost")
-			return
-		}
 		h := w.Header()
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+		if r = admit(w, r); r == nil {
+			return
+		}
 
 		if strings.HasPrefix(r.URL.Path, "/admin/") {
 			if forgeable(r) {
@@ -73,13 +179,13 @@ func (p *Plane) UIHandler(static fs.FS) http.Handler {
 					httpError(w, http.StatusForbidden, "missing "+UIHeader+" header")
 					return
 				}
-				if o := r.Header.Get("Origin"); o != "" && o != "http://"+r.Host {
+				if o := r.Header.Get("Origin"); o != "" && o != scheme+"://"+r.Host {
 					httpError(w, http.StatusForbidden, "cross-origin request refused")
 					return
 				}
 			}
 			h.Set("Cache-Control", "no-store")
-			api.ServeHTTP(w, r.WithContext(WithVia(r.Context(), "dashboard")))
+			api.ServeHTTP(w, r)
 			return
 		}
 		if r.URL.Path == MCPPath {

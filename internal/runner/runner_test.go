@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -174,6 +175,91 @@ func TestJobSteps(t *testing.T) {
 	}
 }
 
+// PowerShell errors arrive as plain text, not CLIXML or coloured, and a
+// command keeps its quotes, both wrapped and run directly (as the supervisor
+// does). Runs once per installed PowerShell.
+func TestPowerShellCommand(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("PowerShell test")
+	}
+	for _, name := range []string{"powershell", "pwsh"} {
+		if sh, err := findShell(name); err == nil {
+			t.Run(name, func(t *testing.T) { testPowerShell(t, sh) })
+		}
+	}
+}
+
+func testPowerShell(t *testing.T, sh shell) {
+	const command = `Write-Output "it's \a ""quoted"" café\"; Write-Error boom`
+	check := func(stdout, stderr []byte) {
+		t.Helper()
+		if e := string(stderr); strings.TrimSpace(string(stdout)) != `it's \a "quoted" café\` ||
+			!strings.Contains(e, "boom") || strings.Contains(e, "CLIXML") || strings.Contains(e, "\x1b") {
+			t.Fatalf("stdout %q stderr %q", stdout, stderr)
+		}
+	}
+	// Default caps: the error text is longer than newRunner keeps.
+	r := New(Options{Workspace: t.TempDir(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	steps, _ := r.buildSteps(tools.ExecRequest{Command: command})
+	<-r.startJob(sh, steps, &state{cwd: r.workspace, env: os.Environ()}, time.Minute, true, nil, "").done
+	stdout, _ := steps[0].stdout.Bytes()
+	stderr, _ := steps[0].stderr.Bytes()
+	check(stdout, stderr)
+	if steps[0].exit != 1 {
+		t.Fatalf("failing last statement: exit %d", steps[0].exit)
+	}
+
+	// The last statement decides, and a native program's own exit code counts
+	// even when it wrote to a redirected stderr, run directly too. A session
+	// keeps cwd and env.
+	st := &state{cwd: r.workspace, env: os.Environ()}
+	var out, dout bytes.Buffer
+	for _, c := range []struct {
+		command string
+		exit    int
+	}{
+		{"mkdir sub > $null; cd sub; $env:GREETING = 'hi'", 0},
+		{`Get-Item nope; "ok"`, 0},
+		{`cmd /c "echo e 1>&2" 2>&1`, 0},
+		{`Get-Item nope; cmd /c "echo e 1>&2" 2>&1`, 0},
+		{`cmd /c "echo e 1>&2" 2>&1; Get-Item nope -ErrorAction Ignore`, 1},
+		{`if ($true) { cmd /c "echo e 1>&2" 2>&1; Get-Item nope -ErrorAction Ignore }`, 1},
+		{`if ($true) { Get-Item nope; cmd /c "echo e 1>&2" 2>&1 }`, 0},
+		{"cmd /c exit 3", 3},
+		{"exit 5", 5},
+		{"throw 'boom'", 1},
+		{"cmd /c exit 3; return", 3},
+		{"cmd /c exit 3; throw 'boom'", 3},
+		{"$env:GREETING = 'ran'; 'ran'; $x =", 1}, // an unfinished line must not run
+		{`"$env:GREETING $(Split-Path -Leaf $PWD)"`, 0},
+	} {
+		out.Reset()
+		if code, err := r.runLocal(context.Background(), sh, st, c.command, &out, &out); err != nil || code != c.exit {
+			t.Fatalf("%s: exit %d, %v: %s", c.command, code, err, out.String())
+		}
+		argv := sh.direct(c.command)
+		dout.Reset()
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Dir, cmd.Stdout, cmd.Stderr = r.workspace, &dout, io.Discard
+		if cmd.Run(); cmd.ProcessState.ExitCode() != c.exit || strings.HasSuffix(c.command, "$x =") && strings.Contains(dout.String(), "ran") {
+			t.Fatalf("%s, run directly: exit %d: %s", c.command, cmd.ProcessState.ExitCode(), dout.String())
+		}
+	}
+	if strings.TrimSpace(out.String()) != "hi sub" {
+		t.Fatalf("session state not kept: %q", out.String())
+	}
+
+	argv := sh.direct(command)
+	var errb bytes.Buffer
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stderr = &errb
+	stdout, _ = cmd.Output()
+	check(stdout, errb.Bytes())
+	if cmd.ProcessState.ExitCode() != 1 {
+		t.Fatalf("failing last statement, run directly: exit %d", cmd.ProcessState.ExitCode())
+	}
+}
+
 func TestJobTimeout(t *testing.T) {
 	posixOnly(t)
 	r := newRunner(t)
@@ -217,20 +303,27 @@ func TestElevationUnavailable(t *testing.T) {
 func TestDisplayCommand(t *testing.T) {
 	ps := shell{Name: "powershell", Path: `C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.EXE`}
 	script := "Get-Service 'café'\nexit 3"
-	want := `C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.EXE -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ` + script
-	if got := DisplayCommand(ps.direct(script)); got != want {
+	// The command is shown exactly, whatever it ends with.
+	for _, c := range []string{script, script + "\n", script + "\n\n", script + "\r\n", script + "\r\n\r\n", "", script + psOK} {
+		want := `C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.EXE -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ` + c
+		if got := DisplayCommand(ps.direct(c)); got != want {
+			t.Fatalf("got %q", got)
+		}
+	}
+	// So is a command PowerShell would read differently.
+	if argv := ps.direct("\xff"); DisplayCommand(argv) != strings.Join(argv, " ") {
+		t.Fatal("invalid UTF-8 decoded")
+	}
+	// Anything added around the command is shown.
+	added := ps.direct(script)
+	added[6] += "Remove-Item C:\\ -Recurse\n"
+	if got := DisplayCommand(added); got != strings.Join(added, " ") {
 		t.Fatalf("got %q", got)
 	}
 	// Another program given the same arguments may read them differently.
 	other := ps.direct(script)
 	other[0] = `C:\Temp\other.exe`
-	if got := DisplayCommand(other); !strings.HasSuffix(got, other[6]) {
-		t.Fatalf("got %q", got)
-	}
-	// Base64 direct did not build is shown as is, not decoded.
-	argv := ps.direct("")
-	argv[6] = encodePS("Remove-Item C:\\ -Recurse")
-	if got := DisplayCommand(argv); !strings.HasSuffix(got, argv[6]) {
+	if got := DisplayCommand(other); got != strings.Join(other, " ") {
 		t.Fatalf("got %q", got)
 	}
 	if got := DisplayCommand(shell{Path: "/bin/sh"}.direct("id")); got != "/bin/sh -c id" {

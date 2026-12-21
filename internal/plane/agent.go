@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -36,7 +39,7 @@ const Instructions = `Fleet gives you hands on the user's other machines (nodes)
 - Several nodes at once: fleet_exec_many runs the same command everywhere in parallel.
 - Large output is trimmed to head and tail with a handle; fetch more with fleet_output (line ranges or grep) rather than rerunning the command.
 - fleet_snapshot gives a one-call health overview (load, memory, disk, failed services, ports, OOM kills, recent errors): use it first when diagnosing a machine.
-- Cross-platform work: fleet_sync pushes a local project to nodes (honouring .gitignore, sending only changed files), so edit locally, sync, then build and test with fleet_exec or fleet_exec_many. fleet_download pulls results back.
+- Cross-platform work: fleet_sync pushes a local project to nodes (honouring .gitignore, sending only changed files), so edit locally, sync, then build and test with fleet_exec or fleet_exec_many. fleet_download pulls results back, and fleet_copy copies files from one node to another.
 - Secrets: never ask for or paste credentials. fleet_secrets_list shows the secret names a node may use; pass them as env values like {"PGPASSWORD": "secret://prod-db"}. Values are filled in on the node and redacted from output.
 - Commands run as an unprivileged user. For admin work pass elevate=true (or start the command with sudo); never type a password. The node's elevation setting may refuse or require approval.
 - Windows nodes run PowerShell, so use PowerShell syntax there.`
@@ -94,6 +97,7 @@ func (p *Plane) MCP() *mcp.Server {
 		{tools.Ls, schema(lsArgs{}), descLs, ro, p.toolLs},
 		{tools.Sync, schema(syncArgs{}), descSync, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolSync},
 		{tools.Download, schema(downloadArgs{}), descDownload, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolDownload},
+		{tools.Copy, schema(copyArgs{}), descCopy, mcp.Annotations{ReadOnlyHint: no, DestructiveHint: yes}, p.toolCopy},
 		{tools.SecretsList, schema(secretsListArgs{}), descSecretsList, ro, p.toolSecretsList},
 	}
 	var list []mcp.Tool
@@ -180,7 +184,71 @@ func (p *Plane) resolve(ctx context.Context, ref string) (*target, error) {
 	if err != nil {
 		return nil, err
 	}
-	return match(nodes, ref)
+	t, err := match(nodes, ref)
+	if err == nil {
+		err = p.refuseLocal(ctx, t.ID, t.TailscaleID, t.Hostname)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// refuseLocal refuses the plane's own machine to any caller but a local
+// agent, the CLI or the dashboard: from there the unauthenticated localhost
+// dashboard, and with the plane's user the admin socket and state folder,
+// are in reach. That is the local node, and any other node the plane judges
+// to run there: by its connection's tailnet address or by its hostname.
+func (p *Plane) refuseLocal(ctx context.Context, id, tailscaleID, hostname string) error {
+	if localCaller(ctx) {
+		return nil
+	}
+	if strings.HasPrefix(tailscaleID, "local:") {
+		return fmt.Errorf("%s is the plane's own machine, which remote MCP tokens cannot use; name other nodes", hostname)
+	}
+	p.mu.Lock()
+	on, known := p.onMachine[id]
+	p.mu.Unlock()
+	own, _ := os.Hostname()
+	switch {
+	case !known:
+		return fmt.Errorf("%s has not connected since the plane started, so it may run on the plane's own machine, "+
+			"which remote MCP tokens cannot use; name other nodes, or try again once it is online", hostname)
+	case on || sameHost(hostname, own):
+		return fmt.Errorf("%s runs on the plane's own machine, which remote MCP tokens cannot use; name other nodes", hostname)
+	}
+	return nil
+}
+
+// ownAddress reports whether any of addrs is an address of this machine. If
+// addrs is empty or the machine's addresses cannot be read, it says yes.
+func ownAddress(addrs []netip.Addr) bool {
+	ifs, err := net.InterfaceAddrs()
+	if err != nil || len(addrs) == 0 {
+		return true
+	}
+	for _, ia := range ifs {
+		if n, ok := ia.(*net.IPNet); ok {
+			a, _ := netip.AddrFromSlice(n.IP)
+			if slices.ContainsFunc(addrs, func(b netip.Addr) bool { return b.Unmap() == a.Unmap() }) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sameHost compares hostnames up to their first dot, so "box" and
+// "Box.local" match.
+func sameHost(a, b string) bool {
+	a, _, _ = strings.Cut(a, ".")
+	b, _, _ = strings.Cut(b, ".")
+	return a != "" && strings.EqualFold(a, b)
+}
+
+func localCaller(ctx context.Context) bool {
+	via := viaOf(ctx)
+	return via == "local" || via == "cli" || via == "dashboard" || strings.HasPrefix(via, "dashboard:")
 }
 
 // match is resolve over an already loaded node list.
@@ -189,14 +257,27 @@ func match(nodes []NodeStatus, ref string) (*target, error) {
 	if ref == "" {
 		return nil, errors.New("node is required; call fleet_machines to list nodes")
 	}
-	var prefix []NodeStatus
+	var exact, prefix []NodeStatus
 	for _, n := range nodes {
-		if n.ID == ref || strings.EqualFold(n.Hostname, ref) {
+		switch {
+		case n.ID == ref:
 			return toTarget(n), nil
-		}
-		if strings.HasPrefix(strings.ToLower(n.Hostname), strings.ToLower(ref)) {
+		case strings.EqualFold(n.Hostname, ref):
+			exact = append(exact, n)
+		case strings.HasPrefix(strings.ToLower(n.Hostname), strings.ToLower(ref)):
 			prefix = append(prefix, n)
 		}
+	}
+	// Nodes report their own hostnames, so two may share one.
+	if len(exact) > 1 {
+		ids := make([]string, len(exact))
+		for i, n := range exact {
+			ids[i] = n.ID
+		}
+		return nil, fmt.Errorf("%q matches several nodes; use a node ID: %s", ref, strings.Join(ids, ", "))
+	}
+	if len(exact) == 1 {
+		return toTarget(exact[0]), nil
 	}
 	if len(prefix) == 1 {
 		return toTarget(prefix[0]), nil
@@ -406,7 +487,7 @@ func (p *Plane) summary(t *target) string {
 	if pr.RunAs != "" {
 		who := "runs as " + pr.RunAs
 		if pr.Elevation != "" {
-			who += " (elevation " + pr.Elevation + ")"
+			who += " (elevation " + elevationText(pr.Elevation) + ")"
 		} else {
 			who += " (no supervisor: cannot elevate)"
 		}
@@ -437,6 +518,18 @@ func indent(s, pre string) string {
 		b.WriteString(pre + line)
 	}
 	return b.String()
+}
+
+// elevationText says what a node's elevation setting means for a command:
+// nothing runs elevated unless the call asks for it.
+func elevationText(e string) string {
+	switch e {
+	case "always":
+		return "on request, without approval"
+	case "approve":
+		return "on request, with approval"
+	}
+	return e
 }
 
 const descContext = `Return one node's full profile (OS, kernel, CPUs, shell, workspace, run identity and elevation setting, package managers, toolchains, running services) and its complete FLEET.md note. Answered from the plane's cache.`
@@ -471,7 +564,7 @@ func (p *Plane) toolContext(ctx context.Context, a *audit, args json.RawMessage)
 	field("shell", pr.Shell)
 	field("workspace", pr.Workspace)
 	field("run as", pr.RunAs)
-	field("elevation", pr.Elevation)
+	field("elevation", elevationText(pr.Elevation))
 	field("fleet-node", pr.Software)
 	field("package managers", strings.Join(pr.PackageManagers, ", "))
 	if len(pr.Toolchains) > 0 {
@@ -743,6 +836,13 @@ func (p *Plane) selectNodes(ctx context.Context, refs []string) ([]*target, erro
 	if len(out) == 0 {
 		return nil, errors.New("no nodes selected")
 	}
+	// A selector that takes in the local node fails as a whole, so a remote
+	// agent never reads "all" as having run there.
+	for _, t := range out {
+		if err := p.refuseLocal(ctx, t.ID, t.TailscaleID, t.Hostname); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
 }
 
@@ -822,8 +922,19 @@ func (p *Plane) toolOutput(ctx context.Context, a *audit, args json.RawMessage) 
 		return nil, err
 	}
 	a.NodeID, a.Command = o.NodeID, "output "+req.Handle
-	if n, err := p.store.Node(ctx, o.NodeID); err == nil {
+	n, err := p.store.Node(ctx, o.NodeID)
+	switch {
+	case err == nil:
 		a.Hostname = n.Hostname
+		err = p.refuseLocal(ctx, n.ID, n.TailscaleID, n.Hostname)
+	case localCaller(ctx):
+		err = nil // a revoked node's output
+	default:
+		// It may have been the plane's own machine.
+		err = fmt.Errorf("output %s is from a node that is no longer paired or could not be looked up, which remote MCP tokens cannot read", req.Handle)
+	}
+	if err != nil {
+		return nil, err
 	}
 	text, err := req.apply(clean(o.Data), p.limit*8)
 	if err != nil {

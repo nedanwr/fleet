@@ -3,6 +3,7 @@ package xfer
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -102,8 +103,10 @@ func Scan(root string, exclude []string, cache *HashCache) (*tools.SyncManifest,
 		}
 		full := filepath.Join(root, filepath.FromSlash(rel))
 		fi, err := d.Info()
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil // vanished since it was listed
+		} else if err != nil {
+			return err
 		}
 		switch {
 		case fi.Mode()&fs.ModeSymlink != 0:

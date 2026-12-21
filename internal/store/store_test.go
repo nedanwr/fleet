@@ -55,6 +55,10 @@ func TestPairing(t *testing.T) {
 	if err := s.PairNode(ctx, []byte("t1"), newNode("b", "ts-b"), now); !errors.Is(err, ErrTokenInvalid) {
 		t.Fatalf("reused token: got %v", err)
 	}
+	// A paired device can't be allowed on the dashboard.
+	if err := s.AllowDashboard(ctx, DashboardDevice{TailscaleID: "ts-a", Login: "u", AllowedAt: now}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("allowing a node on the dashboard: %v", err)
+	}
 	if err := s.PairNode(ctx, []byte("t2"), newNode("c", "ts-a"), now); !errors.Is(err, ErrDeviceTaken) {
 		t.Fatalf("same device: got %v", err)
 	}
