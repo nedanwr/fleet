@@ -62,6 +62,7 @@ section, .empty { border-top: 1px solid var(--line); padding-top: 24px; gap: 16p
 .table th { font: inherit; font-size: 13px; color: var(--muted); white-space: nowrap; padding-block: 16px; }
 .tokens th { font-weight: 500; padding-block: 0 12px; }
 .table .right { text-align: right; padding-right: 0; }
+.roster tbody tr, .roster td { border-bottom: 0; }
 .cmd { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .audit td[data-label] { color: var(--muted); }
 .audit td[data-label] .badge { margin-left: 6px; }
