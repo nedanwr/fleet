@@ -119,7 +119,8 @@ var migrations = []string{
 	// One row per sample, or per 5-minute average past a day, which is
 	// stamped with its step's start and has last_at, its last sample's time.
 	// n is how many samples a row stands for, cpu_n and load1_n how many of
-	// them had that value. data is the last sample as JSON, for the latest.
+	// them had that value. data is the last sample as JSON, for the latest
+	// sample and history's disks.
 	`CREATE TABLE metrics (
 		node_id   TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
 		at        INTEGER NOT NULL,
