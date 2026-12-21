@@ -200,19 +200,32 @@ func TestPackExtract(t *testing.T) {
 	}
 
 	// A directory download never writes a marker, which an older node may
-	// send, nor a link that may lead outside: via escapes through r.
+	// send, nor a link that may lead outside: via escapes through r, alias
+	// through a link that was there.
+	os.Symlink(t.TempDir(), filepath.Join(dst, "existing"))
 	pk, _ = NewPacker(&buf, tools.DownloadHeader{Dir: true})
 	for _, rel := range []string{"sub/.fleet-sync", "sub/.FLEET-SYNC", "sub/.Fleet-Sync/cache.txt", "sub/run.sh"} {
 		pk.Add(rel, filepath.Join(src, "run.sh"))
 	}
-	for _, l := range [][2]string{{"sub/up", "../run.sh"}, {"sub/r", ".."}, {"sub/abs", "/etc"}, {"sub/out", "../.."}, {"sub/via", "r/.."}} {
+	for _, l := range [][2]string{{"sub/up", "../run.sh"}, {"sub/r", ".."}, {"sub/abs", "/etc"}, {"sub/out", "../.."}, {"sub/via", "r/.."}, {"sub/alias", "../existing/report"}} {
 		pk.tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: l[0], Linkname: l[1], Format: tar.FormatPAX})
 	}
 	pk.Close()
 	files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20)
 	des, _ := os.ReadDir(filepath.Join(dst, "sub"))
-	if err != nil || len(des) != len(files) || len(files)+len(skipped) != 6 || runtime.GOOS != "windows" && len(files) != 3 {
+	if err != nil || len(des) != len(files) || len(files)+len(skipped) != 7 || runtime.GOOS != "windows" && len(files) != 3 {
 		t.Fatalf("extracted %v, skipped %v, %v; sub holds %v", files, skipped, err, des)
+	}
+
+	// Such a link makes no directory, so a file in the way stops nothing.
+	dst = t.TempDir()
+	write(t, dst, "sub", "file")
+	pk, _ = NewPacker(&buf, tools.DownloadHeader{Dir: true})
+	pk.tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: "sub/l", Linkname: "/etc/hosts", Format: tar.FormatPAX})
+	pk.Add("ok", filepath.Join(src, "run.sh"))
+	pk.Close()
+	if files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20); err != nil || len(files) != 1 || len(skipped) != 1 {
+		t.Fatalf("extracted %v, skipped %v, %v", files, skipped, err)
 	}
 }
 
@@ -229,6 +242,13 @@ func TestExtractRefusesSymlinkParent(t *testing.T) {
 	}
 	if err := x.Remove("link/x"); err == nil {
 		t.Fatal("removed through a symlink")
+	}
+	// A link goes only into a directory still there since mkdirs saw it.
+	x.Extract("d/f", &tar.Header{Typeflag: tar.TypeReg, Mode: 0o644}, strings.NewReader(""))
+	os.RemoveAll(filepath.Join(dst, "d"))
+	os.Symlink(outside, filepath.Join(dst, "d"))
+	if _, err := x.Extract("d/l", &tar.Header{Typeflag: tar.TypeSymlink, Linkname: "f"}, nil); err == nil {
+		t.Fatal("linked through a swapped directory")
 	}
 	if des, _ := os.ReadDir(outside); len(des) != 0 {
 		t.Fatal("file escaped the destination")
@@ -287,5 +307,19 @@ func TestUnpackLimit(t *testing.T) {
 	var v map[string]string
 	if _, err := Unpack(bytes.NewReader(buf.Bytes()), &v, 100); err == nil {
 		t.Fatal("limit not enforced")
+	}
+	// A download counts every entry's bytes, kept or not, which a sender
+	// may misstate.
+	src := t.TempDir()
+	write(t, src, "f", "ab")
+	for _, limit := range []int64{3, 4} {
+		var buf bytes.Buffer
+		pk, _ := NewPacker(&buf, tools.DownloadHeader{Dir: true})
+		pk.Add(".fleet-sync", filepath.Join(src, "f"))
+		pk.Add("f", filepath.Join(src, "f"))
+		pk.Close()
+		if _, _, _, err := ExtractDownload(&buf, t.TempDir(), limit); limit == 3 != errors.Is(err, ErrTooLarge) || limit == 4 && err != nil {
+			t.Fatalf("limit %d: %v", limit, err)
+		}
 	}
 }
