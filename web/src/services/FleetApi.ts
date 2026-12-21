@@ -3,6 +3,7 @@ import { HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/h
 import {
   ApiError,
   AuditEntry,
+  DashboardDevice,
   Device,
   ElevationResult,
   InstallJob,
@@ -22,6 +23,9 @@ import {
 // carry X-Fleet-UI, which the plane requires so other sites can't forge them.
 export class FleetApi extends Context.Service<FleetApi, {
   readonly plane: Effect.Effect<PlaneInfo, ApiError>
+  setHttps(enabled: boolean): Effect.Effect<{ readonly restarting: boolean }, ApiError>
+  dashboardDevices(list: "pending" | "devices"): Effect.Effect<ReadonlyArray<DashboardDevice>, ApiError>
+  setDashboardAccess(device: DashboardDevice, allow: boolean): Effect.Effect<void, ApiError>
   planeUpdate(refresh: boolean): Effect.Effect<PlaneUpdateStatus, ApiError>
   readonly updatePlane: Effect.Effect<PlaneUpdateResult, ApiError>
   readonly nodes: Effect.Effect<ReadonlyArray<NodeStatus>, ApiError>
@@ -54,7 +58,7 @@ export class FleetApi extends Context.Service<FleetApi, {
               ? Effect.succeed(res)
               : res.json.pipe(
                 Effect.orElseSucceed(() => ({})),
-                Effect.flatMap((body) => Effect.fail(new ApiError({ message: errorOf(body, res.status) })))
+                Effect.flatMap((body) => Effect.fail(new ApiError({ status: res.status, message: errorOf(body, res.status) })))
               )
           )
         )
@@ -78,6 +82,17 @@ export class FleetApi extends Context.Service<FleetApi, {
 
       return FleetApi.of({
         plane: getJson("/admin/plane", PlaneInfo),
+        setHttps: (enabled) => send(withBody("put", "/admin/plane/https", { enabled })).pipe(
+          Effect.flatMap(decode(Schema.Struct({ restarting: Schema.Boolean })))
+        ),
+        dashboardDevices: (list) =>
+          getJson(`/admin/dashboard/${list}`, Schema.NullOr(Schema.Array(DashboardDevice))).pipe(
+            Effect.map((devices) => devices ?? [])
+          ),
+        setDashboardAccess: (device, allow) => {
+          const url = `/admin/dashboard/devices/${encodeURIComponent(device.tailscale_id)}`
+          return send(allow ? withBody("post", url, { login: device.login }) : HttpClientRequest.delete(url)).pipe(Effect.asVoid)
+        },
         planeUpdate: (refresh) => getJson(`/admin/plane/update${refresh ? "?refresh=1" : ""}`, PlaneUpdateStatus),
         updatePlane: send(withBody("post", "/admin/plane/update", {})).pipe(Effect.flatMap(decode(PlaneUpdateResult))),
         nodes: getJson("/admin/nodes", Schema.NullOr(Schema.Array(NodeStatus))).pipe(

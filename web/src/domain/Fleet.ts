@@ -59,7 +59,20 @@ export const AuditEntry = Schema.Struct({
 })
 export type AuditEntry = typeof AuditEntry.Type
 
+export const DashboardDevice = Schema.Struct({
+  tailscale_id: Schema.String,
+  login: Schema.String,
+  name: Schema.String,
+  allowed_at: Schema.optionalKey(Schema.String)
+})
+export type DashboardDevice = typeof DashboardDevice.Type
+
 export const PlaneInfo = Schema.Struct({
+  https: Schema.optionalKey(Schema.Struct({
+    enabled: Schema.Boolean,
+    serving: Schema.Boolean,
+    error: Schema.optionalKey(Schema.String)
+  })),
   id: Schema.String,
   url: Schema.optionalKey(Schema.String),
   mcp_url: Schema.optionalKey(Schema.String),
@@ -186,13 +199,15 @@ export const Elevation = Schema.Literals(["always", "approve", "off"])
 export type Elevation = typeof Elevation.Type
 
 export class ApiError extends Schema.TaggedError<ApiError>()("ApiError", {
-  message: Schema.String
+  message: Schema.String,
+  status: Schema.optionalKey(Schema.Number)
 }) {}
 
 // Invalidation tags: a Command that changes one refetches its queries.
 export const NodesTag = Query.Tag("nodes")
 export const AuditTag = Query.Tag("audit")
 export const McpTokensTag = Query.Tag("mcp-tokens")
+export const DashboardTag = Query.Tag("dashboard")
 export const PlaneTag = Query.Tag("plane")
 
 // A node's run identity is fully privileged.

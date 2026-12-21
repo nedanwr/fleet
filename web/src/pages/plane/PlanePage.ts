@@ -6,17 +6,28 @@ import { ago, Badge, failureMessage, formatTime } from "../../components/view.ts
 import {
   ApiError,
   AuditTag,
+  DashboardDevice,
+  DashboardTag,
   McpTokensTag,
   type NodeReleaseStatus,
   type PlaneInfo,
   PlaneTag,
   type PlaneUpdateStatus
 } from "../../domain/Fleet.ts"
-import { GetPlane, GetPlaneUpdate, ListMcpTokens } from "../../queries.ts"
+import { GetPlane, GetPlaneUpdate, ListDashboardDevices, ListMcpTokens } from "../../queries.ts"
 import { AppRoute } from "../../routes.ts"
 import { FleetApi } from "../../services/FleetApi.ts"
 
+const DashboardChange = Schema.Union([
+  Schema.Struct({ action: Schema.Literals(["Turn on", "Turn off"]), startedAt: Schema.String }),
+  Schema.Struct({ action: Schema.Literals(["Allow", "Revoke"]), device: DashboardDevice })
+])
+
 export const PlanePageMessage = UiSchema.TaggedEnum({
+  ChangeDashboard: { change: Schema.NullOr(DashboardChange) },
+  ConfirmDashboard: { change: DashboardChange },
+  SucceededDashboard: {},
+  DashboardFeedback: { message: Schema.String, saved: Schema.Boolean },
   ClickedCheck: {},
   SucceededCheck: {},
   FailedCheck: { reason: Schema.String },
@@ -58,8 +69,48 @@ export class CheckPlaneUpdate extends Command.Service<CheckPlaneUpdate>()("plane
   }))
 }
 
-// How long the dashboard waits for the plane to come back after an update.
+// How long the dashboard waits for the plane to come back after a restart.
 const restartDeadline = "3 minutes"
+
+const waitForRestart = (api: typeof FleetApi.Service, startedAt: string, to?: string) =>
+  Effect.sleep("1 second").pipe(
+    Effect.andThen(api.plane.pipe(
+      Effect.flatMap((info) =>
+        info.started_at !== undefined && info.started_at !== startedAt && (to === undefined || info.version === to)
+          ? Effect.succeed(info)
+          : Effect.fail(new ApiError({ message: "The plane has not restarted yet." }))
+      ),
+      Effect.retry({ schedule: Schedule.spaced("1 second") })
+    )),
+    Effect.timeoutOrElse({
+      duration: restartDeadline,
+      orElse: () => Effect.fail(new ApiError({ message: `no answer within ${restartDeadline}` }))
+    })
+  )
+
+export class ChangeDashboard extends Command.Service<ChangeDashboard>()("plane/ChangeDashboard", {
+  args: { change: DashboardChange },
+  success: PlanePageMessage,
+  invalidates: () => [PlaneTag, DashboardTag, AuditTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ change }) => {
+      const request = "device" in change
+        ? api.setDashboardAccess(change.device, change.action === "Allow")
+        : api.setHttps(change.action === "Turn on").pipe(
+          Effect.flatMap(({ restarting }) => restarting ? waitForRestart(api, change.startedAt).pipe(Effect.asVoid) : Effect.void)
+        )
+      return request.pipe(Effect.match({
+        onSuccess: () => PlanePageMessage.SucceededDashboard(),
+        onFailure: (e) => PlanePageMessage.DashboardFeedback({
+          message: e.message,
+          saved: "startedAt" in change && e.status === 503
+        })
+      }))
+    }
+  }))
+}
 
 // Updates the plane, then waits for the new process to answer: it runs the
 // new version, and its start time differs from the process that took the
@@ -67,30 +118,16 @@ const restartDeadline = "3 minutes"
 export class UpdatePlane extends Command.Service<UpdatePlane>()("plane/UpdatePlane", {
   args: { startedAt: Schema.String },
   success: PlanePageMessage,
-  invalidates: () => [PlaneTag, AuditTag]
+  invalidates: () => [PlaneTag, DashboardTag, AuditTag]
 }) {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
-    const restarted = (startedAt: string, to: string | undefined) =>
-      api.plane.pipe(
-        Effect.flatMap((info) =>
-          info.started_at !== undefined && info.started_at !== startedAt && (to === undefined || info.version === to)
-            ? Effect.succeed(info)
-            : Effect.fail(new ApiError({ message: "The plane has not restarted yet." }))
-        ),
-        Effect.retry({ schedule: Schedule.spaced("1 second") })
-      )
     return ({ startedAt }) =>
       api.updatePlane.pipe(
         Effect.flatMap((res) =>
           !res.restarting
             ? Effect.succeed("The plane is already up to date.")
-            : Effect.sleep("1 second").pipe(
-              Effect.andThen(restarted(res.started_at ?? startedAt, res.to)),
-              Effect.timeoutOrElse({
-                duration: restartDeadline,
-                orElse: () => Effect.fail(new ApiError({ message: `no answer within ${restartDeadline}` }))
-              }),
+            : waitForRestart(api, res.started_at ?? startedAt, res.to).pipe(
               Effect.map(() =>
                 [
                   `The plane restarted after updating from ${res.from}.`,
@@ -117,6 +154,8 @@ export class UpdatePlane extends Command.Service<UpdatePlane>()("plane/UpdatePla
 const PlanePageDef = Html.component({
   name: "PlanePage",
   model: Schema.Struct({
+    confirmation: Schema.NullOr(DashboardChange),
+    dashboardFeedback: Schema.NullOr(Schema.Struct({ message: Schema.String, saved: Schema.Boolean })),
     revokeError: Schema.NullOr(Schema.String),
     checkError: Schema.NullOr(Schema.String),
     notice: Schema.NullOr(Schema.String),
@@ -125,6 +164,7 @@ const PlanePageDef = Html.component({
   message: PlanePageMessage,
   queries: {
     plane: { query: GetPlane, args: () => ({}) },
+    devices: { query: ListDashboardDevices, args: () => ({}) },
     tokens: { query: ListMcpTokens, args: () => ({}) },
     update: { query: GetPlaneUpdate, args: () => ({}) }
   }
@@ -165,6 +205,7 @@ const softwareCard = PlanePageDef.fragment((
       ? h.p.class("muted").children("This page reconnects when the plane restarts.")
       : !checking && h.div.class("actions").children(
         ready && h.button.attr("type", "button").class("button", "primary")
+          .disabled(h.isRunning(ChangeDashboard))
           .on("click", PlanePageMessage.ClickedUpdate({ startedAt: plane.started_at ?? "" }))
           .children("Update plane"),
         h.button.attr("type", "button").class("button").on("click", PlanePageMessage.ClickedCheck()).children("Check now")
@@ -220,9 +261,109 @@ const factsCard = PlanePageDef.fragment((h, plane: PlaneInfo) => {
   )
 })
 
+const accessWarning =
+  "An allowed device and everything that shares its network identity get full control of the fleet."
+
+const dashboardAccess = PlanePageDef.fragment((
+  h, plane: PlaneInfo, confirmation: typeof DashboardChange.Type | null,
+  feedback: { message: string, saved: boolean } | null
+) => {
+  const { https, url } = plane
+  const title = h.h2("Dashboard access")
+  if (!https) return h.section(title, h.p.class("muted").children("Managing dashboard access requires a newer plane."))
+
+  const host = location.hostname
+  const local = ["localhost", "::1", "[::1]"].includes(host) || /^127(\.\d{1,3}){3}$/.test(host)
+  const saving = h.isRunning(ChangeDashboard)
+  const busy = saving || h.isRunning(UpdatePlane)
+  const toggle = https.enabled ? "Turn off" : "Turn on"
+  return h.section.children(
+    h.div.class("section-head").children(
+      title,
+      local && h.button.attr("type", "button").class("button").disabled(busy)
+        .on("click", PlanePageMessage.ChangeDashboard({
+          change: { action: toggle, startedAt: plane.started_at ?? "" }
+        })).children(`${toggle} HTTPS`)
+    ),
+    h.div.class("actions").attr("aria-live", "polite").children(
+      Badge(h, https.serving ? "good" : https.enabled ? "warn" : "neutral")
+        .children(https.serving ? "HTTPS on" : https.enabled ? "HTTPS on, unavailable" : "HTTPS off"),
+      url && (https.serving ? h.a.attr("href", url).children(url) : h.span.class("muted").children(url))
+    ),
+    https.enabled && !https.serving && https.error && h.p.class("error").children(https.error),
+    !local && h.p.class("notice").children("Make changes from the plane’s own machine using localhost."),
+    h.p.class("muted").children(accessWarning),
+    feedback && h.p.class(feedback.saved ? "notice" : "error")
+      .attr("role", feedback.saved ? "status" : "alert").children(feedback.message),
+    saving
+      ? h.p.class("progress-step").attr("role", "status").children(
+        h.span.class("spinner").attr("aria-hidden", "true"), "Saving changes… This page reconnects if the plane restarts."
+      )
+      : AsyncResult.match(h.queries.devices, {
+        onInitial: () => h.p.class("muted").children("Loading devices…"),
+        onFailure: ({ cause }) => h.p.class("error").children(failureMessage(cause)),
+        onSuccess: ({ value: devices }) => devices.length === 0
+          ? h.p.class("muted").children(https.serving
+            ? "Open the address above on another device to see it here."
+            : "No devices have dashboard access.")
+          : h.table.class("table", "tokens").children(
+            h.thead(h.tr(h.th("Device"), h.th("Login"), h.th("Access"), local && h.th(""))),
+            h.tbody(devices.map((device) => {
+              const action = device.allowed_at ? "Revoke" : "Allow"
+              const changedLogin = device.allowed_at && devices.some((other) =>
+                !other.allowed_at && other.tailscale_id === device.tailscale_id && other.login !== device.login
+              )
+              return h.tr.key(`${action}:${device.tailscale_id}`).children(
+                h.td(h.strong(device.name || device.tailscale_id)),
+                h.td.attr("data-label", "Login").children(device.login),
+                h.td.attr("data-label", "Access").children(
+                  changedLogin ? "Login no longer matches"
+                    : device.allowed_at ? `Allowed ${formatTime(device.allowed_at)}` : "Refused"
+                ),
+                local && h.td.class("right").children(
+                  h.button.attr("type", "button").class("button", "small", device.allowed_at && "danger")
+                    .disabled(busy).on("click", PlanePageMessage.ChangeDashboard({ change: { action, device } }))
+                    .children(action)
+                )
+              )
+            }))
+          )
+      }),
+    confirmation && dashboardDialog(h, confirmation)
+  )
+})
+
+const dashboardDialog = PlanePageDef.fragment((h, change: typeof DashboardChange.Type) => {
+  const cancel = PlanePageMessage.ChangeDashboard({ change: null })
+  const title = "device" in change
+    ? `${change.action} dashboard access for ${change.device.name || change.device.tailscale_id}?`
+    : `${change.action} HTTPS?`
+  return h.dialog.class("dialog").attr("aria-label", title).modal(true)
+    .on("cancel", cancel).on("close", cancel).children(
+      h.h2(title),
+      "device" in change && h.p.class("muted").children(change.device.login, " ", h.code(change.device.tailscale_id)),
+      h.p(change.action === "Allow" ? accessWarning
+        : change.action === "Revoke" ? "This removes dashboard access for the login shown above."
+        : change.action === "Turn off"
+        ? "The plane will restart. Other devices will lose dashboard access, and remote agents using the HTTPS address will stop connecting. " +
+          "Machines that saved that address may go offline until you update them or add them again."
+        : "The plane will restart to make the dashboard available to allowed devices on your private network."),
+      h.div.class("actions").children(
+        h.button.attr("type", "button").class("button").on("click", cancel).children("Cancel"),
+        h.button.attr("type", "button").class("button", change.action === "Revoke" || change.action === "Turn off" ? "danger" : "primary")
+          .on("click", PlanePageMessage.ConfirmDashboard({ change })).children(change.action)
+      )
+    )
+})
+
 export const PlanePageNoDeps = PlanePageDef.make({
-  init: () => ({ notice: null, error: null, checkError: null, revokeError: null }),
+  init: () => ({ confirmation: null, dashboardFeedback: null, notice: null, error: null, checkError: null, revokeError: null }),
   update: {
+    ChangeDashboard: ($, { change }) => $.evolve({ confirmation: change }),
+    ConfirmDashboard: ($, { change }) =>
+      $.evolve({ confirmation: null, dashboardFeedback: null }).run(ChangeDashboard.make({ change })),
+    SucceededDashboard: ($) => $.model,
+    DashboardFeedback: ($, { message, saved }) => $.evolve({ dashboardFeedback: { message, saved } }),
     ClickedCheck: ($) => $.evolve({ notice: null, error: null, checkError: null }).run(CheckPlaneUpdate.make({})),
     SucceededCheck: ($) => $.model,
     FailedCheck: ($, { reason }) => $.evolve({ checkError: reason }),
@@ -243,7 +384,7 @@ export const PlanePageNoDeps = PlanePageDef.make({
       AsyncResult.match(h.queries.plane, {
         onInitial: () => h.p.class("muted").children("Loading…"),
         onFailure: ({ cause }) =>
-          h.isRunning(UpdatePlane)
+          h.isRunning(UpdatePlane) || h.isRunning(ChangeDashboard)
             ? h.p.class("muted").children("The plane is restarting…")
             : h.p.class("error").attr("role", "alert").children(failureMessage(cause)),
         onSuccess: ({ value: plane }) =>
@@ -252,6 +393,8 @@ export const PlanePageNoDeps = PlanePageDef.make({
             factsCard(h, plane)
           )
       }),
+      AsyncResult.isSuccess(h.queries.plane) &&
+        dashboardAccess(h, h.queries.plane.value, model.confirmation, model.dashboardFeedback),
       h.section.children(
         h.div.class("section-head").children(
           h.h2("Agent access"),
@@ -288,7 +431,7 @@ export const PlanePage = PlanePageNoDeps.pipe(
   Component.provide(
     Layer.mergeAll(
       GetPlane.layer, GetPlaneUpdate.layer, CheckPlaneUpdate.layer, UpdatePlane.layer,
-      ListMcpTokens.layer, RevokeMcpToken.layer
+      ListDashboardDevices.layer, ChangeDashboard.layer, ListMcpTokens.layer, RevokeMcpToken.layer
     ).pipe(Layer.provide(FleetApi.layerHttp))
   )
 )

@@ -5,6 +5,8 @@ import {
   ApiError,
   AuditEntry,
   AuditTag,
+  DashboardDevice,
+  DashboardTag,
   Device,
   InstallJob,
   McpToken,
@@ -96,6 +98,21 @@ export class ListAudit extends Query.Service<ListAudit>()("fleet/ListAudit", {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
     return ({ limit, node }) => api.audit(node, limit)
+  }))
+}
+
+export class ListDashboardDevices extends Query.Service<ListDashboardDevices>()("fleet/ListDashboardDevices", {
+  success: Schema.Array(DashboardDevice),
+  error: ApiError,
+  staleTime: "3 seconds",
+  refetchInterval: (result) => AsyncResult.isSuccess(result) ? "5 seconds" : undefined,
+  tags: [DashboardTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return () => Effect.all([api.dashboardDevices("pending"), api.dashboardDevices("devices")], {
+      concurrency: "unbounded"
+    }).pipe(Effect.map(([pending, allowed]) => [...pending, ...allowed]))
   }))
 }
 
