@@ -247,16 +247,16 @@ const nodeReleaseView = PlanePageDef.fragment((h, node: NodeReleaseStatus, insta
 })
 
 const factsCard = PlanePageDef.fragment((h, plane: PlaneInfo) => {
-  const row = (label: string, value: string | undefined, mono = false) =>
+  const row = (label: string, value: string | undefined) =>
     value !== undefined && value !== "" &&
-    h.div.key(label).children(h.dt(label), h.dd.class(mono && "mono").children(value))
+    h.div.key(label).children(h.dt(label), h.dd.class("mono").children(value))
   return h.section.children(
     h.h2("Details"),
     h.dl.class("facts").children(
       row("Tailnet address", plane.url),
-      row("Binary", plane.executable, true),
+      row("Binary", plane.executable),
       row("Running since", plane.started_at !== undefined ? formatTime(plane.started_at) : undefined),
-      row("Plane ID", plane.id, true)
+      row("Plane ID", plane.id)
     )
   )
 })
@@ -318,7 +318,7 @@ const dashboardAccess = PlanePageDef.fragment((
                 h.td.attr("data-label", "Login").children(device.login),
                 h.td.attr("data-label", "Access").children(
                   changedLogin ? "Login no longer matches"
-                    : device.allowed_at ? `Allowed ${formatTime(device.allowed_at)}` : "Refused"
+                    : device.allowed_at ? ["Allowed ", h.time(formatTime(device.allowed_at))] : "Refused"
                 ),
                 local && h.td.class("right").children(
                   h.button.attr("type", "button").class("button", "small", device.allowed_at && "danger")
@@ -412,8 +412,8 @@ export const PlanePageNoDeps = PlanePageDef.make({
                 h.tbody(tokens.map((t) =>
                   h.tr.key(t.id).children(
                     h.td(h.strong(t.name), " ", h.code.class("muted").children(t.id)),
-                    h.td.attr("data-label", "Created").children(formatTime(t.created)),
-                    h.td.attr("data-label", "Last used").children(t.last_used !== undefined ? `${ago(t.last_used)} ago` : "never"),
+                    h.td.attr("data-label", "Created").children(h.time(formatTime(t.created))),
+                    h.td.attr("data-label", "Last used").children(t.last_used !== undefined ? h.time(`${ago(t.last_used)} ago`) : "never"),
                     h.td.class("right").children(
                       h.button.attr("type", "button").class("button", "small", "danger")
                         .disabled(h.isRunning(RevokeMcpToken))

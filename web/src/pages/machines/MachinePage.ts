@@ -150,7 +150,7 @@ const nodeOf = (nodes: AsyncResult.AsyncResult<ReadonlyArray<NodeStatus>, unknow
 const ProfileList = MachinePageDef.fragment((h, node: NodeStatus) => {
   const p: Profile = node.profile ?? {}
   const row = (label: string, value: string | undefined) =>
-    value !== undefined && value !== "" && h.div.key(label).children(h.dt(label), h.dd(value))
+    value !== undefined && value !== "" && h.div.key(label).children(h.dt(label), h.dd.class("mono").children(value))
   const toolchains = Object.entries(p.toolchains ?? {}).sort(([a], [b]) => a.localeCompare(b))
   return h.dl.class("facts").children(
     row("System", p.os_version ?? p.os),
@@ -319,7 +319,7 @@ const activityView = MachinePageDef.fragment((h) =>
           ? h.p.class("muted").children("No tool calls yet.")
           : h.ul.class("activity").children(entries.map((e) =>
             h.li.key(String(e.id)).children(
-              h.span.class("muted", "small").children(`${ago(e.at)} ago`),
+              h.span.class("muted", "mono").children(`${ago(e.at)} ago`),
               h.span.class("tool").children(e.tool.replace(/^fleet\./, "")),
               h.span.class("cmd-wrap").children(
                 h.code.class("cmd").attr("title", e.command ?? "").children(e.command ?? ""),
