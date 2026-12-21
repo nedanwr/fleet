@@ -11,6 +11,8 @@ import {
   InstallJob,
   McpToken,
   McpTokensTag,
+  DiskHistory,
+  NodeDisks,
   NodeStatus,
   NodesTag,
   PlaneInfo,
@@ -61,6 +63,32 @@ export class ListNodes extends Query.Service<ListNodes>()("fleet/ListNodes", {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
     return () => api.nodes.pipe(pollTimeout)
+  }))
+}
+
+export class ListStorage extends Query.Service<ListStorage>()("fleet/ListStorage", {
+  success: Schema.Array(NodeDisks),
+  error: ApiError,
+  staleTime: "2 seconds",
+  refetchInterval: "3 seconds",
+  tags: [NodesTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return () => api.storage.pipe(pollTimeout)
+  }))
+}
+
+export class GetDiskHistory extends Query.Service<GetDiskHistory>()("fleet/GetDiskHistory", {
+  args: { id: Schema.String },
+  success: DiskHistory,
+  error: ApiError,
+  staleTime: "5 minutes",
+  refetchInterval: "5 minutes"
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ id }) => api.diskHistory(id).pipe(pollTimeout)
   }))
 }
 

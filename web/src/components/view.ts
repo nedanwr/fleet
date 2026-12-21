@@ -70,8 +70,11 @@ const emblems = [
   ["#d8c5b4", "M14 2 4 14h7l-1 8 10-12h-7Z"]
 ] as const
 
+const machineEmblem = (index: number) => emblems[index % emblems.length] ?? emblems[0]
+export const machineColor = (index: number) => machineEmblem(index)[0]
+
 export const MachineTile = <M>(h: Html.H<M>, index: number) => {
-  const [color, path] = emblems[index % emblems.length] ?? emblems[0]
+  const [color, path] = machineEmblem(index)
   return h.span.class("tile").style({ color }).children(Icon(h, path))
 }
 

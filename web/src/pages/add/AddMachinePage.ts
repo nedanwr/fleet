@@ -235,7 +235,7 @@ const pushCard = AddMachinePageDef.fragment((h, model: AddMachinePageModel) => {
             .value(model.runAsUser)
             .on("input", ({ value }) => AddMachinePageMessage.UpdatedRunAsUser({ user: value })),
           model.runAs === "root" && h.label.class("confirm").children(
-            h.input.attr("type", "checkbox").checked(model.rootConfirmed)
+            h.input.attr("type", "checkbox").checked(model.rootConfirmed).disabled(h.isRunning(StartInstall))
               .on("change", ({ checked }) => AddMachinePageMessage.ToggledRootConfirmed({ checked })),
             "I understand agent commands will be able to do anything on this machine."
           )

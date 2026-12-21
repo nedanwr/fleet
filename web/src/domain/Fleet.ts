@@ -43,6 +43,40 @@ export const NodeStatus = Schema.Struct({
 })
 export type NodeStatus = typeof NodeStatus.Type
 
+export const NodeDisks = Schema.Struct({
+  id: Schema.String,
+  hostname: Schema.String,
+  online: Schema.Boolean,
+  at: Schema.optionalKey(Schema.String),
+  stale: Schema.Boolean,
+  disks: Schema.Array(Schema.Struct({
+    path: Schema.String,
+    total: Schema.Number,
+    used: Schema.Number,
+    free: Schema.Number,
+    percent: Schema.Number
+  }))
+})
+
+export const DiskHistory = Schema.Struct({
+  history: Schema.Array(Schema.Struct({
+    at: Schema.String,
+    disks: Schema.optionalKey(Schema.Array(Schema.Struct({
+      path: Schema.String,
+      used: Schema.Number
+    })))
+  }))
+})
+
+export const StorageResult = Schema.Struct({
+  path: Schema.String,
+  total: Schema.Number,
+  entries: Schema.NullOr(Schema.Array(Schema.Struct({ name: Schema.String, size: Schema.Number }))),
+  unreadable: Schema.Number,
+  partial: Schema.Boolean,
+  elevated: Schema.Boolean
+})
+
 export const AuditEntry = Schema.Struct({
   id: Schema.Number,
   at: Schema.String,

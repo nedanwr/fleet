@@ -8,6 +8,7 @@ import { AuditPage } from "./pages/audit/AuditPage.ts"
 import { ConnectPage } from "./pages/connect/ConnectPage.ts"
 import { MachinePage } from "./pages/machines/MachinePage.ts"
 import { MachinesPage } from "./pages/MachinesPage.ts"
+import { StoragePage } from "./pages/StoragePage.ts"
 import { PlanePage } from "./pages/plane/PlanePage.ts"
 import { GetPlane, GetPlaneUpdate } from "./queries.ts"
 import { AppRoute } from "./routes.ts"
@@ -20,6 +21,7 @@ export const AppMessage = UiSchema.TaggedEnum({
 
 const nav = [
   ["Machines", AppRoute.Machines(), "M3 4h18v13H3zM12 17v3m-4 0h8"],
+  ["Storage", AppRoute.Storage(), "M3 6a9 3 0 1 0 18 0 9 3 0 1 0-18 0v12a9 3 0 0 0 18 0V6M3 12a9 3 0 0 0 18 0"],
   ["Audit log", AppRoute.Audit(), "M2 12h5l3-8 4 16 3-8h5"],
   ["Plane", AppRoute.Plane(), "M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"]
 ] as const
@@ -80,6 +82,7 @@ export const AppNoDeps = Html.component({
           Machines: (r) => MachinesPage(h, { key: AppRoute.printPath(r) }),
           Machine: (r) => MachinePage(h, { key: AppRoute.printPath(r), props: { id: r.params.id } }),
           Add: (r) => AddMachinePage(h, { key: AppRoute.printPath(r) }),
+          Storage: (r) => StoragePage(h, { key: AppRoute.printPath(r) }),
           Audit: (r) => AuditPage(h, { key: AppRoute.printPath(r) }),
           Connect: (r) => ConnectPage(h, { key: AppRoute.printPath(r) }),
           Plane: (r) => PlanePage(h, { key: AppRoute.printPath(r) }),
