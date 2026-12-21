@@ -120,6 +120,10 @@ type Plane struct {
 	restart     func()
 	self        selfUpdater
 	started     time.Time
+	// samples holds the metrics waiting for keepMetrics to store them.
+	samples     chan sample
+	stopMetrics context.CancelFunc
+	metricsDone chan struct{}
 
 	mu        sync.Mutex
 	sessions  map[string]*session
@@ -183,6 +187,9 @@ func New(cfg Config) *Plane {
 		p.now = time.Now
 	}
 	p.started = p.now()
+	ctx, cancel := context.WithCancel(context.Background())
+	p.samples, p.stopMetrics, p.metricsDone = make(chan sample, 64), cancel, make(chan struct{})
+	go p.keepMetrics(ctx)
 	return p
 }
 
@@ -223,6 +230,8 @@ func (p *Plane) Close() {
 	for _, s := range ss {
 		<-s.done
 	}
+	p.stopMetrics()
+	<-p.metricsDone
 }
 
 // IssueToken creates a single-use join token valid for ttl.

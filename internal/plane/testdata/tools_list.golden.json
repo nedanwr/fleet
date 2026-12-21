@@ -70,6 +70,30 @@
       },
       {
         "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "A node's load over time: CPU, load average, memory, swap, disks and network, sampled every 30 seconds. Returns the latest sample and averages over a window (default 1h, up to 30d; past a day only 5-minute averages are kept). Answered from the plane's store, so it works for offline nodes too. Windows nodes report no load average. For processes, services and logs use fleet_snapshot.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "window": {
+              "type": "string",
+              "description": "How far back: 1h (default), 6h, 24h, 7d or 30d"
+            }
+          },
+          "required": [
+            "node"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_metrics"
+      },
+      {
+        "annotations": {
           "readOnlyHint": false,
           "destructiveHint": true,
           "openWorldHint": true

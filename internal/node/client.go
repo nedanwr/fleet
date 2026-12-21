@@ -52,6 +52,8 @@ type Client struct {
 	// ProfileInterval is how often the profile is recomputed to look for
 	// changes. Defaults to DefaultProfileInterval.
 	ProfileInterval time.Duration
+	// MetricsInterval overrides DefaultMetricsInterval (tests).
+	MetricsInterval time.Duration
 	// Handler answers the plane's calls (the node's tools). Without one,
 	// every call is refused as unsupported.
 	Handler Handler
@@ -87,6 +89,7 @@ func (c *Client) log() *slog.Logger {
 func (c *Client) Run(ctx context.Context) error {
 	b := backoff{min: c.MinBackoff, max: c.MaxBackoff}
 	log := c.log()
+	metricsBusy := make(chan struct{}, 1)
 	for {
 		s, err := c.Dial(ctx)
 		if err != nil {
@@ -109,6 +112,7 @@ func (c *Client) Run(ctx context.Context) error {
 			c.OnConnect(s)
 		}
 		go c.pushProfiles(ctx, s)
+		go c.pushMetrics(ctx, s, metricsBusy)
 
 		select {
 		case <-ctx.Done():

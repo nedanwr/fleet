@@ -298,6 +298,66 @@ func TestAgentOffline(t *testing.T) {
 	h.mustTool("fleet_machines", map[string]any{}, "offline")
 }
 
+// A node sends metrics, which fleet_metrics and the admin API read back;
+// a node that sends none (older than beta.6) is reported as such, also once
+// the plane pruned its samples at start.
+func TestAgentMetrics(t *testing.T) {
+	h := newHarness(t)
+	_, old := h.pair()
+	if err := h.st.PutMetrics(context.Background(), old.NodeID, time.Now().Add(-40*24*time.Hour), gateway.Metrics{}); err != nil {
+		t.Fatal(err)
+	}
+	h.stop()
+	h.start()
+	waitFor(t, "the old sample pruned", func() bool {
+		return strings.Contains(h.tool("fleet_metrics", map[string]any{"node": old.NodeID}).text, "has sent no metrics yet")
+	})
+	h.dev.set("ts-2")
+	h.startNodeWith("node-m", func(c *node.Client) { c.MetricsInterval = 20 * time.Millisecond })
+	waitFor(t, "a sample", func() bool {
+		return !strings.Contains(h.tool("fleet_metrics", map[string]any{"node": "node-m"}).text, "no metrics")
+	})
+	h.mustTool("fleet_metrics", map[string]any{"node": "node-m", "window": "7d"}, "node-m, sampled", "memory", "Last 7d, averaged per 2h50m")
+	if r := h.tool("fleet_metrics", map[string]any{"node": "node-m"}); !regexp.MustCompile(`\n  \d\d-\d\d \d\d:\d\d:\d\d `).MatchString(r.text) {
+		t.Fatalf("history times without seconds: %s", r.text)
+	}
+	if r := h.tool("fleet_metrics", map[string]any{"node": "node-m", "window": "40d"}); !r.isError {
+		t.Fatalf("40d window: %+v", r)
+	}
+
+	admin := httptest.NewServer(h.p.AdminHandler())
+	defer admin.Close()
+	get := func(path string, want int) *http.Response {
+		res, err := http.Get(admin.URL + path)
+		if err != nil || res.StatusCode != want {
+			t.Fatalf("GET %s: %v %+v", path, err, res)
+		}
+		return res
+	}
+	res := get("/admin/nodes/node-m/metrics?window=24h&points=10", 200)
+	defer res.Body.Close()
+	var nm plane.NodeMetrics
+	if err := json.NewDecoder(res.Body).Decode(&nm); err != nil || nm.Latest == nil || nm.Latest.MemTotal == 0 ||
+		len(nm.History) == 0 || nm.Step != 8640 {
+		t.Fatalf("admin metrics %+v %v", nm, err)
+	}
+	// Past a day, a point holds whole 5-minute averages: two samples in an
+	// odd one (so not on a 120 s step) come back as one point at its start.
+	bucket := time.Now().Add(-25 * time.Hour).Truncate(10 * time.Minute).Add(5 * time.Minute)
+	for i, cpu := range []float64{0, 100} {
+		h.st.PutMetrics(context.Background(), nm.ID, bucket.Add(time.Duration(60+210*i)*time.Second), gateway.Metrics{CPU: &cpu})
+	}
+	res = get("/admin/nodes/node-m/metrics?window=30h&points=900", 200)
+	defer res.Body.Close()
+	if err := json.NewDecoder(res.Body).Decode(&nm); err != nil || nm.Step != 300 || !nm.History[0].At.Equal(bucket) || *nm.History[0].CPU != 50 {
+		t.Fatalf("history across 5-minute averages %+v %v", nm, err)
+	}
+	for _, q := range []string{"window=soon", "window=-213474d", "points=abc", "points=0"} {
+		get("/admin/nodes/node-m/metrics?"+q, 400).Body.Close()
+	}
+	get("/admin/nodes/nope/metrics", 404).Body.Close()
+}
+
 func TestMCPOverHTTP(t *testing.T) {
 	h := newHarness(t)
 	srv := httptest.NewServer(h.p.Handler())

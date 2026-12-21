@@ -35,6 +35,9 @@ type session struct {
 	ids   *proto.IDs
 
 	pending proto.Pending // calls the plane opened on the node
+	// lastMetrics is when the node's last sample was taken; only the reader
+	// touches it.
+	lastMetrics time.Time
 
 	mu     sync.Mutex
 	why    string // why the session ended, if the plane ended it
@@ -158,6 +161,8 @@ func (s *session) handle(ctx context.Context, f *proto.Frame) {
 		err = s.rotateKey(f.Body)
 	case gateway.MethodSecrets:
 		result, err = s.resolveSecrets(ctx, f.Body)
+	case gateway.MethodMetrics:
+		err = s.putMetrics(f.Body)
 	default:
 		err = proto.Errorf(proto.CodeUnsupported, "unknown method %q", f.Method)
 	}

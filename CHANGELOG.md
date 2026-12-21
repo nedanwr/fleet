@@ -2,6 +2,25 @@
 
 Notable changes in each release. Versions follow [semantic versioning](https://semver.org); before 1.0, minor releases may change commands and behaviour. Release binaries are on the [releases page](https://github.com/nedanwr/fleet/releases).
 
+## v0.1.0-beta.6 (unreleased)
+
+### Upgrading from beta.5
+
+- The plane's database moves to schema version 5 on its first start. An older plane then refuses to start on it ("database schema v5 is newer than this build").
+- Nodes send metrics only once they run this release; update them with `fleet node update --all`. A beta.6 node connected to an older plane sends one sample per connection, which that plane refuses as unsupported, and then stops.
+
+### Added
+
+- Nodes send their load to the plane every 30 seconds: CPU usage, load average, memory, swap, used space per local disk (on Linux, each filesystem on a device under `/dev/`, and ZFS, once), network traffic (of the network adapters, such as Ethernet, Wi-Fi or a virtual machine's network card; not loopback, bridges or tunnels such as Tailscale, so traffic isn't counted twice) and uptime. Windows nodes have no load average. The plane keeps the samples for a day, then 5-minute averages for 30 days, and deletes them with the node. `fleet_metrics` shows a node's latest sample and its history over a window (1 hour unless asked, up to 30 days), also for a node that is offline. The admin API serves the same at `GET /admin/nodes/{id}/metrics?window=24h&points=60`, for the dashboard to come.
+
+### Known limits
+
+- Windows machines with more than 64 logical processors report CPU usage for one processor group only.
+- Windows volumes mounted only in a folder, without a drive letter, are not listed among the disks.
+- Windows disk figures are what the node's user may use: on a volume with a disk quota, the quota is shown as the disk.
+- In a container, the overlay root filesystem is not listed among the disks.
+- A node reports at most its 64 largest disks, fewer if their paths are very long.
+
 ## v0.1.0-beta.5 (2026-12-21)
 
 ### Upgrading from beta.4

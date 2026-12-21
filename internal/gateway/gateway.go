@@ -154,6 +154,34 @@ type Profile struct {
 	Services        []string          `json:"services,omitempty"` // running system services
 }
 
+// MethodMetrics is how a node sends a Metrics sample, every 30 seconds. A
+// plane that answers it with proto.CodeUnsupported (older than
+// v0.1.0-beta.6) gets no more samples on that session.
+const MethodMetrics = "node.metrics"
+
+// Metrics is one sample of a node's load. Byte counts are bytes; CPU and the
+// network rates cover the time since the previous sample.
+type Metrics struct {
+	CPU       *float64  `json:"cpu,omitempty"`  // percent busy
+	Load      []float64 `json:"load,omitempty"` // 1, 5 and 15 min; not on Windows
+	MemTotal  uint64    `json:"mem_total"`
+	MemUsed   uint64    `json:"mem_used"`
+	MemAvail  uint64    `json:"mem_available"`
+	SwapTotal uint64    `json:"swap_total"`
+	SwapUsed  uint64    `json:"swap_used"`
+	Disks     []Disk    `json:"disks,omitempty"`
+	NetIn     float64   `json:"net_in"`  // bytes per second
+	NetOut    float64   `json:"net_out"` // bytes per second
+	Uptime    int64     `json:"uptime"`  // seconds
+}
+
+// Disk is one local filesystem.
+type Disk struct {
+	Path  string `json:"path"`
+	Total uint64 `json:"total"`
+	Used  uint64 `json:"used"`
+}
+
 // Domain-separation prefixes so a signature made for one purpose can never be
 // accepted for another.
 const (

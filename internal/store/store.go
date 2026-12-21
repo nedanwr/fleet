@@ -1,7 +1,7 @@
 // Package store is the plane's SQLite database: join tokens, nodes, their
 // keys, profiles and notes, stored command output, the audit log, MCP
-// tokens and the encrypted secrets vault. It uses a pure-Go SQLite driver so the plane stays a
-// static binary.
+// tokens, the encrypted secrets vault and node metrics. It uses a pure-Go
+// SQLite driver so the plane stays a static binary.
 package store
 
 import (
@@ -116,6 +116,26 @@ var migrations = []string{
 		name         TEXT NOT NULL,
 		allowed_at   INTEGER NOT NULL
 	);`,
+	// One row per sample, or per 5-minute average past a day, which is
+	// stamped with its step's start and has last_at, its last sample's time.
+	// n is how many samples a row stands for, cpu_n and load1_n how many of
+	// them had that value. data is the last sample as JSON, for the latest.
+	`CREATE TABLE metrics (
+		node_id   TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+		at        INTEGER NOT NULL,
+		last_at   INTEGER,
+		n         INTEGER NOT NULL DEFAULT 1,
+		cpu       REAL,
+		cpu_n     INTEGER NOT NULL,
+		load1     REAL,
+		load1_n   INTEGER NOT NULL,
+		mem_used  INTEGER NOT NULL,
+		swap_used INTEGER NOT NULL,
+		net_in    REAL NOT NULL,
+		net_out   REAL NOT NULL,
+		data      TEXT NOT NULL
+	);
+	CREATE INDEX metrics_node ON metrics (node_id, at);`,
 }
 
 // Open opens or creates the database at path and applies migrations.
@@ -289,7 +309,7 @@ func (s *Store) Nodes(ctx context.Context) ([]Node, error) {
 	return out, rows.Err()
 }
 
-// DeleteNode removes a node, its key and profile.
+// DeleteNode removes a node, its key, profile and metrics.
 func (s *Store) DeleteNode(ctx context.Context, id string) error {
 	return s.execOne(ctx, `DELETE FROM nodes WHERE id = ?`, id)
 }

@@ -87,6 +87,7 @@ func (p *Plane) MCP() *mcp.Server {
 		{tools.Machines, schema(machinesArgs{}), descMachines, ro, p.toolMachines},
 		{tools.Context, schema(nodeArg{}), descContext, ro, p.toolContext},
 		{tools.Snapshot, schema(snapshotArgs{}), descSnapshot, ro, p.toolSnapshot},
+		{tools.Metrics, schema(metricsArgs{}), descMetrics, ro, p.toolMetrics},
 		{tools.Exec, schema(execArgs{}), descExec, mutating, p.toolExec},
 		{tools.ExecMany, schema(execManyArgs{}), descExecMany, mutating, p.toolExecMany},
 		{tools.Job, schema(jobArgs{}), descJob, mutating, p.toolJob},

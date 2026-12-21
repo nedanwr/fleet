@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/keys"
 )
 
@@ -203,5 +204,59 @@ func TestNotesTagsOutputsAudit(t *testing.T) {
 	}
 	if _, err := s.MCPTokenByHash(ctx, []byte("h"), now); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted token: %v", err)
+	}
+}
+
+// Past a day, samples become one average per 5-minute step, once, that
+// keeps its start, weight and last sample's time; past 30 days they go.
+// Deleting the node deletes its metrics.
+func TestMetricsRollup(t *testing.T) {
+	ctx := context.Background()
+	s, _ := open(t)
+	now := time.Unix(1_800_000_000, 0) // on a 5-minute step
+	s.AddToken(ctx, []byte("t"), now, now.Add(time.Minute))
+	if err := s.PairNode(ctx, []byte("t"), newNode("a", "ts-a"), now); err != nil {
+		t.Fatal(err)
+	}
+	put := func(at time.Time, cpu float64, mem uint64) {
+		t.Helper()
+		if err := s.PutMetrics(ctx, "a", at, gateway.Metrics{CPU: &cpu, MemUsed: mem}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	day := now.Add(-MetricsFull)
+	put(day.Add(-3*time.Hour), 0, 5e18) // sums past int64
+	put(day.Add(-3*time.Hour+time.Minute), 0, 5e18)
+	put(day.Add(-34*time.Minute), 0, 0)
+	put(day.Add(-31*time.Minute), 0, 0) // same step: averaged with the one before
+	for _, m := range []time.Duration{29, 28, 27} {
+		put(day.Add(-m*time.Minute), 90, 120)
+	}
+	s.PutMetrics(ctx, "a", day.Add(-26*time.Minute), gateway.Metrics{MemUsed: 120}) // no CPU
+	put(day.Add(time.Second), 50, 500)                                              // within the day: kept
+	put(now.Add(-MetricsHistory-time.Hour), 1, 1)                                   // too old: deleted
+	put(now.Add(-MetricsHistory+2*time.Minute), 1, 1)                               // step started 30 days ago: kept
+	for range 2 {
+		if err := s.RollupMetrics(ctx, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := s.MetricsHistory(ctx, "a", day.Add(-4*time.Hour), time.Hour)
+	if err != nil || len(h) != 3 || h[0].MemUsed != 5e18 || *h[1].CPU != 54 || h[1].MemUsed != 80 || *h[2].CPU != 50 || h[2].MemUsed != 500 {
+		t.Fatalf("history %+v %v", h, err)
+	}
+	var rows int
+	s.db.QueryRow(`SELECT COUNT(*) FROM metrics`).Scan(&rows)
+	if err := s.RollupMetrics(ctx, now.Add(5*time.Minute)); err != nil || rows != 5 {
+		t.Fatalf("%d rows, %v", rows, err)
+	}
+	if m, at, err := s.LatestMetrics(ctx, "a"); err != nil || !at.Equal(day.Add(time.Second)) || m.MemUsed != 500 {
+		t.Fatalf("latest %+v at %v, %v", m, at, err)
+	}
+	if err := s.DeleteNode(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.LatestMetrics(ctx, "a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("metrics after delete: %v", err)
 	}
 }

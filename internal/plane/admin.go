@@ -139,6 +139,28 @@ func (p *Plane) AdminHandler() http.Handler {
 		nodes, err := p.Nodes(r.Context())
 		respond(w, nodes, err)
 	})
+	mux.HandleFunc("GET /admin/nodes/{id}/metrics", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		win, err := parseWindow(q.Get("window"))
+		if err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		points := metricsPoints
+		if q.Has("points") {
+			if points, err = strconv.Atoi(q.Get("points")); err != nil || points < 1 || points > 1000 {
+				httpError(w, http.StatusBadRequest, "points: give a number from 1 to 1000")
+				return
+			}
+		}
+		t, err := p.resolve(r.Context(), r.PathValue("id"))
+		if err != nil {
+			httpError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		nm, err := p.metrics(r.Context(), t, win, points)
+		respond(w, nm, err)
+	})
 	mux.HandleFunc("PUT /admin/nodes/{id}/note", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Note string `json:"note"`
