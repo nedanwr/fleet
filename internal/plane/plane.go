@@ -90,6 +90,13 @@ type Config struct {
 	// Restart, if set, restarts the plane process on Executable. Serve
 	// sets it.
 	Restart func()
+	// HTTPS is whether the plane wants and serves HTTPS on the tailnet.
+	HTTPS HTTPSStatus
+	// SwitchHTTPS, if set, stores whether to serve HTTPS from the next
+	// start, or returns why it cannot be switched on. Serve sets it.
+	SwitchHTTPS func(ctx context.Context, on bool) (refusal string, err error)
+	// LocalURL is the dashboard on localhost, for messages.
+	LocalURL string
 }
 
 // Plane serves the node gateway.
@@ -119,6 +126,8 @@ type Plane struct {
 	local       localNode
 	exe         string
 	restart     func()
+	switchHTTPS func(context.Context, bool) (string, error)
+	localURL    string
 	self        selfUpdater
 	started     time.Time
 	// samples holds the metrics waiting for keepMetrics to store them.
@@ -135,6 +144,7 @@ type Plane struct {
 	// refused holds the tailnet devices refused the dashboard, by Tailscale
 	// ID, for AllowDashboard.
 	refused map[string]Peer
+	https   HTTPSStatus
 	// onMachine says, by node ID, whether a node's last connection came from
 	// an address of the plane's own machine. It is unset until the node first
 	// connects after the plane starts.
@@ -160,6 +170,9 @@ func New(cfg Config) *Plane {
 		devices:     cfg.Devices,
 		exe:         cfg.Executable,
 		restart:     cfg.Restart,
+		switchHTTPS: cfg.SwitchHTTPS,
+		localURL:    cfg.LocalURL,
+		https:       cfg.HTTPS,
 		sessions:    make(map[string]*session),
 		revoking:    make(map[string]*revocation),
 		onMachine:   make(map[string]bool),

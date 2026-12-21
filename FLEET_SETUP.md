@@ -67,7 +67,7 @@ codex mcp add fleet -- fleet plane mcp      # Codex
 
 Cursor: add `{"mcpServers": {"fleet": {"command": "fleet", "args": ["plane", "mcp"]}}}` to `~/.cursor/mcp.json`.
 
-If you run on a *different* machine on the tailnet, use the HTTP endpoint instead: the plane must be started with `--https`, and you need a token (`fleet plane mcp-token create <name>`, or the dashboard's **Connect agent** page, which also shows the exact snippet per agent):
+If you run on a *different* machine on the tailnet, use the HTTP endpoint instead: the plane must serve HTTPS (the dashboard's **Plane** page switches it, or start it with `--https`), and you need a token (`fleet plane mcp-token create <name>`, or the dashboard's **Connect agent** page, which also shows the exact snippet per agent):
 
 ```sh
 claude mcp add --transport http --scope user fleet https://fleet.<tailnet>.ts.net/mcp --header "Authorization: Bearer <token>"

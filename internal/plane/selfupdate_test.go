@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"tailscale.com/ipn/ipnstate"
 
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/release"
@@ -200,6 +204,78 @@ func TestUpdatePlaneFromDashboard(t *testing.T) {
 	}
 	if code, _ := post("/admin/plane/restart", ""); code != http.StatusAccepted {
 		t.Errorf("restart: %d", code)
+	}
+}
+
+func TestSwitchHTTPS(t *testing.T) {
+	// A TLS listener that cannot open is reported, not fatal.
+	tailnet := &ipnstate.Status{CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSEnabled: true}}
+	listen := func(string, string) (net.Listener, error) { return nil, errors.New("no cert") }
+	if ln, why := listenHTTPS(tailnet, listen); ln != nil || !strings.Contains(why, "HTTPS certificates are off") {
+		t.Errorf("certificates off: %v %q", ln, why)
+	}
+	tailnet.CertDomains = []string{"fleet.example.ts.net"}
+	if ln, why := listenHTTPS(tailnet, listen); ln != nil || why != "no cert" {
+		t.Errorf("listener fails: %v %q", ln, why)
+	}
+
+	// Browsers and remote agents get HTTPS while it is served; nodes never.
+	served, _ := newTestPlane(t, Config{URL: "http://fleet.example.ts.net", HTTPS: HTTPSStatus{Enabled: true, Serving: true},
+		Restart: func() {}, SwitchHTTPS: func(context.Context, bool) (string, error) { return "", nil }})
+	rec := httptest.NewRecorder()
+	served.AdminHandler().ServeHTTP(rec, httptest.NewRequest("POST", "/admin/tokens", nil))
+	if info := served.Info(); info.URL != "https://fleet.example.ts.net" || info.MCPURL != info.URL+MCPPath ||
+		!strings.Contains(rec.Body.String(), "--plane http://fleet.example.ts.net ") {
+		t.Errorf("addresses: %+v %s", info, rec.Body)
+	}
+	// During an update the switch is saved, and says so.
+	served.self.installing = true
+	rec = httptest.NewRecorder()
+	served.AdminHandler().ServeHTTP(rec, httptest.NewRequest("PUT", "/admin/plane/https", strings.NewReader(`{"enabled":false}`)))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "Saved: HTTPS goes off at the plane's next restart") {
+		t.Errorf("switch during an update: %d %s", rec.Code, rec.Body)
+	}
+	served.self.installing = false
+
+	var restarted atomic.Int32
+	p, st := newTestPlane(t, Config{HTTPS: HTTPSStatus{Enabled: true, Error: "no cert"}, Restart: func() { restarted.Add(1) },
+		SwitchHTTPS: func(_ context.Context, on bool) (string, error) {
+			if on {
+				return httpsUnavailable(&ipnstate.Status{}), nil
+			}
+			return "", nil
+		}})
+	api := httptest.NewServer(p.UIHandler(nil))
+	defer api.Close()
+	do := func(method, path, body string) (int, string) {
+		req, _ := http.NewRequest(method, api.URL+path, strings.NewReader(body))
+		req.Header.Set(UIHeader, "1")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+	if _, body := do("GET", "/admin/plane", ""); !strings.Contains(body, `"https":{"enabled":true,"serving":false,"error":"no cert"}`) {
+		t.Errorf("plane: %s", body)
+	}
+	if code, body := do("PUT", "/admin/plane/https", `{"enabled":true}`); code != http.StatusConflict || !strings.Contains(body, "MagicDNS is off") || restarted.Load() != 0 {
+		t.Errorf("switch on: %d %s", code, body)
+	}
+	if code, body := do("PUT", "/admin/plane/https", `{"enabled":false}`); code != http.StatusOK || !strings.Contains(body, `"restarting":true`) {
+		t.Errorf("switch off: %d %s", code, body)
+	}
+	if _, body := do("GET", "/admin/plane", ""); !strings.Contains(body, `"https":{"enabled":false,"serving":false,"error":""}`) {
+		t.Errorf("plane: %s", body)
+	}
+	for deadline := time.Now().Add(5 * time.Second); restarted.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	e, _ := st.Audit(context.Background(), store.AuditQuery{})
+	if restarted.Load() != 1 || len(e) != 2 || e[0].Command != "https off" || e[0].Via != "dashboard" || e[1].Error == "" {
+		t.Errorf("restarted %d times, audit %+v", restarted.Load(), e)
 	}
 }
 

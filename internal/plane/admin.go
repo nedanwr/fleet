@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -108,6 +109,123 @@ func (p *Plane) AdminHandler() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusAccepted, map[string]bool{"restarting": true})
+	})
+	mux.HandleFunc("PUT /admin/plane/https", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if tailnetSession(w, r) || !decodeBody(w, r, 1024, &req) {
+			return
+		}
+		if req.Enabled == nil {
+			httpError(w, http.StatusBadRequest, "enabled is required")
+			return
+		}
+		on := *req.Enabled
+		if p.switchHTTPS == nil || p.restart == nil {
+			httpError(w, http.StatusNotImplemented, "this plane cannot switch HTTPS")
+			return
+		}
+		p.mu.Lock()
+		cur := p.https
+		p.mu.Unlock()
+		if cur.Enabled == on && cur.Serving == on {
+			writeJSON(w, http.StatusOK, map[string]bool{"restarting": false})
+			return
+		}
+		start, word := p.now(), "off"
+		if on {
+			word = "on"
+		}
+		refusal, err := p.switchHTTPS(r.Context(), on)
+		if refusal != "" {
+			err = errors.New(refusal)
+		} else if err == nil {
+			p.mu.Lock()
+			p.https.Enabled = on
+			p.mu.Unlock()
+			// Refused only while an update installs, which may yet fail.
+			if p.RestartPlane() != nil {
+				err = proto.Errorf(proto.CodeUnavailable, "Saved: HTTPS goes %s at the plane's next restart. "+
+					"The plane is installing an update, so it cannot restart now.", word)
+			}
+		}
+		p.auditPlane(r.Context(), "plane.https", "https "+word, start, err)
+		switch {
+		case refusal != "":
+			httpError(w, http.StatusConflict, refusal)
+		case err != nil:
+			httpError(w, protoStatus(err), protoMessage(err))
+		default:
+			writeJSON(w, http.StatusOK, map[string]bool{"restarting": true})
+		}
+	})
+	mux.HandleFunc("GET /admin/dashboard/devices", func(w http.ResponseWriter, r *http.Request) {
+		list, err := p.store.DashboardDevices(r.Context())
+		respond(w, list, err)
+	})
+	// Devices refused the dashboard that may be allowed: not nodes, nor the
+	// plane's own machine, nor one allowed as it is now (since refused).
+	mux.HandleFunc("GET /admin/dashboard/pending", func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		peers := slices.Collect(maps.Values(p.refused))
+		p.mu.Unlock()
+		type pending struct {
+			TailscaleID string `json:"tailscale_id"`
+			Login       string `json:"login"`
+			Name        string `json:"name"`
+		}
+		out := []pending{}
+		for _, peer := range peers {
+			login, node, err := p.store.DashboardAccess(r.Context(), peer.NodeID)
+			if err != nil {
+				httpError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			// One allowed under an earlier user or tags is listed in both,
+			// with its login then and now; allowing replaces the grant.
+			if !node && login != peer.Login && !ownAddress(peer.Addrs) {
+				out = append(out, pending{peer.NodeID, peer.Login, peer.Name})
+			}
+		}
+		slices.SortFunc(out, func(a, b pending) int { return strings.Compare(a.Name, b.Name) })
+		writeJSON(w, http.StatusOK, out)
+	})
+	mux.HandleFunc("POST /admin/dashboard/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if tailnetSession(w, r) {
+			return
+		}
+		// The dashboard sends the login it showed; the CLI sends nothing.
+		var req struct {
+			Login string `json:"login"`
+		}
+		if r.ContentLength != 0 && !decodeBody(w, r, 1024, &req) {
+			return
+		}
+		start, id := p.now(), r.PathValue("id")
+		d, err := p.AllowDashboard(r.Context(), id, req.Login)
+		cmd := "dashboard allow " + id
+		if d.Name != "" {
+			cmd += " (" + d.Name + ")"
+		}
+		p.auditPlane(r.Context(), "plane.dashboard", cmd, start, err)
+		if errors.Is(err, errSignInChanged) {
+			httpError(w, http.StatusConflict, err.Error())
+			return
+		} else if err != nil {
+			httpError(w, protoStatus(err), protoMessage(err))
+			return
+		}
+		writeJSON(w, http.StatusOK, d)
+	})
+	mux.HandleFunc("DELETE /admin/dashboard/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if tailnetSession(w, r) {
+			return
+		}
+		start, id := p.now(), r.PathValue("id")
+		err := p.store.DisallowDashboard(r.Context(), id)
+		p.auditPlane(r.Context(), "plane.dashboard", "dashboard revoke "+id, start, err)
+		deleted(w, err, "no such device")
 	})
 	mux.HandleFunc("GET /admin/devices", func(w http.ResponseWriter, r *http.Request) {
 		list, err := p.Devices(r.Context())
@@ -318,9 +436,9 @@ func (p *Plane) AdminHandler() http.Handler {
 	})
 }
 
-// SocketHandler is AdminHandler plus the calls served on the admin socket
-// only, which just the plane's own user can open: which tailnet devices may
-// open the dashboard, and the CLI's report of its plane update.
+// SocketHandler is AdminHandler plus the call served on the admin socket
+// only, which just the plane's own user can open: the CLI's report of its
+// plane update.
 func (p *Plane) SocketHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", p.AdminHandler())
@@ -345,22 +463,30 @@ func (p *Plane) SocketHandler() http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("GET /admin/dashboard/devices", func(w http.ResponseWriter, r *http.Request) {
-		list, err := p.store.DashboardDevices(r.Context())
-		respond(w, list, err)
-	})
-	mux.HandleFunc("POST /admin/dashboard/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
-		d, err := p.AllowDashboard(r.Context(), r.PathValue("id"))
-		if err != nil {
-			httpError(w, protoStatus(err), protoMessage(err))
-			return
-		}
-		writeJSON(w, http.StatusOK, d)
-	})
-	mux.HandleFunc("DELETE /admin/dashboard/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
-		deleted(w, p.store.DisallowDashboard(r.Context(), r.PathValue("id")), "no such device")
-	})
 	return mux
+}
+
+// tailnetSession refuses r if it came through a tailnet device's dashboard:
+// such a device may look, but not admit others or switch HTTPS off under
+// itself.
+func tailnetSession(w http.ResponseWriter, r *http.Request) bool {
+	if !strings.HasPrefix(viaOf(r.Context()), "dashboard:") {
+		return false
+	}
+	httpError(w, http.StatusForbidden, "only the dashboard on the plane's machine, or the CLI there, may do this")
+	return true
+}
+
+// auditPlane records an admin action on the plane itself, begun at start.
+func (p *Plane) auditPlane(ctx context.Context, tool, command string, start time.Time, err error) {
+	e := store.AuditEntry{At: start, Via: viaOf(ctx), Tool: tool, Hostname: "plane", Command: command,
+		Duration: p.now().Sub(start).Milliseconds()}
+	if err != nil {
+		e.Error = protoMessage(err)
+	}
+	if aerr := p.store.AddAudit(context.WithoutCancel(ctx), e); aerr != nil {
+		p.log.Warn("writing audit log", "err", aerr)
+	}
 }
 
 // decodeBody decodes a JSON body of at most limit bytes into v, answering
@@ -484,11 +610,7 @@ func (p *Plane) IssueMCPToken(ctx context.Context, name string) (MCPTokenRespons
 		return MCPTokenResponse{}, err
 	}
 	p.log.Info("mcp token issued", "id", id, "name", name)
-	res := MCPTokenResponse{ID: id, Name: name, Token: token}
-	if p.url != "" {
-		res.URL = p.url + MCPPath
-	}
-	return res, nil
+	return MCPTokenResponse{ID: id, Name: name, Token: token, URL: p.Info().MCPURL}, nil
 }
 
 // tokenAuth admits requests bearing a valid MCP token and records which one

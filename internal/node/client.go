@@ -11,6 +11,10 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -205,6 +209,22 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 		}
 	}
 	ws, _, err := websocket.Dial(hctx, cfg.PlaneURL+gateway.ConnectPath, &websocket.DialOptions{HTTPClient: c.HTTPClient})
+	if plain := tailnetHTTP(cfg.PlaneURL); err != nil && plain != "" && ctx.Err() == nil {
+		// Paired while the plane served HTTPS, which may since be off. A
+		// fresh timeout, so a dropped HTTPS dial leaves this one its time.
+		var fcancel context.CancelFunc
+		hctx, fcancel = context.WithTimeout(ctx, gateway.HandshakeTimeout)
+		defer fcancel()
+		// Never redirected off the tailnet.
+		hc := *cmp.Or(c.HTTPClient, http.DefaultClient)
+		hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		var ferr error
+		if ws, _, ferr = websocket.Dial(hctx, plain+gateway.ConnectPath, &websocket.DialOptions{HTTPClient: &hc}); ferr != nil {
+			err = errors.Join(err, ferr)
+		} else {
+			err = nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -234,6 +254,31 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 	s.ids.Next()
 	go s.readLoop(ping)
 	return s, nil
+}
+
+// Tailscale's address ranges.
+var tailnetPrefixes = []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")}
+
+// tailnetHTTP is planeURL over HTTP on the default port if it is HTTPS to a
+// tailnet name (MagicDNS, *.ts.net) or address, whose traffic the tailnet
+// encrypts, and "" otherwise. Every plane serves nodes over HTTP.
+func tailnetHTTP(planeURL string) string {
+	u, err := url.Parse(planeURL)
+	if err != nil || u.Scheme != "https" {
+		return ""
+	}
+	host := u.Hostname()
+	if a, err := netip.ParseAddr(host); err == nil {
+		if !slices.ContainsFunc(tailnetPrefixes, func(p netip.Prefix) bool { return p.Contains(a) }) {
+			return ""
+		}
+		if a.Is6() {
+			host = "[" + host + "]"
+		}
+	} else if !strings.HasSuffix(strings.TrimSuffix(strings.ToLower(host), "."), ".ts.net") {
+		return ""
+	}
+	return "http://" + host
 }
 
 // handshake runs the node side of the exchange described in package gateway.

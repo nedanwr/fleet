@@ -38,6 +38,27 @@ func TestNormalizeURL(t *testing.T) {
 	}
 }
 
+// TestTailnetHTTP checks which saved HTTPS addresses a node falls back from
+// to HTTP: only tailnet ones, whose traffic the tailnet encrypts.
+func TestTailnetHTTP(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://fleet.tail1234.ts.net":     "http://fleet.tail1234.ts.net",
+		"https://Fleet.tail1234.TS.NET:443": "http://Fleet.tail1234.TS.NET",
+		"https://fleet.tail1234.ts.net.":    "http://fleet.tail1234.ts.net.",
+		"https://100.101.102.103:8443":      "http://100.101.102.103",
+		"https://[fd7a:115c:a1e0::1]":       "http://[fd7a:115c:a1e0::1]",
+		"http://fleet.tail1234.ts.net":      "",
+		"https://fleet":                     "",
+		"https://fleet.example.com":         "",
+		"https://192.168.1.5":               "",
+		"https://[2001:db8::1]":             "",
+	} {
+		if got := tailnetHTTP(in); got != want {
+			t.Errorf("tailnetHTTP(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestBackoff(t *testing.T) {
 	b := backoff{min: 100 * time.Millisecond, max: time.Second}
 	for i := range 10 {

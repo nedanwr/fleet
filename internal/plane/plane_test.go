@@ -196,6 +196,18 @@ func TestPairSurviveRestartRevoke(t *testing.T) {
 	var connects atomic.Int32
 	c := h.client(st)
 	c.OnConnect = func(*node.Session) { connects.Add(1) }
+	// The plane's tailnet name, with HTTPS switched off. h.start keeps the
+	// address but rewrites the field.
+	planeAddr := h.addr
+	c.HTTPClient = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch addr {
+		case "fleet.example.ts.net:443":
+			return nil, errors.New("connection refused")
+		case "fleet.example.ts.net:80":
+			addr = planeAddr
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}}}
 	runDone := make(chan error, 1)
 	go func() { runDone <- c.Run(ctx) }()
 
@@ -205,6 +217,12 @@ func TestPairSurviveRestartRevoke(t *testing.T) {
 		return len(ns) == 1 && ns[0].Online && len(ns[0].Profile) > 0 && !ns[0].LastSeen.IsZero()
 	})
 
+	// Paired by a beta.5 plane that served HTTPS: once HTTPS is off, the
+	// node falls back to HTTP on the same name.
+	cfg.PlaneURL = "https://fleet.example.ts.net:443"
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
 	// Plane restart: same key and database, fresh process state.
 	h.stop()
 	h.start()

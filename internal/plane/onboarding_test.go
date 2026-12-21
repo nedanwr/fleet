@@ -484,8 +484,22 @@ func TestTailnetDashboard(t *testing.T) {
 	if code, body := do("GET", srv.URL+"/admin/nodes", host, "", ""); code != 403 || strings.Contains(body, "plain") {
 		t.Fatalf("unapproved admin API: %d %s", code, body)
 	}
-	if code, body := do("POST", socket.URL+"/admin/dashboard/devices/ts-laptop", "", "", ""); code != 200 || !strings.Contains(body, "owner@example.com") {
+	// The dashboard on localhost lists it as waiting and allows it.
+	if code, body := do("GET", local.URL+"/admin/dashboard/pending", "", "", ""); code != 200 || !strings.Contains(body, `"tailscale_id":"ts-laptop"`) {
+		t.Fatalf("pending: %d %s", code, body)
+	}
+	// Not if it signed in as someone else since the owner looked.
+	if code, body := do("POST", local.URL+"/admin/dashboard/devices/ts-laptop", "", "", `{"login":"tag:server"}`); code != 409 || !strings.Contains(body, "now signs in as owner@example.com") {
+		t.Fatalf("allow under a stale login: %d %s", code, body)
+	}
+	if _, body := do("GET", local.URL+"/admin/dashboard/devices", "", "", ""); strings.Contains(body, "ts-laptop") {
+		t.Fatalf("stale allow granted: %s", body)
+	}
+	if code, body := do("POST", local.URL+"/admin/dashboard/devices/ts-laptop", "", "", `{"login":"owner@example.com"}`); code != 200 || !strings.Contains(body, "owner@example.com") {
 		t.Fatalf("allow: %d %s", code, body)
+	}
+	if a, _ := h.st.Audit(context.Background(), store.AuditQuery{}); len(a) == 0 || a[0].Via != "dashboard" || a[0].Command != "dashboard allow ts-laptop (dev-ts-laptop)" {
+		t.Fatalf("allow audit: %+v", a)
 	}
 	for _, c := range []struct {
 		method, url, host, origin string
@@ -501,12 +515,14 @@ func TestTailnetDashboard(t *testing.T) {
 		{"GET", srv.URL + "/dl/fleet-node/%2e%2e/amd64", host, "", 404},
 		{"GET", srv.URL + "/dl/fleet-node", host, "", 404},
 		{"POST", srv.URL + "/mcp", host, "", 401},
-		// Socket only: neither dashboard can manage devices or forge the
-		// CLI's audit entries.
-		{"GET", srv.URL + "/admin/dashboard/devices", host, "", 404},
+		// A tailnet device may look, but not admit or remove devices, switch
+		// HTTPS, or forge the CLI's audit entries.
+		{"GET", srv.URL + "/admin/dashboard/devices", host, "", 200},
+		{"GET", srv.URL + "/admin/dashboard/pending", host, "", 200},
+		{"POST", srv.URL + "/admin/dashboard/devices/ts-other", host, "https://" + host, 403},
+		{"DELETE", srv.URL + "/admin/dashboard/devices/ts-laptop", host, "https://" + host, 403},
+		{"PUT", srv.URL + "/admin/plane/https", host, "https://" + host, 403},
 		{"POST", srv.URL + "/admin/plane/update/audit", host, "https://" + host, 404},
-		{"GET", local.URL + "/admin/dashboard/devices", "", "", 404},
-		{"POST", local.URL + "/admin/dashboard/devices/ts-other", "", "", 404},
 		{"POST", local.URL + "/admin/plane/update/audit", "", "", 404},
 		{"GET", socket.URL + "/admin/dashboard/devices", "", "", 200},
 	} {
@@ -534,6 +550,17 @@ func TestTailnetDashboard(t *testing.T) {
 	if code, _ := do("GET", srv.URL+"/", host, "", ""); code != 403 {
 		t.Fatalf("retagged device: %d", code)
 	}
+	// Its old grant stays listed, to revoke; it waits under its new tags.
+	_, devices := do("GET", local.URL+"/admin/dashboard/devices", "", "", "")
+	_, pending := do("GET", local.URL+"/admin/dashboard/pending", "", "", "")
+	if !strings.Contains(devices, `"login":"owner@example.com"`) || !strings.Contains(pending, `"tailscale_id":"ts-laptop","login":"tag:server"`) {
+		t.Fatalf("retagged device: devices %s, pending %s", devices, pending)
+	}
+	// Allowed as it is now (by a racing allow, say): no longer waiting.
+	h.st.AllowDashboard(context.Background(), store.DashboardDevice{TailscaleID: "ts-laptop", Login: "tag:server"})
+	if _, pending := do("GET", local.URL+"/admin/dashboard/pending", "", "", ""); strings.Contains(pending, "ts-laptop") {
+		t.Fatalf("allowed device still pending: %s", pending)
+	}
 	h.dev.login.Store("")
 	// Pairing ends it for good: revoking the node does not restore it.
 	h.startNode("laptop")
@@ -548,6 +575,31 @@ func TestTailnetDashboard(t *testing.T) {
 	}
 	if code, body := do("GET", srv.URL+"/", host, "", ""); code != 403 || !strings.Contains(body, "dashboard allow ts-laptop") {
 		t.Fatalf("revoked node: %d %s", code, body)
+	}
+
+	// The plane's own machine never gets in, even if allowed before: virtual
+	// machines and containers there reach the plane as that device.
+	var own netip.Addr
+	ifs, err := net.InterfaceAddrs()
+	for _, ia := range ifs {
+		if n, ok := ia.(*net.IPNet); ok && !own.IsValid() {
+			own, _ = netip.AddrFromSlice(n.IP)
+		}
+	}
+	if err != nil || !own.IsValid() {
+		t.Fatalf("this machine's addresses: %v %v", ifs, err)
+	}
+	h.dev.set("ts-host")
+	h.dev.addrs.Store([]netip.Addr{own})
+	h.st.AllowDashboard(context.Background(), store.DashboardDevice{TailscaleID: "ts-host", Login: "owner@example.com"})
+	if code, body := do("GET", srv.URL+"/", host, "", ""); code != 403 || !strings.Contains(body, "plane's own machine") {
+		t.Fatalf("own machine: %d %s", code, body)
+	}
+	if _, body := do("GET", local.URL+"/admin/dashboard/pending", "", "", ""); strings.Contains(body, "ts-host") || !strings.Contains(body, "ts-phone") {
+		t.Fatalf("pending: %s", body)
+	}
+	if code, body := do("POST", socket.URL+"/admin/dashboard/devices/ts-host", "", "", ""); code != 403 || !strings.Contains(body, "plane's own machine") {
+		t.Fatalf("allow own machine: %d %s", code, body)
 	}
 }
 
