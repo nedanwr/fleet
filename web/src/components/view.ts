@@ -1,5 +1,6 @@
 import type { Html } from "@effect/ui/html"
-import { Cause } from "effect"
+import { Cause, Option } from "effect"
+import { AsyncResult } from "effect/reactivity"
 import type { NodeStatus } from "../domain/Fleet.ts"
 
 // Elapsed time since an RFC 3339 timestamp, e.g. "12s", "5m", "3h", "1d 1h", "2d".
@@ -17,15 +18,14 @@ export const ago = (iso: string | undefined, now: number = Date.now()): string =
 export const PlaneHostTag = <M>(h: Html.H<M>) =>
   h.span.class("tag", "plane-tag").attr("title", "Runs the plane").children("plane")
 
-export const statusText = (node: NodeStatus): string =>
-  node.online
-    ? `Online for ${ago(node.since)}`
-    : node.last_seen !== undefined
-    ? `Offline, seen ${ago(node.last_seen)} ago`
-    : "Never connected"
+export const statusText = (node: NodeStatus, stale: boolean): string => {
+  if (node.online) return stale ? "Online at last update" : `Online for ${ago(node.since)}`
+  if (node.last_seen === undefined) return "Never connected"
+  return `${stale ? "Last seen" : "Offline, seen"} ${ago(node.last_seen)} ago`
+}
 
-export const StatusDot = <M>(h: Html.H<M>, online: boolean) =>
-  h.span.class("dot", online ? "online" : "offline").attr("aria-hidden", "true")
+export const StatusDot = <M>(h: Html.H<M>, online: boolean, stale: boolean) =>
+  h.span.class("dot", stale ? "unknown" : online ? "online" : "offline").attr("aria-hidden", "true")
 
 export const Badge = <M>(h: Html.H<M>, tone: "neutral" | "good" | "warn" | "danger") =>
   h.span.class("badge", tone)
@@ -67,6 +67,14 @@ export const MachineTile = <M>(h: Html.H<M>, index: number) => {
   return h.span.class("tile").style({ color }).children(Icon(h, path))
 }
 
-export const Live = <M>(h: Html.H<M>) =>
-  h.span.class("live").children(StatusDot(h, true), "Live",
-    h.time(new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })))
+export const staleData = <A, E>(result: AsyncResult.AsyncResult<A, E>) =>
+  AsyncResult.isFailure(result) ? Option.getOrUndefined(result.previousSuccess) : undefined
+
+export const latest = <A, E>(result: AsyncResult.AsyncResult<A, E>) => staleData(result) ?? result
+
+export const StaleNotice = <M>(h: Html.H<M>, result: AsyncResult.AsyncResult<unknown, unknown>) => {
+  const stale = staleData(result)
+  return stale !== undefined && h.p.class("banner", "warn").attr("role", "status").children(
+    `Plane not answering. Last updated ${ago(new Date(stale.timestamp).toISOString())} ago.`
+  )
+}

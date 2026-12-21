@@ -2,7 +2,7 @@ import { Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { ago, Badge, failureMessage, formatTime, Live } from "../../components/view.ts"
+import { ago, Badge, failureMessage, formatTime, latest, StaleNotice } from "../../components/view.ts"
 import type { AuditEntry } from "../../domain/Fleet.ts"
 import { ListAudit, ListNodes } from "../../queries.ts"
 import { machineUrl } from "../../routes.ts"
@@ -65,11 +65,10 @@ export const AuditPageNoDeps = Html.component({
         h.td.class("mono").attr("data-label", "Took").children(duration(e.duration_ms))
       )
     }
+    const nodes = latest(h.queries.nodes)
     return h.div.class("page").children(
-      h.header.class("page-head").children(
-        h.h1("Audit log"),
-        AsyncResult.isSuccess(h.queries.audit) && Live(h)
-      ),
+      h.header.class("page-head").children(h.h1("Audit log")),
+      StaleNotice(h, h.queries.audit),
       h.div.class("audit-tools").children(
         h.p.class("page-intro").children(
           "Every tool call agents make, with the node, the user it ran as, and whether it was elevated. Secret values never appear here."
@@ -78,15 +77,15 @@ export const AuditPageNoDeps = Html.component({
           h.span.class("muted").children("Machine"),
           h.select.on("change", ({ value }) => AuditPageMessage.PickedNode({ node: value })).children(
             h.option.attr("value", "").selected(model.node === "").children("All machines"),
-            AsyncResult.isSuccess(h.queries.nodes)
-              ? h.queries.nodes.value.map((n) =>
+            AsyncResult.isSuccess(nodes)
+              ? nodes.value.map((n) =>
                 h.option.key(n.id).attr("value", n.id).selected(model.node === n.id).children(n.hostname)
               )
               : []
           )
         )
       ),
-      AsyncResult.match(h.queries.audit, {
+      AsyncResult.match(latest(h.queries.audit), {
         onInitial: () => h.p.class("muted").children("Loading…"),
         onFailure: ({ cause }) => h.p.class("error").attr("role", "alert").children(failureMessage(cause)),
         onSuccess: ({ value: entries }) =>

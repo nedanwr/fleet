@@ -45,6 +45,11 @@ export class GetPlaneUpdate extends Query.Service<GetPlaneUpdate>()("fleet/GetPl
   }))
 }
 
+const pollTimeout = Effect.timeoutOrElse({
+  duration: "10 seconds",
+  orElse: () => Effect.fail(new ApiError({ message: "Plane not answering." }))
+})
+
 // Polled, so machines going on- and offline show without a reload.
 export class ListNodes extends Query.Service<ListNodes>()("fleet/ListNodes", {
   success: Schema.Array(NodeStatus),
@@ -55,7 +60,7 @@ export class ListNodes extends Query.Service<ListNodes>()("fleet/ListNodes", {
 }) {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
-    return () => api.nodes
+    return () => api.nodes.pipe(pollTimeout)
   }))
 }
 
@@ -97,7 +102,7 @@ export class ListAudit extends Query.Service<ListAudit>()("fleet/ListAudit", {
 }) {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
-    return ({ limit, node }) => api.audit(node, limit)
+    return ({ limit, node }) => api.audit(node, limit).pipe(pollTimeout)
   }))
 }
 

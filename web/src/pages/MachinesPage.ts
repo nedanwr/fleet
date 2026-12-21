@@ -2,7 +2,7 @@ import { Command, Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Badge, failureMessage, Icon, Live, MachineTile, PlaneHostTag, platformOf, StatusDot, statusText } from "../components/view.ts"
+import { Badge, failureMessage, Icon, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, platformOf, StatusDot, statusText } from "../components/view.ts"
 import { AuditTag, type NodeStatus, NodesTag, runsAsRoot, updatableNodes } from "../domain/Fleet.ts"
 import { GetPlane, ListNodes } from "../queries.ts"
 import { FleetApi } from "../services/FleetApi.ts"
@@ -88,7 +88,7 @@ export const MachinesPageNoDeps = Html.component({
             MachineTile(h, nodes.indexOf(node)),
             h.a.attr("href", machineUrl(node.id)).class("machine").children(node.hostname),
             h.span.class("status").children(
-              StatusDot(h, node.online), statusText(node),
+              StatusDot(h, node.online, stale), statusText(node, stale),
               node.update_available === true &&
                 Badge(h, "warn").children(
                   node.update_target !== undefined ? `update to ${node.update_target}` : "update available"
@@ -120,7 +120,9 @@ export const MachinesPageNoDeps = Html.component({
         )
       )
     }
-    const nodes = AsyncResult.isSuccess(h.queries.nodes) ? h.queries.nodes.value : []
+    const stale = staleData(h.queries.nodes) !== undefined
+    const result = latest(h.queries.nodes)
+    const nodes = AsyncResult.isSuccess(result) ? result.value : []
     const online = nodes.filter((n) => n.online).length
     const updatable = updatableNodes(nodes, localId)
     const updatingAll = h.isRunning(UpdateAllNodes)
@@ -128,13 +130,14 @@ export const MachinesPageNoDeps = Html.component({
       .children(Icon(h, "M5 12h14M12 5v14"), "Add machine")
     const visible = nodes.filter((n) => model.filter === "All" || n.online === (model.filter === "Online"))
     return h.div.class("page").children(
-      h.header.class("page-head").children(h.h1("Machines"), AsyncResult.isSuccess(h.queries.nodes) && Live(h)),
+      h.header.class("page-head").children(h.h1("Machines")),
+      StaleNotice(h, h.queries.nodes),
       nodes.length > 0 && h.div.class("toolbar").children(
         h.div.class("filters").children(
           Filter.literals.map((filter) => h.button.key(filter).class("tab")
             .attr("aria-pressed", model.filter === filter ? "true" : "false")
             .on("click", MachinesPageMessage.Filtered({ filter })).children(
-              filter, h.span.class("mono").children(String(filter === "All" ? nodes.length : filter === "Online" ? online : nodes.length - online))
+              filter, (!stale || filter === "All") && h.span.class("mono").children(String(filter === "All" ? nodes.length : filter === "Online" ? online : nodes.length - online))
             ))
         ),
         h.div.class("actions").children(
@@ -153,7 +156,7 @@ export const MachinesPageNoDeps = Html.component({
       ),
       model.notice !== null && h.p.class("banner", "good").attr("role", "status").children(model.notice),
       model.error !== null && h.p.class("banner", "danger").attr("role", "alert").children(model.error),
-      AsyncResult.match(h.queries.nodes, {
+      AsyncResult.match(result, {
         onInitial: () => h.p.class("muted").children("Loading machines…"),
         onFailure: ({ cause }) => h.p.class("error").attr("role", "alert").children(failureMessage(cause)),
         onSuccess: ({ value: nodes }) =>

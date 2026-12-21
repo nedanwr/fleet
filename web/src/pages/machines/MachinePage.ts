@@ -3,7 +3,7 @@ import { Html } from "@effect/ui/html"
 import { RadioGroup } from "@effect/ui-kit"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { ago, Badge, failureMessage, formatTime, Live, MachineTile, PlaneHostTag, StatusDot, statusText } from "../../components/view.ts"
+import { ago, Badge, failureMessage, formatTime, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, StatusDot, statusText } from "../../components/view.ts"
 import { AuditTag, type NodeStatus, NodesTag, type Profile, runsAsRoot } from "../../domain/Fleet.ts"
 import { GetPlane, ListAudit, ListNodes } from "../../queries.ts"
 import { AppRoute } from "../../routes.ts"
@@ -390,11 +390,12 @@ export const MachinePageNoDeps = MachinePageDef.make({
         .run(Router.push(AppRoute, AppRoute.Machines()).pipe(Command.asNoop)),
     FailedRevokeNode: ($, { reason }) => $.evolve({ confirmingRevoke: false, error: reason })
   },
-  head: ({ props, queries }) => [Head.title(nodeOf(queries.nodes, props.id)?.hostname ?? "Machine")],
+  head: ({ props, queries }) => [Head.title(nodeOf(latest(queries.nodes), props.id)?.hostname ?? "Machine")],
   view: (h, model) => {
     const isLocal = AsyncResult.isSuccess(h.queries.plane) && h.queries.plane.value.local_node_id === h.props.id
     const planeVersion = AsyncResult.isSuccess(h.queries.plane) ? h.queries.plane.value.version : undefined
-    return AsyncResult.match(h.queries.nodes, {
+    const stale = staleData(h.queries.nodes) !== undefined
+    return AsyncResult.match(latest(h.queries.nodes), {
       onInitial: () => h.p.class("muted").children("Loading…"),
       onFailure: ({ cause }) => h.p.class("error").attr("role", "alert").children(failureMessage(cause)),
       onSuccess: ({ value: nodes }) => {
@@ -402,6 +403,7 @@ export const MachinePageNoDeps = MachinePageDef.make({
         if (node === undefined) {
           return h.div.class("page").children(
             h.h1("Machine not found"),
+            StaleNotice(h, h.queries.nodes),
             h.p("It may have been revoked."),
             h.a.attr("href", AppRoute.print(AppRoute.Machines())).children("All machines")
           )
@@ -413,16 +415,17 @@ export const MachinePageNoDeps = MachinePageDef.make({
               h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("back").children("← All machines"),
               h.h1.class("machine").children(MachineTile(h, nodes.indexOf(node)), node.hostname),
               h.p.class("machine-meta").children(
-                StatusDot(h, node.online), h.span(statusText(node)),
+                StatusDot(h, node.online, stale), h.span(statusText(node, stale)),
                 p.os_version !== undefined && h.span(p.os_version),
                 h.span.class("mono").attr("title", "Node ID").children(node.id)
               )
             ),
-            h.div.class("actions").children(Live(h),
+            h.div.class("actions").children(
               h.button.attr("type", "button").class("button", "danger").on("click", MachinePageMessage.ClickedRevoke())
                 .children("Revoke")
             )
           ),
+          StaleNotice(h, h.queries.nodes),
           runsAsRoot(p) && h.div.class("banner", "danger").attr("role", "alert").children(
             h.strong(`Agent commands run as ${p.run_as ?? "root"}.`),
             " There is no privilege separation on this machine. Reinstall it with a dedicated user unless you really need this."
