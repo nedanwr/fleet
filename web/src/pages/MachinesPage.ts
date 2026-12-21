@@ -2,7 +2,7 @@ import { Command, Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Badge, failureMessage, Icon, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, platformOf, StatusDot, statusText } from "../components/view.ts"
+import { Badge, elevationLabel, failureMessage, Icon, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, platformOf, StatusDot, statusText } from "../components/view.ts"
 import { AuditTag, type NodeStatus, NodesTag, runsAsRoot, updatableNodes } from "../domain/Fleet.ts"
 import { GetPlane, ListNodes } from "../queries.ts"
 import { FleetApi } from "../services/FleetApi.ts"
@@ -104,15 +104,15 @@ export const MachinesPageNoDeps = Html.component({
             p?.arch !== undefined && p.os_version !== undefined && h.span.class("arch").children(p.arch)
           )
         ),
-        h.td.attr("data-label", "Runs as").children(
+        h.td.attr("data-label", "Agent account").children(
           runsAsRoot(p)
             ? Badge(h, "danger").children(p?.run_as ?? "root")
             : (p?.run_as ?? "")
         ),
         h.td.attr("data-label", "Elevation").children(
           p?.elevation === undefined || p.elevation === ""
-            ? h.span.class("muted").children("unavailable")
-            : Badge(h, p.elevation === "always" ? "warn" : "neutral").children(p.elevation)
+            ? h.span.class("muted").children("No supervisor")
+            : Badge(h, p.elevation === "always" ? "warn" : "neutral").children(elevationLabel(p.elevation))
         ),
         h.td(
           (node.tags?.includes("plane") || node.id === localId) && PlaneHostTag(h),
@@ -171,7 +171,7 @@ export const MachinesPageNoDeps = Html.component({
                 h.thead(h.tr(
                   h.th("Machine"),
                   h.th("Platform"),
-                  h.th("Runs as"),
+                  h.th("Agent account"),
                   h.th("Elevation"),
                   h.th("Tags")
                 )),

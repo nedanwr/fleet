@@ -3,7 +3,7 @@ import { Html } from "@effect/ui/html"
 import { RadioGroup } from "@effect/ui-kit"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { ago, Badge, failureMessage, formatTime, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, StatusDot, statusText } from "../../components/view.ts"
+import { ago, Badge, elevationItems, elevationLabel, failureMessage, formatTime, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, StatusDot, statusText } from "../../components/view.ts"
 import { AuditTag, type NodeStatus, NodesTag, type Profile, runsAsRoot } from "../../domain/Fleet.ts"
 import { GetPlane, ListAudit, ListNodes } from "../../queries.ts"
 import { AppRoute } from "../../routes.ts"
@@ -115,12 +115,6 @@ export class RevokeNode extends Command.Service<RevokeNode>()("machines/RevokeNo
   }))
 }
 
-const elevationItems = [
-  { value: "always", label: "Always", help: "Elevated commands run without asking." },
-  { value: "approve", label: "Approve each", help: "Each one waits until an admin on the machine approves it." },
-  { value: "off", label: "Off", help: "Elevated commands are refused." }
-]
-
 // Tags as typed: "web, prod db" is ["web", "prod", "db"].
 const parseTags = (text: string): ReadonlyArray<string> =>
   text.split(/[\s,]+/).map((t) => t.trim().toLowerCase()).filter((t) => t !== "" && t !== "plane")
@@ -157,6 +151,7 @@ const ProfileList = MachinePageDef.fragment((h, node: NodeStatus) => {
     row("Architecture", p.arch),
     row("Kernel", p.kernel),
     row("CPUs", p.cpus?.toString()),
+    row("Agent account", p.run_as ?? "unknown"),
     row("Shell", p.shell),
     row("Workspace", p.workspace),
     row("Node version", p.software),
@@ -247,7 +242,7 @@ const SoftwareCard = MachinePageDef.fragment((h, node: NodeStatus, planeVersion:
           "Updating sends the node release the plane hands out",
           node.update_target !== undefined ? ` (${node.update_target})` : "",
           " to the machine. Its supervisor checks the release signature ",
-          "(or that elevation is set to always) before installing it and restarting."
+          "(or that elevation is set to “Always allowed”) before installing it and restarting."
         ),
         h.div.class("actions").children(
           h.button.attr("type", "button").class("button", "primary").disabled(!node.online || busy)
@@ -271,11 +266,9 @@ const noteView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | n
   const value = draft ?? saved
   const dirty = draft !== null && draft !== saved
   return h.section.children(
-    h.h2("FLEET.md"),
-    h.p.class("muted").children(
-      "A note agents read before they act on this machine, such as \"build box; never touch /data\"."
-    ),
-    h.textarea.class("note").attrs({ "aria-label": "FLEET.md", rows: "8", spellcheck: "false" })
+    h.h2("Agent instructions"),
+    h.p.class("muted").children("Agents read ", h.code("FLEET.md"), " before acting on this machine."),
+    h.textarea.class("note").attrs({ "aria-label": "Agent instructions", rows: "8", spellcheck: "false" })
       .attr("placeholder", "# " + node.hostname + "\n\nWhat agents should know before acting here.")
       .value(value)
       .on("input", ({ value }) => MachinePageMessage.UpdatedNote({ note: value }))
@@ -365,7 +358,7 @@ export const MachinePageNoDeps = MachinePageDef.make({
         ? $.model
         : $.evolve({ error: null, notice: null }).run(SaveNote.make({ id: $.props.id, note: $.model.noteDraft })),
     ClickedDiscardNote: ($) => $.evolve({ noteDraft: null }),
-    SucceededSaveNote: ($) => $.evolve({ noteDraft: null, notice: "FLEET.md saved." }),
+    SucceededSaveNote: ($) => $.evolve({ noteDraft: null, notice: "Agent instructions saved." }),
     FailedSaveNote: ($, { reason }) => $.evolve({ error: reason }),
     UpdatedTags: ($, { tags }) => $.evolve({ tagsDraft: tags }),
     SubmittedTags: ($) =>
@@ -377,7 +370,7 @@ export const MachinePageNoDeps = MachinePageDef.make({
     FailedSaveTags: ($, { reason }) => $.evolve({ error: reason }),
     PickedElevation: ($, { value }) =>
       $.evolve({ error: null, notice: null }).run(SetElevation.make({ id: $.props.id, elevation: value })),
-    SucceededSetElevation: ($, { elevation }) => $.evolve({ notice: `Elevation set to ${elevation}.` }),
+    SucceededSetElevation: ($, { elevation }) => $.evolve({ notice: `Elevation set to “${elevationLabel(elevation)}”.` }),
     FailedSetElevation: ($, { reason }) => $.evolve({ error: reason }),
     ClickedUpdate: ($) => $.evolve({ error: null, notice: null }).run(UpdateNode.make({ id: $.props.id })),
     SucceededUpdateNode: ($, { message }) => $.evolve({ notice: message }),
@@ -441,12 +434,6 @@ export const MachinePageNoDeps = MachinePageDef.make({
             h.div.class("stack").children(
               h.section.children(
                 h.h2("Profile"),
-                h.p.class("muted").children(
-                  "Agent work runs as ",
-                  h.strong(p.run_as ?? "unknown"),
-                  p.shell !== undefined ? ` in ${p.shell}` : "",
-                  "."
-                ),
                 ProfileList(h, node)
               ),
               !isLocal && SoftwareCard(h, node, planeVersion),

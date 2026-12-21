@@ -210,19 +210,17 @@ const softwareCard = PlanePageDef.fragment((
           .children("Update plane"),
         h.button.attr("type", "button").class("button").on("click", PlanePageMessage.ClickedCheck()).children("Check now")
       ),
-    ready && h.p.class("muted").children(
-      "The plane verifies the GitHub download against the signed release manifest, then restarts. Agents and nodes reconnect automatically."
+    ready && h.p("Updating restarts the plane. Agents and nodes reconnect automatically."),
+    h.details.class("hint", "small", "muted").children(
+      h.summary("Update policy and terminal commands"),
+      h.p("The plane verifies the GitHub download against the signed release manifest. ",
+        "To update the plane from a terminal, run ", h.code("fleet plane update"), "."),
+      status?.node && nodeReleaseView(h, status.node, plane.version),
+      h.p(status?.node && status.node.policy !== "binaries" ? "Update other nodes" : "Update nodes",
+        " from the ", h.a.attr("href", AppRoute.print(AppRoute.Machines())).children("machines list"),
+        " or run ", h.code("fleet node update --all"), ".")
     ),
-    status?.node !== undefined && nodeReleaseView(h, status.node, plane.version),
-    h.p.class("muted", "small").children(
-      "From a terminal: ",
-      h.code("fleet plane update"),
-      ". Nodes update separately, from the ",
-      h.a.attr("href", AppRoute.print(AppRoute.Machines())).children("machines list"),
-      " or with ",
-      h.code("fleet node update --all"),
-      "."
-    )
+    status?.node?.error && h.p.class("error").children("Could not check node releases: ", status.node.error)
   )
 })
 
@@ -233,16 +231,13 @@ const nodeReleaseView = PlanePageDef.fragment((h, node: NodeReleaseStatus, insta
   const policy = node.policy === "binaries" ? "--node-binaries"
     : node.policy === "own" ? "--node-release own"
     : node.policy === "latest" ? "--node-release latest"
-    : "pinned with --node-release"
-  return h.div.class("stack").children(
-    h.p.class("muted").children(
-      "Node updates use ",
-      releases.length === 0 ? "local binaries" : new Intl.ListFormat("en", { type: "disjunction" }).format(releases),
-      releases.length > 1 && ", depending on the platform",
-      ` (${policy}).`,
-      node.policy !== "binaries" && " This machine's node updates with the plane."
-    ),
-    node.error !== undefined && h.p.class("muted").children(`Could not look for newer node releases: ${node.error}`)
+    : "--node-release"
+  return h.p(
+    "Node updates use ",
+    releases.length === 0 ? "local binaries" : new Intl.ListFormat("en", { type: "disjunction" }).format(releases),
+    releases.length > 1 && ", depending on the platform",
+    " (", h.code(policy), ").",
+    node.policy !== "binaries" && " This machine’s node updates with the plane."
   )
 })
 

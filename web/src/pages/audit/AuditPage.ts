@@ -57,12 +57,12 @@ export const AuditPageNoDeps = Html.component({
         ),
         h.td(result),
         h.td.class("mono").attr("title", time).children(`${ago(e.at)} ago`),
-        h.td.class("mono").attr("data-label", "Tool").children(tool),
-        h.td.class("small").attr("data-label", "As").children(
+        h.td.class("small").attr("data-label", "Tool").children(h.code(tool)),
+        h.td.class("small").attr("data-label", "Account").children(
           e.identity ?? "—", e.elevated === true && Badge(h, "warn").children("elevated")
         ),
-        h.td.class("small").attr("data-label", "Via").children(via(e.via)),
-        h.td.class("mono").attr("data-label", "Took").children(duration(e.duration_ms))
+        h.td.class("small").attr("data-label", "Connection").children(via(e.via)),
+        h.td.class("small").attr("data-label", "Duration").children(h.code(duration(e.duration_ms)))
       )
     }
     const nodes = latest(h.queries.nodes)
@@ -94,7 +94,7 @@ export const AuditPageNoDeps = Html.component({
             : h.table.class("table", "audit").children(
               h.thead(h.tr(
                 h.th("Machine"), h.th("Command"), h.th("Exit"), h.th("Time"),
-                h.th("Tool"), h.th("As"), h.th("Via"), h.th("Took")
+                h.th("Tool"), h.th("Account"), h.th("Connection"), h.th("Duration")
               )),
               h.tbody(entries.map(row))
             )

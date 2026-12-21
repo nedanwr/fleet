@@ -18,6 +18,14 @@ export const ago = (iso: string | undefined, now: number = Date.now()): string =
 export const PlaneHostTag = <M>(h: Html.H<M>) =>
   h.span.class("tag", "plane-tag").attr("title", "Runs the plane").children("plane")
 
+export const elevationItems = [
+  { value: "always", label: "Always allowed", help: "Elevated commands run without asking." },
+  { value: "approve", label: "Approval required", help: "An admin on this machine must approve each command." },
+  { value: "off", label: "Disabled", help: "Elevated commands are refused." }
+]
+
+export const elevationLabel = (value: string) => elevationItems.find((item) => item.value === value)?.label ?? value
+
 export const statusText = (node: NodeStatus, stale: boolean): string => {
   if (node.online) return stale ? "Online at last update" : `Online for ${ago(node.since)}`
   if (node.last_seen === undefined) return "Never connected"
