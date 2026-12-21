@@ -58,6 +58,34 @@ export const NodeDisks = Schema.Struct({
   }))
 })
 
+export const MetricWindow = Schema.Literals(["1h", "24h", "7d", "30d"])
+
+const readings = {
+  cpu: Schema.optionalKey(Schema.Number),
+  mem_used: Schema.Number,
+  net_in: Schema.Number,
+  net_out: Schema.Number
+}
+
+export const NodeMetrics = Schema.Struct({
+  at: Schema.optionalKey(Schema.String),
+  latest: Schema.NullOr(Schema.Struct({
+    ...readings,
+    mem_total: Schema.Number,
+    load: Schema.optionalKey(Schema.Array(Schema.Number)),
+    disks: Schema.optionalKey(Schema.Array(Schema.Struct({
+      path: Schema.String, total: Schema.Number, used: Schema.Number
+    })))
+  })),
+  window: Schema.Number,
+  step: Schema.Number,
+  history: Schema.Array(Schema.Struct({
+    ...readings,
+    at: Schema.String,
+    load1: Schema.optionalKey(Schema.Number)
+  }))
+})
+
 export const DiskHistory = Schema.Struct({
   history: Schema.Array(Schema.Struct({
     at: Schema.String,

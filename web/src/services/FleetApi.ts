@@ -12,6 +12,7 @@ import {
   McpToken,
   McpTokenCreated,
   DiskHistory,
+  NodeMetrics,
   NodeDisks,
   NodeStatus,
   StorageResult,
@@ -33,6 +34,7 @@ export class FleetApi extends Context.Service<FleetApi, {
   readonly updatePlane: Effect.Effect<PlaneUpdateResult, ApiError>
   readonly nodes: Effect.Effect<ReadonlyArray<NodeStatus>, ApiError>
   readonly storage: Effect.Effect<ReadonlyArray<typeof NodeDisks.Type>, ApiError>
+  metrics(id: string, window: string): Effect.Effect<typeof NodeMetrics.Type, ApiError>
   diskHistory(id: string): Effect.Effect<typeof DiskHistory.Type, ApiError>
   scan(id: string, path: string, elevate: boolean): Effect.Effect<typeof StorageResult.Type, ApiError>
   audit(node: string, limit: number): Effect.Effect<ReadonlyArray<AuditEntry>, ApiError>
@@ -105,6 +107,7 @@ export class FleetApi extends Context.Service<FleetApi, {
           Effect.map((nodes) => nodes ?? [])
         ),
         storage: getJson("/admin/storage", Schema.Array(NodeDisks)),
+        metrics: (id, window) => getJson(`${node(id)}/metrics?window=${window}&points=${window === "1m" ? 1 : 60}`, NodeMetrics),
         diskHistory: (id) => getJson(`${node(id)}/metrics?window=7d&points=56`, DiskHistory),
         scan: (id, path, elevate) =>
           send(withBody("post", `${node(id)}/storage`, { path, elevate })).pipe(Effect.flatMap(decode(StorageResult))),

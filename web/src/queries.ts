@@ -12,6 +12,8 @@ import {
   McpToken,
   McpTokensTag,
   DiskHistory,
+  MetricWindow,
+  NodeMetrics,
   NodeDisks,
   NodeStatus,
   NodesTag,
@@ -76,6 +78,19 @@ export class ListStorage extends Query.Service<ListStorage>()("fleet/ListStorage
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
     return () => api.storage.pipe(pollTimeout)
+  }))
+}
+
+export class GetMetrics extends Query.Service<GetMetrics>()("fleet/GetMetrics", {
+  args: { id: Schema.String, window: Schema.Literals(["1m", ...MetricWindow.literals]) },
+  success: NodeMetrics,
+  error: ApiError,
+  staleTime: "30 seconds",
+  refetchInterval: "30 seconds"
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ id, window }) => api.metrics(id, window).pipe(pollTimeout)
   }))
 }
 

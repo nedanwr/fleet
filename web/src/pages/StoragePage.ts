@@ -2,21 +2,11 @@ import { Command, Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { ago, failureMessage, Icon, latest, machineColor, MachineTile, staleData, StaleNotice } from "../components/view.ts"
+import { ago, bytes, failureMessage, Icon, latest, machineColor, MachineTile, staleData, StaleNotice } from "../components/view.ts"
 import { AuditTag, NodeDisks, StorageResult } from "../domain/Fleet.ts"
 import { GetDiskHistory, ListNodes, ListStorage } from "../queries.ts"
 import { machineUrl } from "../routes.ts"
 import { FleetApi } from "../services/FleetApi.ts"
-
-const bytes = (size: number) => {
-  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
-  let i = 0
-  while (size >= 1024 && i < units.length - 1) {
-    size /= 1024
-    i++
-  }
-  return `${Number(size.toFixed(1))} ${units[i]}`
-}
 
 const Msg = UiSchema.TaggedEnum({
   Toggle: {},

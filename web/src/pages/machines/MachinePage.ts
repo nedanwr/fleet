@@ -3,13 +3,14 @@ import { Html } from "@effect/ui/html"
 import { Select } from "@effect/ui-kit"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { ago, Badge, elevationItems, elevationLabel, failureMessage, formatTime, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, StatusDot, statusText } from "../../components/view.ts"
-import { AuditTag, type NodeStatus, NodesTag, type Profile, runsAsRoot } from "../../domain/Fleet.ts"
-import { GetPlane, ListAudit, ListNodes } from "../../queries.ts"
+import { ago, Badge, bytes, machineColor, sampleAge, elevationItems, elevationLabel, failureMessage, formatTime, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, StatusDot, statusText } from "../../components/view.ts"
+import { AuditTag, MetricWindow, type NodeStatus, NodesTag, type Profile, runsAsRoot } from "../../domain/Fleet.ts"
+import { GetMetrics, GetPlane, ListAudit, ListNodes } from "../../queries.ts"
 import { AppRoute } from "../../routes.ts"
 import { FleetApi } from "../../services/FleetApi.ts"
 
 export const MachinePageMessage = UiSchema.TaggedEnum({
+  SelectedWindow: { window: MetricWindow },
   UpdatedNote: { note: Schema.String },
   ClickedSaveNote: {},
   ClickedDiscardNote: {},
@@ -126,6 +127,7 @@ const MachinePageDef = Html.component({
   name: "MachinePage",
   props: Schema.Struct({ id: Schema.String }),
   model: Schema.Struct({
+    window: MetricWindow,
     // null while the user hasn't edited, so the saved value shows.
     noteDraft: Schema.NullOr(Schema.String),
     tagsDraft: Schema.NullOr(Schema.String),
@@ -137,6 +139,7 @@ const MachinePageDef = Html.component({
   }),
   message: MachinePageMessage,
   queries: {
+    metrics: { query: GetMetrics, args: ({ props, model }) => ({ id: props.id, window: model.window }) },
     nodes: { query: ListNodes, args: () => ({}) },
     plane: { query: GetPlane, args: () => ({}) },
     audit: { query: ListAudit, args: ({ props }) => ({ node: props.id, limit: 5 }) }
@@ -310,6 +313,79 @@ const activityView = MachinePageDef.fragment((h) =>
     })
   ))
 
+const resourcesView = MachinePageDef.fragment((h, node: NodeStatus, index: number, stale: boolean, selected: string) => {
+  const result = latest(h.queries.metrics)
+  const color = machineColor(index)
+  return h.section.children(
+    h.div.class("section-head").children(
+      h.h2("Resources"),
+      h.div.class("filters").children(MetricWindow.literals.map((window) =>
+        h.button.key(window).class("tab").attr("aria-pressed", selected === window ? "true" : "false")
+          .on("click", MachinePageMessage.SelectedWindow({ window })).children(window)))
+    ),
+    !stale && StaleNotice(h, h.queries.metrics),
+    AsyncResult.match(result, {
+      onInitial: () => h.p.class("muted").children("Loading metrics…"),
+      onFailure: ({ cause }) => h.p.class("error").children(failureMessage(cause)),
+      onSuccess: ({ value: { latest: sample, at, history, window, step }, timestamp }) => {
+        if (!sample) return h.p.class("muted").children("No sample yet")
+        const age = sampleAge(at, node.online && !stale && !staleData(h.queries.metrics))
+        const start = timestamp - window * 1000
+        const ticks = [0, 0.25, 0.5, 0.75, 1].map((fraction) => {
+          const date = new Date(start + fraction * window * 1000)
+          return window > 86400 ? date.toLocaleDateString("en", { month: "short", day: "numeric" })
+            : date.toTimeString().slice(0, 5)
+        })
+        const chart = (label: string, max: number, ceiling: string, ...lines: Array<{
+          key: "cpu" | "load1" | "mem_used" | "net_in" | "net_out", value: string, stroke?: string
+        }>) => h.div.children(
+          h.div.class("chart-label").children(label, lines.map(({ value, stroke = color }) =>
+            h.code.style({ color: stroke }).children(value))),
+          history.length > 0 && h.div.class("plot").children(
+            h.code(ceiling), h.code("0"),
+            h.svg.attrs({ viewBox: "0 0 600 100", preserveAspectRatio: "none", "aria-label": label, role: "img" }).children(
+              lines.map(({ key, stroke = color }) => {
+                let previous = -Infinity
+                let d = ""
+                for (const point of history) {
+                  const value = point[key]
+                  if (value === undefined) continue
+                  const time = Date.parse(point.at)
+                  const x = Math.max(0, (time - start) / (window * 1000) * 600)
+                  const y = 100 - value / Math.max(1, max) * 100
+                  // Missing buckets break the line. A short dash keeps isolated samples visible.
+                  d += time - previous > step * 1000 ? `M${x} ${y}h1` : `L${x} ${y}`
+                  previous = time
+                }
+                return h.path.attrs({ d, stroke, "vector-effect": "non-scaling-stroke" })
+              })
+            )
+          ),
+          history.length > 0 && h.div.class("time-axis").children(ticks.map((tick) => h.code(tick)))
+        )
+        const cores = node.profile?.cpus
+        const loadMax = Math.ceil(Math.max(cores ?? 1, ...history.map((p) => p.load1 ?? 0)))
+        const memoryMax = Math.max(sample.mem_total, ...history.map((p) => p.mem_used))
+        const rateMax = Math.max(1, ...history.flatMap((p) => [p.net_in, p.net_out]))
+        const load = sample.load?.[0]
+        return [
+          age && h.p.class("muted").children(age),
+          history.length === 0 && h.p.class("muted").children("No samples in this window"),
+          h.div.class("charts").children(
+            chart("CPU", 100, "100%", { key: "cpu", value: sample.cpu === undefined ? "—" : `${Math.round(sample.cpu)}%` }),
+            load !== undefined && chart(cores ? `1 min load (${cores} cores)` : "1 min load", loadMax, String(loadMax),
+              { key: "load1", value: load.toFixed(2) }),
+            chart("Memory", memoryMax, bytes(memoryMax), { key: "mem_used", value: bytes(sample.mem_used) }),
+            chart("Network", rateMax, `${bytes(rateMax)}/s`,
+              { key: "net_in", value: `↓ ${bytes(sample.net_in)}/s` },
+              { key: "net_out", value: `↑ ${bytes(sample.net_out)}/s`, stroke: "var(--warn)" })
+          )
+        ]
+      }
+    })
+  )
+})
+
 const updateDialog = MachinePageDef.fragment((h, node: NodeStatus, open: boolean) =>
   h.dialog.class("dialog", "update-dialog").attr("aria-label", updateLabel(node)).modal(open)
     .on("cancel", MachinePageMessage.ClickedCancelUpdate())
@@ -346,8 +422,9 @@ const revokeDialog = MachinePageDef.fragment((h, node: NodeStatus, open: boolean
     ))
 
 export const MachinePageNoDeps = MachinePageDef.make({
-  init: () => ({ noteDraft: null, tagsDraft: null, elevationOpen: false, confirmingUpdate: false, confirmingRevoke: false, notice: null, error: null }),
+  init: () => ({ window: "24h", noteDraft: null, tagsDraft: null, elevationOpen: false, confirmingUpdate: false, confirmingRevoke: false, notice: null, error: null }),
   update: {
+    SelectedWindow: ($, { window }) => $.evolve({ window }),
     UpdatedNote: ($, { note }) => $.evolve({ noteDraft: note }),
     ClickedSaveNote: ($) =>
       $.model.noteDraft === null
@@ -427,6 +504,7 @@ export const MachinePageNoDeps = MachinePageDef.make({
           model.notice !== null && h.p.class("banner", "good").attr("role", "status").children(model.notice),
           model.error !== null && h.p.class("banner", "danger").attr("role", "alert").children(model.error),
           activityView(h),
+          resourcesView(h, node, nodes.indexOf(node), stale, model.window),
           h.div.class("grid", "machine-details").children(
             ProfileList(h, node),
             noteView(h, node, model.noteDraft),
@@ -448,6 +526,7 @@ export const MachinePage = MachinePageNoDeps.pipe(
   Component.provide(
     Layer.mergeAll(
       ListNodes.layer,
+      GetMetrics.layer,
       GetPlane.layer,
       ListAudit.layer,
       SaveNote.layer,

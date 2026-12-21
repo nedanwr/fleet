@@ -43,11 +43,19 @@ export const formatTime = (iso: string): string => {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString()
 }
 
-export const platformOf = (node: NodeStatus): string => {
-  const p = node.profile
-  if (p === undefined) return ""
-  return p.os_version ?? [p.os, p.arch].filter(Boolean).join("/")
+export const bytes = (size: number) => {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+  let i = 0
+  while (size >= 1024 && i < units.length - 1) {
+    size /= 1024
+    i++
+  }
+  return `${Number(size.toFixed(1))} ${units[i]}`
 }
+
+export const sampleAge = (at: string | undefined, online: boolean) =>
+  at === undefined ? "No sample yet" :
+  !online || Date.now() - Date.parse(at) > 120_000 ? `Sample ${ago(at)} ago` : ""
 
 // What went wrong in a failed query or command, for the user.
 export const failureMessage = (cause: Cause.Cause<unknown>): string => {

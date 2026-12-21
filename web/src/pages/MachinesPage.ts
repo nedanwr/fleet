@@ -2,9 +2,10 @@ import { Command, Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Badge, elevationLabel, failureMessage, Icon, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, platformOf, StatusDot, statusText } from "../components/view.ts"
-import { AuditTag, type NodeStatus, NodesTag, runsAsRoot, updatableNodes } from "../domain/Fleet.ts"
-import { GetPlane, ListNodes } from "../queries.ts"
+import { osLogos } from "../components/osLogos.ts"
+import { Badge, bytes, failureMessage, Icon, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, machineColor, sampleAge, StatusDot, statusText } from "../components/view.ts"
+import { AuditTag, NodeStatus, NodesTag, runsAsRoot, updatableNodes } from "../domain/Fleet.ts"
+import { GetMetrics, GetPlane, ListNodes } from "../queries.ts"
 import { FleetApi } from "../services/FleetApi.ts"
 import { AppRoute, machineUrl } from "../routes.ts"
 
@@ -58,6 +59,65 @@ export class UpdateAllNodes extends Command.Service<UpdateAllNodes>()("machines/
   }))
 }
 
+const osNames: Record<string, string> = { darwin: "macOS", windows: "Windows", linux: "Linux" }
+
+const MachineRow = Html.component({
+  name: "MachineRow",
+  props: Schema.Struct({ node: NodeStatus, index: Schema.Number, stale: Schema.Boolean, local: Schema.Boolean }),
+  model: Schema.Struct({}),
+  message: UiSchema.TaggedEnum({}),
+  queries: { metrics: { query: GetMetrics, args: ({ props }) => ({ id: props.node.id, window: "1m" as const }) } }
+}).make({
+  init: () => ({}),
+  update: {},
+  view: (h) => {
+    const { node, index, stale, local } = h.props
+    const p = node.profile
+    const os = p?.os ?? ""
+    const label = p?.os_version || osNames[os] || os || "Unknown OS"
+    const system = os === "linux" ? `linux ${label}` : os
+    const path = osLogos.find(([pattern]) => pattern.test(system))?.[1] ?? "M1 3h22v15H13v2h4v2H7v-2h4v-2H1ZM3 5v11h18V5Z"
+    const result = latest(h.queries.metrics)
+    const sample = AsyncResult.isSuccess(result) ? result.value.latest : null
+    const disk = sample?.disks?.find(({ path }) => path === "/" || /^c:[\\/]?$/i.test(path))
+    const reading = (label: string, percent?: number) => h.td.attr("data-label", label).children(
+      h.div.class("reading").children(
+        h.code(percent === undefined ? "—" : `${Number(percent.toFixed(1))}%`),
+        percent !== undefined && h.div.class("disk-bar").children(
+          h.div.style({ width: `${percent}%`, backgroundColor: machineColor(index) })
+        )
+      )
+    )
+    return h.tr.children(
+      h.td(h.div.class("host-line").children(
+        MachineTile(h, index),
+        h.div.class("status").children(
+          h.a.attr("href", machineUrl(node.id)).class("machine").children(node.hostname),
+          (local || node.tags?.includes("plane")) && PlaneHostTag(h),
+          runsAsRoot(p) && Badge(h, "danger").children(p?.run_as ?? "root"),
+          p?.elevation === "always" && Badge(h, "warn").children("Elevation always allowed"),
+          node.update_available ? Badge(h, "warn").children(node.update_target ? `update to ${node.update_target}` : "update available")
+            : node.newer_than_plane && Badge(h, "neutral").children("newer than plane")
+        ),
+        h.span.class("status").children(
+          StatusDot(h, node.online, stale), statusText(node, stale),
+          AsyncResult.isSuccess(result) && h.span(sampleAge(result.value.at, node.online && !stale && !staleData(h.queries.metrics))),
+          AsyncResult.isFailure(result) && "Metrics unavailable"
+        )
+      )),
+      h.td.class("os").children(
+        h.span.attrs({ role: "img", title: label, "aria-label": label }).children(Icon(h, path))
+      ),
+      reading("CPU", sample?.cpu),
+      reading("Memory", sample?.mem_total ? 100 * sample.mem_used / sample.mem_total : undefined),
+      reading("Disk", disk?.total ? 100 * disk.used / disk.total : undefined),
+      h.td(sample ? h.div.class("rates").children(
+        h.code(`↓ ${bytes(sample.net_in)}/s`), h.code(`↑ ${bytes(sample.net_out)}/s`)
+      ) : "—")
+    )
+  }
+})
+
 export const MachinesPageNoDeps = Html.component({
   name: "MachinesPage",
   model: Schema.Struct({
@@ -79,47 +139,8 @@ export const MachinesPageNoDeps = Html.component({
   },
   head: () => [Head.title("Machines")],
   view: (h, model) => {
-    const localId = AsyncResult.isSuccess(h.queries.plane) ? h.queries.plane.value.local_node_id : undefined
-    const row = (node: NodeStatus) => {
-      const p = node.profile
-      return h.tr.key(node.id).children(
-        h.td(
-          h.div.class("host-line").children(
-            MachineTile(h, nodes.indexOf(node)),
-            h.a.attr("href", machineUrl(node.id)).class("machine").children(node.hostname),
-            h.span.class("status").children(
-              StatusDot(h, node.online, stale), statusText(node, stale),
-              node.update_available === true &&
-                Badge(h, "warn").children(
-                  node.update_target !== undefined ? `update to ${node.update_target}` : "update available"
-                ),
-              node.update_available !== true && node.newer_than_plane === true &&
-                Badge(h, "neutral").children("newer than plane")
-            )
-          )
-        ),
-        h.td(
-          h.div.class("platform").children(
-            h.span(platformOf(node)),
-            p?.arch !== undefined && p.os_version !== undefined && h.span.class("arch").children(p.arch)
-          )
-        ),
-        h.td.attr("data-label", "Agent account").children(
-          runsAsRoot(p)
-            ? Badge(h, "danger").children(p?.run_as ?? "root")
-            : (p?.run_as ?? "")
-        ),
-        h.td.attr("data-label", "Elevation").children(
-          p?.elevation === undefined || p.elevation === ""
-            ? h.span.class("muted").children("No supervisor")
-            : Badge(h, p.elevation === "always" ? "warn" : "neutral").children(elevationLabel(p.elevation))
-        ),
-        h.td(
-          (node.tags?.includes("plane") || node.id === localId) && PlaneHostTag(h),
-          (node.tags ?? []).filter((t) => t !== "plane").map((t) => h.span.key(t).class("tag").children(t))
-        )
-      )
-    }
+    const plane = latest(h.queries.plane)
+    const localId = AsyncResult.isSuccess(plane) ? plane.value.local_node_id : undefined
     const stale = staleData(h.queries.nodes) !== undefined
     const result = latest(h.queries.nodes)
     const nodes = AsyncResult.isSuccess(result) ? result.value : []
@@ -169,13 +190,12 @@ export const MachinesPageNoDeps = Html.component({
             : visible.length === 0 ? h.p.class("muted").children(`No ${model.filter.toLowerCase()} machines.`)
             : h.table.class("table", "roster").children(
                 h.thead(h.tr(
-                  h.th("Machine"),
-                  h.th("Platform"),
-                  h.th("Agent account"),
-                  h.th("Elevation"),
-                  h.th("Tags")
+                  h.th("Machine"), h.th("OS"),
+                  h.th("CPU"), h.th("Memory"), h.th("System disk"), h.th("Network")
                 )),
-                h.tbody(visible.map(row))
+                h.tbody(visible.map((node) => MachineRow(h, {
+                  key: node.id, props: { node, index: nodes.indexOf(node), stale, local: node.id === localId }
+                })))
               )
       })
     )
@@ -184,6 +204,6 @@ export const MachinesPageNoDeps = Html.component({
 
 export const MachinesPage = MachinesPageNoDeps.pipe(
   Component.provide(
-    Layer.mergeAll(ListNodes.layer, GetPlane.layer, UpdateAllNodes.layer).pipe(Layer.provide(FleetApi.layerHttp))
+    Layer.mergeAll(ListNodes.layer, GetMetrics.layer, GetPlane.layer, UpdateAllNodes.layer).pipe(Layer.provide(FleetApi.layerHttp))
   )
 )
