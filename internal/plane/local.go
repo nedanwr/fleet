@@ -217,15 +217,21 @@ func (l *pipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, 
 
 // bufConn queues writes so neither end of a net.Pipe blocks until the other
 // reads: both sides of the WebSocket handshake write before they read,
-// which a kernel socket buffers and a bare pipe deadlocks on.
+// which a kernel socket buffers and a bare pipe deadlocks on. Writers block
+// once bufLimit bytes are queued, so a slow reader backpressures like a socket.
 type bufConn struct {
 	net.Conn
 	mu     sync.Mutex
 	cond   *sync.Cond
 	queue  [][]byte
+	queued int
 	closed bool
 	err    error
 }
+
+// bufLimit holds one maximum-size frame; the handshake and small writes are
+// far below it.
+const bufLimit = 1 << 20
 
 func newBufConn(c net.Conn) *bufConn {
 	b := &bufConn{Conn: c}
@@ -237,6 +243,9 @@ func newBufConn(c net.Conn) *bufConn {
 func (b *bufConn) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for b.queued >= bufLimit && !b.closed && b.err == nil {
+		b.cond.Wait()
+	}
 	if b.closed {
 		return 0, net.ErrClosed
 	}
@@ -244,7 +253,8 @@ func (b *bufConn) Write(p []byte) (int, error) {
 		return 0, b.err
 	}
 	b.queue = append(b.queue, append([]byte(nil), p...))
-	b.cond.Signal()
+	b.queued += len(p)
+	b.cond.Broadcast()
 	return len(p), nil
 }
 
@@ -261,10 +271,15 @@ func (b *bufConn) drain() {
 		next := b.queue[0]
 		b.queue = b.queue[1:]
 		b.mu.Unlock()
-		if _, err := b.Conn.Write(next); err != nil {
-			b.mu.Lock()
+		_, err := b.Conn.Write(next)
+		b.mu.Lock()
+		b.queued -= len(next)
+		if err != nil {
 			b.err, b.queue = err, nil
-			b.mu.Unlock()
+		}
+		b.cond.Broadcast()
+		b.mu.Unlock()
+		if err != nil {
 			return
 		}
 	}

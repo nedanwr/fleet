@@ -1,6 +1,7 @@
 package plane
 
 import (
+	"net"
 	"testing"
 	"time"
 
@@ -68,3 +69,6 @@ func SetUpdateReconnect(t testing.TB, d time.Duration) {
 	updateReconnect = d
 	t.Cleanup(func() { updateReconnect = old })
 }
+
+// NewBufConn wraps one end of a net.Pipe as the built-in node's connection.
+func NewBufConn(c net.Conn) net.Conn { return newBufConn(c) }

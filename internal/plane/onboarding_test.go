@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/node"
@@ -334,6 +335,40 @@ func TestLocalNode(t *testing.T) {
 		t.Fatalf("remote output of the revoked local node: %s", got)
 	}
 	h.mustTool("fleet_output", map[string]any{"handle": handle}, "hi from local")
+}
+
+// A slow reader must block the built-in node's writer, not grow its queue.
+func TestBufConnBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		far, near := net.Pipe()
+		c := plane.NewBufConn(near)
+		defer c.Close()
+		var sent atomic.Int64
+		done := make(chan error, 1)
+		go func() {
+			for range 64 { // 4 MiB, well past the limit
+				if _, err := c.Write(make([]byte, 64<<10)); err != nil {
+					done <- err
+					return
+				}
+				sent.Add(64 << 10)
+			}
+			done <- nil
+		}()
+		synctest.Wait()
+		before := sent.Load()
+		if before < 1<<20 || before > 2<<20 {
+			t.Fatalf("queued %d bytes with no reader", before)
+		}
+		io.ReadFull(far, make([]byte, 512<<10))
+		synctest.Wait()
+		if sent.Load() <= before {
+			t.Fatal("writer did not resume after a read")
+		}
+		if c.Close(); <-done == nil {
+			t.Fatal("blocked write survived Close")
+		}
+	})
 }
 
 func TestLocalNodeIdentityNotReachableFromTailnet(t *testing.T) {
