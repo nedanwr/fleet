@@ -3,7 +3,10 @@ package runner
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -16,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/tools"
 )
 
@@ -24,6 +28,9 @@ import (
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == EnvDumpCommand {
 		os.Exit(EnvDump(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == StorageScanCommand {
+		os.Exit(StorageScan(os.Args[2:]))
 	}
 	os.Exit(m.Run())
 }
@@ -349,6 +356,22 @@ func TestPath(t *testing.T) {
 	if p, _ := r.path(""); p != r.workspace {
 		t.Fatalf("empty: %s", p)
 	}
+	// path as the last release computed it, and join, which leaves .. in.
+	sep, abs := string(filepath.Separator), filepath.Join(r.workspace, "abs")
+	for in, want := range map[string][2]string{
+		"":            {r.workspace, r.workspace},
+		"~":           {filepath.Clean(r.home), filepath.Clean(r.home)},
+		"~/x/../y":    {filepath.Join(r.home, "x/../y"), filepath.Clean(r.home) + sep + "x/../y"},
+		`~\x\..\y`:    {filepath.Join(r.home, `x\..\y`), filepath.Clean(r.home) + sep + `x\..\y`},
+		"a/../b":      {filepath.Join(r.workspace, "a/../b"), r.workspace + sep + "a/../b"},
+		abs + "/../c": {filepath.Clean(abs + "/../c"), abs + "/../c"},
+	} {
+		p, _ := r.path(in)
+		j, _ := r.join(in)
+		if p != want[0] || j != want[1] {
+			t.Errorf("%q: path %q join %q, want %q", in, p, j, want)
+		}
+	}
 }
 
 // Close kills running jobs and waits for them; later jobs never run.
@@ -500,4 +523,131 @@ func TestSessionLimitConcurrent(t *testing.T) {
 	if n := len(r.sessions); n != maxSessions {
 		t.Fatalf("%d sessions open, limit is %d", n, maxSessions)
 	}
+}
+
+// Scan sizes each entry with everything beneath it, largest first, without
+// following links; what it cannot read is counted, a root it cannot list is
+// an error, and a passed deadline returns what it has as partial.
+func TestScan(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	write := func(name string, n int) {
+		os.MkdirAll(filepath.Dir(name), 0o755)
+		os.WriteFile(name, make([]byte, n), 0o644)
+	}
+	for i := range 25 {
+		write(filepath.Join(root, fmt.Sprintf("f%02d", i)), i<<12)
+	}
+	write(filepath.Join(root, "dir", "a", "b"), 3<<20)
+	write(filepath.Join(other, "big"), 8<<20)
+	os.Symlink(other, filepath.Join(root, "link")) // fails without the privilege on Windows: still not followed
+	unix := runtime.GOOS != "windows" && os.Getuid() != 0
+	if unix {
+		write(filepath.Join(root, "dir", "locked", "f"), 1<<20)
+		os.Chmod(filepath.Join(root, "dir", "locked"), 0)
+		t.Cleanup(func() { os.Chmod(filepath.Join(root, "dir", "locked"), 0o755) })
+		write(filepath.Join(root, "x\nnew\tline"), 5<<20)
+	}
+	res, err := Scan(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{}
+	for _, e := range res.Entries {
+		names = append(names, e.Name)
+	}
+	want := []string{"dir", "f24", "f23"}
+	if unix {
+		want = []string{"x\nnew\tline", "dir", "f24"}
+	}
+	if len(res.Entries) != tools.StorageTop || !slices.Equal(names[:3], want) || res.Partial ||
+		res.Entries[0].Size < res.Entries[1].Size || res.Total < 3<<20+300<<12 || res.Total > 12<<20 || unix != (res.Unreadable == 1) ||
+		runtime.GOOS == "windows" && res.Entries[1].Size != 24<<12 {
+		t.Fatalf("scan %+v", res)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if res, err := Scan(ctx, root); err != nil || !res.Partial {
+		t.Fatalf("passed deadline: %v %+v", err, res)
+	}
+	// The requested directory may be reached through a link, or a junction
+	// on Windows: the scan measures where it leads, and a .. after the link
+	// leaves its target, except on Windows, which drops "l\.." from a path
+	// before opening it.
+	rn := newRunner(t)
+	if os.Symlink(filepath.Join(root, "dir"), filepath.Join(rn.Workspace(), "l")) != nil && runtime.GOOS == "windows" {
+		exec.Command("cmd", "/c", "mklink", "/J", filepath.Join(rn.Workspace(), "l"), filepath.Join(root, "dir")).Run()
+	}
+	up := res.Path
+	if runtime.GOOS == "windows" {
+		up, _ = final(rn.Workspace())
+	}
+	sep := string(filepath.Separator)
+	for p, want := range map[string]string{"l": filepath.Join(res.Path, "dir"), "l" + sep + "a": filepath.Join(res.Path, "dir", "a"), "l" + sep + "..": up} {
+		if lres, err := rn.storage(context.Background(), nil, tools.StorageRequest{Path: p}); err != nil || lres.Path != want {
+			t.Fatalf("scan of %s: %v %+v", p, err, lres)
+		}
+	}
+	// A directory that is not the one inspected, as after a swap, is not read.
+	r, _ := os.OpenRoot(root)
+	fi, _ := os.Lstat(other)
+	if err := (&scanner{ctx: context.Background()}).each(r, fi, func(*os.Root, string, fs.FileInfo, error) {}); err == nil {
+		t.Fatal("a swapped directory read")
+	}
+	var pe *proto.Error
+	if _, err := Scan(context.Background(), filepath.Join(root, "f00")); !errors.As(err, &pe) || pe.Code != proto.CodeBadRequest {
+		t.Fatalf("a file scanned: %v", err)
+	}
+	if unix {
+		os.Chmod(other, 0o111)
+		defer os.Chmod(other, 0o755)
+		// The second is a path the OS refuses, though its .. cancels out.
+		for _, p := range []string{other, filepath.Join(root, "dir", "locked") + "/.."} {
+			if _, err := Scan(context.Background(), p); !errors.As(err, &pe) || pe.Code != proto.CodeDenied || !strings.Contains(pe.Message, "elevate=true") {
+				t.Fatalf("%s scanned: %v", p, err)
+			}
+		}
+	}
+}
+
+// An elevated scan runs the node binary's hidden subcommand through the
+// elevator and returns its result.
+func TestScanElevated(t *testing.T) {
+	r := New(Options{Workspace: t.TempDir(), Self: os.Args[0], Elevator: runElevator{}, Logger: slog.New(slog.DiscardHandler)})
+	os.WriteFile(filepath.Join(r.Workspace(), "f"), make([]byte, 1<<20), 0o644)
+	res, err := r.storage(context.Background(), nil, tools.StorageRequest{Elevate: true})
+	if err != nil || len(res.Entries) != 1 || res.Entries[0].Name != "f" || res.Total < 1<<20 {
+		t.Fatalf("elevated scan %v %+v", err, res)
+	}
+	var pe *proto.Error
+	if _, err := r.storage(context.Background(), nil, tools.StorageRequest{Path: "nope", Elevate: true}); !errors.As(err, &pe) || pe.Code != proto.CodeNotFound {
+		t.Fatalf("elevated scan of a missing path: %v", err)
+	}
+	for _, e := range []runElevator{{0, "null"}, {0, "{}"}, {0, `{"code":"denied"}`}, {1, "{}"}} {
+		r := New(Options{Workspace: t.TempDir(), Elevator: e, Logger: slog.New(slog.DiscardHandler)})
+		if _, err := r.storage(context.Background(), nil, tools.StorageRequest{Elevate: true}); !errors.As(err, &pe) || pe.Code != proto.CodeInternal {
+			t.Fatalf("reply %+v: %v", e, err)
+		}
+	}
+	r.scanning.Store(true)
+	if _, err := r.storage(context.Background(), nil, tools.StorageRequest{}); !errors.As(err, &pe) || pe.Code != proto.CodeUnavailable {
+		t.Fatalf("second scan: %v", err)
+	}
+}
+
+// runElevator runs the request, or with reply set answers it with reply and
+// exit.
+type runElevator struct {
+	exit  int
+	reply string
+}
+
+func (e runElevator) Elevate(ctx context.Context, req ElevateRequest, stdout, stderr io.Writer) (int, bool, error) {
+	if e.reply != "" {
+		io.WriteString(stdout, e.reply)
+		return e.exit, false, nil
+	}
+	cmd := exec.CommandContext(ctx, req.Argv[0], req.Argv[1:]...)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.Run()
+	return cmd.ProcessState.ExitCode(), false, nil
 }

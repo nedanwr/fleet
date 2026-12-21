@@ -79,6 +79,8 @@ func run(args []string) int {
 	switch cmd {
 	case runner.EnvDumpCommand: // run by the local node's shell sessions
 		return runner.EnvDump(rest)
+	case runner.StorageScanCommand: // run by the local node's storage scans
+		return runner.StorageScan(rest)
 	case "install":
 		err = pushInstall(rest)
 	case "elevation":
@@ -498,8 +500,8 @@ func tag(args []string) error {
 		return err
 	}
 	defer cancel()
-	tags := fs.Args()[1:]
-	if err := ac.SetTags(ctx, fs.Arg(0), tags); err != nil {
+	tags, err := ac.SetTags(ctx, fs.Arg(0), fs.Args()[1:])
+	if err != nil {
 		return err
 	}
 	if len(tags) == 0 {

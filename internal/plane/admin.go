@@ -24,6 +24,7 @@ import (
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/store"
+	"github.com/nedanwr/fleet/internal/tools"
 )
 
 // The admin API is served on a Unix socket in the plane's state directory,
@@ -161,6 +162,37 @@ func (p *Plane) AdminHandler() http.Handler {
 		nm, err := p.metrics(r.Context(), t, win, points)
 		respond(w, nm, err)
 	})
+	mux.HandleFunc("GET /admin/storage", func(w http.ResponseWriter, r *http.Request) {
+		nodes, err := p.fleetDisks(r.Context())
+		respond(w, nodes, err)
+	})
+	mux.HandleFunc("POST /admin/nodes/{id}/storage", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Path    string `json:"path"`
+			Elevate bool   `json:"elevate"`
+		}
+		if !decodeBody(w, r, 8192, &req) {
+			return
+		}
+		t, err := p.resolve(r.Context(), r.PathValue("id"))
+		if err != nil {
+			httpError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if !t.Online {
+			httpError(w, http.StatusServiceUnavailable, "node "+t.Hostname+" is offline")
+			return
+		}
+		start := p.now()
+		du, err := p.storage(r.Context(), t, req.Path, req.Elevate)
+		// Unsupported here means an old node; without a supervisor the node
+		// denies elevation itself.
+		if err = p.auditAdmin(r.Context(), t, tools.Storage, strings.TrimSpace("storage "+req.Path), req.Elevate, start, err, ""); err != nil {
+			httpError(w, protoStatus(err), protoMessage(err))
+			return
+		}
+		writeJSON(w, http.StatusOK, du)
+	})
 	mux.HandleFunc("PUT /admin/nodes/{id}/note", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Note string `json:"note"`
@@ -181,6 +213,8 @@ func (p *Plane) AdminHandler() http.Handler {
 		if !decodeBody(w, r, 4096, &req) {
 			return
 		}
+		// The built-in tag comes back from GET /admin/nodes; it is never stored.
+		req.Tags = slices.DeleteFunc(req.Tags, isPlaneTag)
 		tags, err := normalizeTags(req.Tags)
 		if err != nil {
 			httpError(w, http.StatusBadRequest, err.Error())
@@ -549,8 +583,23 @@ func (c *AdminClient) SetNote(ctx context.Context, node, note string) error {
 	return c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/note", map[string]string{"note": note}, nil)
 }
 
-func (c *AdminClient) SetTags(ctx context.Context, node string, tags []string) error {
-	return c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/tags", map[string][]string{"tags": tags}, nil)
+// SetTags replaces a node's tags and returns the tags it now has, built-in
+// ones included.
+func (c *AdminClient) SetTags(ctx context.Context, node string, tags []string) ([]string, error) {
+	var res struct{ ID string }
+	if err := c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/tags", map[string][]string{"tags": tags}, &res); err != nil {
+		return nil, err
+	}
+	list, err := c.Nodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range list {
+		if n.ID == res.ID {
+			return n.Tags, nil
+		}
+	}
+	return nil, fmt.Errorf("node %s is no longer paired", node)
 }
 
 func (c *AdminClient) SetElevation(ctx context.Context, node, elevation string) (gateway.ElevationResult, error) {

@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -304,6 +305,22 @@ type NodeStatus struct {
 	NewerThanPlane bool `json:"newer_than_plane,omitempty"`
 }
 
+// planeTag is the built-in tag of the plane's own machine, the local node.
+// It is derived, never stored: a stored "plane" tag is ignored.
+const planeTag = "plane"
+
+func isPlaneTag(t string) bool { return strings.EqualFold(strings.TrimSpace(t), planeTag) }
+
+// nodeTags returns a node's tags: the stored ones, with planeTag for the
+// local node only. Secret scopes use the stored ones.
+func nodeTags(stored []string, local bool) []string {
+	tags := slices.DeleteFunc(slices.Clone(stored), isPlaneTag)
+	if local {
+		tags = append([]string{planeTag}, tags...)
+	}
+	return tags
+}
+
 // Nodes lists every paired node with its online status.
 func (p *Plane) Nodes(ctx context.Context) ([]NodeStatus, error) {
 	nodes, err := p.store.Nodes(ctx)
@@ -333,7 +350,7 @@ func (p *Plane) Nodes(ctx context.Context) ([]NodeStatus, error) {
 			ID: n.ID, Hostname: n.Hostname, TailscaleID: n.TailscaleID,
 			Fingerprint: keys.Fingerprint(n.PublicKey), LastSeen: n.LastSeen,
 			PairedAt: n.PairedAt, KeyRotatedAt: n.KeyRotatedAt, Profile: n.Profile,
-			Tags: n.Tags, Note: n.Note,
+			Tags: nodeTags(n.Tags, n.ID == localID), Note: n.Note,
 		}
 		if s := p.sessions[n.ID]; s != nil {
 			st.Online, st.Since = true, s.since

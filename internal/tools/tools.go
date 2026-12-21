@@ -26,6 +26,7 @@ const (
 	Context     = "fleet.context"
 	Snapshot    = "fleet.snapshot"
 	Metrics     = "fleet.metrics"
+	Storage     = "fleet.storage"
 	Exec        = "fleet.exec"
 	ExecMany    = "fleet.exec_many"
 	Job         = "fleet.job"
@@ -49,6 +50,7 @@ var All = []Tool{
 	{Context, "Return a node's profile and its FLEET.md", OnPlane, true},
 	{Snapshot, "One-call health overview of a node", OnNode, true},
 	{Metrics, "A node's CPU, memory, disk and network over time", OnPlane, false},
+	{Storage, "Disk space across nodes, and what takes it in a directory", OnNode, false},
 	{Exec, "Run a command, a list of commands, or a script on a node", OnNode, true},
 	{ExecMany, "Run the same command on several nodes in parallel", OnNode, true},
 	{Job, "Check, wait on, tail or cancel a background job", OnNode, true},

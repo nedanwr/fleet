@@ -178,6 +178,37 @@ type SnapshotRequest struct {
 	Reason  string `json:"reason,omitempty"`
 }
 
+// StorageLimit is how long a storage scan measures before it returns what
+// it has as partial; StorageTop is how many entries it returns.
+const (
+	StorageLimit = 35 * time.Second
+	StorageTop   = 20
+)
+
+// StorageRequest asks what takes the space directly inside a directory.
+type StorageRequest struct {
+	Path    string `json:"path"` // relative paths are under the workspace
+	Elevate bool   `json:"elevate,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// StorageResult answers a StorageRequest. Sizes are in bytes: space on disk
+// on Unix, file length on Windows.
+type StorageResult struct {
+	Path       string         `json:"path"` // the directory, links resolved
+	Total      uint64         `json:"total"`
+	Entries    []StorageEntry `json:"entries"`    // the StorageTop largest, largest first
+	Unreadable int            `json:"unreadable"` // files or folders that could not be read
+	Partial    bool           `json:"partial"`    // StorageLimit cut the scan short
+}
+
+// StorageEntry is one entry of a scanned directory, with everything beneath
+// it.
+type StorageEntry struct {
+	Name string `json:"name"`
+	Size uint64 `json:"size"`
+}
+
 // ReadRequest reads part of a file. Relative paths are taken from the
 // node's workspace; a leading ~ is the run identity's home.
 type ReadRequest struct {

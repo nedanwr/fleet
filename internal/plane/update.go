@@ -276,7 +276,7 @@ func (p *Plane) UpdateNode(ctx context.Context, ref string) (gateway.UpdateResul
 		err = p.awaitUpdated(ctx, t, old, bin.Version, &res)
 	}
 	cmd := fmt.Sprintf("update %s -> %s", t.Profile.Software, to)
-	return res, p.auditAdmin(ctx, t, "node.update", cmd, start, err,
+	return res, p.auditAdmin(ctx, t, "node.update", cmd, false, start, err,
 		"update itself; reinstall it from the dashboard's Add machine page")
 }
 

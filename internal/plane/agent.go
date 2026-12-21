@@ -88,6 +88,7 @@ func (p *Plane) MCP() *mcp.Server {
 		{tools.Context, schema(nodeArg{}), descContext, ro, p.toolContext},
 		{tools.Snapshot, schema(snapshotArgs{}), descSnapshot, ro, p.toolSnapshot},
 		{tools.Metrics, schema(metricsArgs{}), descMetrics, ro, p.toolMetrics},
+		{tools.Storage, schema(storageArgs{}), descStorage, ro, p.toolStorage},
 		{tools.Exec, schema(execArgs{}), descExec, mutating, p.toolExec},
 		{tools.ExecMany, schema(execManyArgs{}), descExecMany, mutating, p.toolExecMany},
 		{tools.Job, schema(jobArgs{}), descJob, mutating, p.toolJob},
@@ -424,7 +425,7 @@ func callErr(t *target, err error) error {
 
 // --- fleet_machines and fleet_context ---
 
-const descMachines = `List the machines (nodes) in the fleet: online status, OS and version, arch, shell, run identity, toolchains, tags and each node's FLEET.md note from the user. Answered from cached profiles, so it is instant. Call this first, and read the notes before acting on a node.`
+const descMachines = `List the machines (nodes) in the fleet: online status, OS and version, arch, shell, run identity, toolchains, tags (the plane's own machine has the built-in tag "plane") and each node's FLEET.md note from the user. Answered from cached profiles, so it is instant. Call this first, and read the notes before acting on a node.`
 
 type machinesArgs struct {
 	Tag        string `json:"tag" desc:"Only nodes with this tag"`

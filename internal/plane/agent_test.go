@@ -30,10 +30,13 @@ import (
 )
 
 // TestMain lets the test binary stand in for the node binary's hidden
-// env-dump command, which the runner's shell wrapper calls.
+// env-dump and storage-scan commands, which the runner calls.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == runner.EnvDumpCommand {
 		os.Exit(runner.EnvDump(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == runner.StorageScanCommand {
+		os.Exit(runner.StorageScan(os.Args[2:]))
 	}
 	os.Exit(m.Run())
 }
@@ -356,6 +359,82 @@ func TestAgentMetrics(t *testing.T) {
 		get("/admin/nodes/node-m/metrics?"+q, 400).Body.Close()
 	}
 	get("/admin/nodes/nope/metrics", 404).Body.Close()
+}
+
+// fleet_storage shows every node's disks, a node without a sample too, and
+// sizes a directory's entries; an odd path reaches the scan as data only.
+func TestAgentStorage(t *testing.T) {
+	h := newHarness(t)
+	_, old := h.pair()
+	h.dev.set("ts-2")
+	h.startNode("node-s")
+	if r := h.tool("fleet_storage", map[string]any{"node": "node-s"}); !strings.Contains(r.text, "no disk sample yet; pass a path") {
+		t.Fatalf("no sample: %+v", r)
+	}
+	root := t.TempDir()
+	ns, _ := h.p.Nodes(context.Background())
+	for _, n := range ns {
+		if n.Hostname == "node-s" {
+			h.st.PutMetrics(context.Background(), n.ID, time.Now(), gateway.Metrics{Disks: []gateway.Disk{{Path: root, Total: 4 << 30, Used: 1 << 30}}})
+		}
+	}
+	h.mustTool("fleet_storage", map[string]any{}, "node-s (sampled ", "1.0GB used, 3.0GB free of 4.0GB (25%)", "no metrics yet")
+
+	odd := filepath.Join(root, "-a b; $(touch pwned) 'q'")
+	os.Mkdir(odd, 0o755)
+	os.WriteFile(filepath.Join(odd, "f"), make([]byte, 3<<20), 0o644)
+	os.WriteFile(filepath.Join(odd, "one"), []byte("1"), 0o644)
+	os.WriteFile(filepath.Join(root, "small"), make([]byte, 1<<20), 0o644)
+	out := h.mustTool("fleet_storage", map[string]any{"node": "node-s"}, "node-s (sampled ", "in all; largest entries:") // the disk's root
+	if i, j := strings.Index(out, odd[len(root)+1:]), strings.Index(out, "small"); i < 0 || j < i {
+		t.Fatalf("entries not largest first:\n%s", out)
+	}
+	if r := h.tool("fleet_storage", map[string]any{"node": "node-s", "path": filepath.Join(root, "nope")}); !r.isError {
+		t.Fatalf("missing directory: %+v", r)
+	}
+
+	admin := httptest.NewServer(h.p.AdminHandler())
+	defer admin.Close()
+	get := func(method, path, body string, want int, v any) {
+		t.Helper()
+		req, _ := http.NewRequest(method, admin.URL+path, strings.NewReader(body))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil || res.StatusCode != want {
+			t.Fatalf("%s %s: %v %+v", method, path, err, res)
+		}
+		defer res.Body.Close()
+		json.NewDecoder(res.Body).Decode(v)
+	}
+	var du plane.DirUsage
+	b, _ := json.Marshal(map[string]string{"path": odd})
+	get("POST", "/admin/nodes/node-s/storage", string(b), 200, &du)
+	if len(du.Entries) != 2 || du.Entries[0].Name != "f" || du.Entries[1].Name != "one" || du.Total < 3<<20+1 || du.Partial {
+		t.Fatalf("admin storage %+v", du)
+	}
+	if _, err := os.Stat(filepath.Join(odd, "pwned")); err == nil {
+		t.Fatal("the path ran as a command")
+	}
+	var nodes []plane.NodeDisks
+	get("GET", "/admin/storage", "", 200, &nodes)
+	if len(nodes) != 2 || len(nodes[0].Disks) == 0 || nodes[0].Stale || nodes[1].ID != old.NodeID || !nodes[1].Stale || len(nodes[1].Disks) != 0 {
+		t.Fatalf("admin fleet storage %+v", nodes)
+	}
+	get("POST", "/admin/nodes/node-s/storage", `{"path":"secret://x"}`, 400, &du)
+	get("POST", "/admin/nodes/node-s/storage", `{"path":"`+strings.Repeat("a", 4097)+`"}`, 400, &du)
+	get("POST", "/admin/nodes/"+old.NodeID+"/storage", `{}`, 503, &du)
+
+	// A node older than beta.6 does not know the call: the answer and the
+	// audit log say to update it.
+	h.dev.set("ts-3")
+	h.startNodeWith("node-old", func(c *node.Client) {
+		c.Handler = func(context.Context, *node.Call) (any, error) {
+			return nil, proto.Errorf(proto.CodeUnsupported, "unknown")
+		}
+	})
+	get("POST", "/admin/nodes/node-old/storage", `{"path":"/"}`, 501, &du)
+	if es, _ := h.st.Audit(context.Background(), store.AuditQuery{Limit: 1}); len(es) != 1 || !strings.Contains(es[0].Error, "needs fleet-node v0.1.0-beta.6") {
+		t.Fatalf("audit %+v", es)
+	}
 }
 
 func TestMCPOverHTTP(t *testing.T) {

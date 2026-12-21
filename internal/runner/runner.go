@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/gateway"
@@ -44,9 +45,10 @@ type Options struct {
 	// Workspace is the default working directory and the base for
 	// relative paths. Defaults to ~/workspace.
 	Workspace string
-	// Self is an executable that implements EnvDumpCommand (the node
-	// binary). Without it, shell sessions cannot carry state between
-	// commands. Defaults to os.Executable().
+	// Self is an executable that implements EnvDumpCommand and
+	// StorageScanCommand (the node binary). Without it, shell sessions
+	// cannot carry state between commands and storage scans fail.
+	// Defaults to os.Executable().
 	Self     string
 	Elevator Elevator
 	Logger   *slog.Logger
@@ -65,6 +67,7 @@ type Runner struct {
 	tailCap   int
 	hashes    xfer.HashCache // file hashes of sync destinations
 	syncMu    sync.Mutex     // guards rewriting sync markers
+	scanning  atomic.Bool    // a storage scan runs; one at a time
 
 	envMu   sync.Mutex
 	envAt   time.Time
@@ -137,6 +140,8 @@ func (r *Runner) Handle(ctx context.Context, call *node.Call) (any, error) {
 		return on(ctx, call, r.shell)
 	case tools.Snapshot:
 		return on(ctx, call, r.snapshot)
+	case tools.Storage:
+		return on(ctx, call, r.storage)
 	case tools.Read:
 		return on(ctx, call, r.read)
 	case tools.Write:
@@ -186,6 +191,21 @@ func (r *Runner) path(p string) (string, error) {
 		p = filepath.Join(r.workspace, p)
 	}
 	return filepath.Clean(p), nil
+}
+
+// join is path without its final clean, for a caller that resolves links
+// first: a .. after a link then leaves where the link leads.
+func (r *Runner) join(p string) (string, error) {
+	sep := string(filepath.Separator)
+	switch {
+	case strings.ContainsRune(p, 0) || p == "" || p == "~":
+		return r.path(p)
+	case strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`):
+		return filepath.Clean(r.home) + sep + p[2:], nil
+	case !filepath.IsAbs(p):
+		return r.workspace + sep + p, nil
+	}
+	return p, nil
 }
 
 // env returns the environment commands start from: a login shell's, cached

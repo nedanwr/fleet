@@ -86,6 +86,8 @@ func run(args []string) int {
 		err = runWorker(rest)
 	case runner.EnvDumpCommand: // run by wrapped commands; see package runner
 		return runner.EnvDump(rest)
+	case runner.StorageScanCommand: // run elevated by storage scans
+		return runner.StorageScan(rest)
 	case "service":
 		err = service(rest)
 	case "config":

@@ -243,12 +243,29 @@ func TestLocalNode(t *testing.T) {
 	handle := match(t, handleRE, got)
 	// A remote token may use other nodes, but not this one, not even in "all".
 	h.startNode(other)
+	// The local node has the built-in tag "plane". The dashboard sends it back
+	// unstored; one stored on another node (an old database) is ignored,
+	// except by secret scopes, which keep matching stored tags.
+	if h.st.SetTags(ctx, mustNodeID(t, h, other), []string{"plane"}) != nil || h.p.SetSecret(ctx, "old", []byte("tagged-value"), []string{"tag:plane"}) != nil {
+		t.Fatal("storing tag plane")
+	}
+	h.mustTool("fleet_secrets_list", map[string]any{"node": other}, "secret://old")
+	h.mustTool("fleet_secrets_list", map[string]any{"node": id}, "No secrets")
+	rec := httptest.NewRecorder()
+	h.p.AdminHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/admin/nodes/"+id+"/tags", strings.NewReader(`{"tags":["plane","gpu"]}`)))
+	if n, _ := h.st.Node(ctx, id); rec.Code != 200 || strings.Join(n.Tags, ",") != "gpu" {
+		t.Fatalf("saving the local node's tags: %d %s, stored %v", rec.Code, rec.Body, n.Tags)
+	}
+	if got := h.mustTool("fleet_machines", map[string]any{"tag": "plane"}, "tags: plane, gpu"); strings.Contains(got, other) {
+		t.Fatalf("tag plane lists another node: %s", got)
+	}
+	h.mustTool("fleet_exec_many", map[string]any{"nodes": []string{"tag:plane"}, "command": "echo hi"}, "1 node(s)", "=== "+host)
 	remote := func(name string, args any) string {
 		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 			"params": map[string]any{"name": name, "arguments": args}})
 		return string(h.p.MCP().Handle(plane.WithVia(ctx, "token:laptop"), b))
 	}
-	for _, args := range []map[string]any{{"node": id}, {"node": host}, {"nodes": []string{"all"}}} {
+	for _, args := range []map[string]any{{"node": id}, {"node": host}, {"nodes": []string{"all"}}, {"nodes": []string{"tag:plane"}}} {
 		args["command"] = "echo hi from local"
 		tool := map[bool]string{true: "fleet_exec_many", false: "fleet_exec"}[args["nodes"] != nil]
 		if got := remote(tool, args); !strings.Contains(got, "remote MCP tokens cannot use") {
@@ -263,6 +280,9 @@ func TestLocalNode(t *testing.T) {
 	}
 	if got := remote("fleet_exec", map[string]any{"node": other, "command": "echo 'hi from other'"}); !strings.Contains(got, "hi from other") {
 		t.Fatalf("remote exec on another node: %s", got)
+	}
+	if got := remote("fleet_storage", map[string]any{}); !strings.Contains(got, other) || strings.Contains(strings.ReplaceAll(got, other, ""), host) {
+		t.Fatalf("remote fleet storage shows the plane's machine: %s", got)
 	}
 	// Nor one the plane judges to run on its machine, by tailnet address
 	// (none counts as ours) or hostname, or cannot judge yet; a local agent may.

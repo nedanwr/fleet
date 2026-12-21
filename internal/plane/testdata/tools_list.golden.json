@@ -7,7 +7,7 @@
         "annotations": {
           "readOnlyHint": true
         },
-        "description": "List the machines (nodes) in the fleet: online status, OS and version, arch, shell, run identity, toolchains, tags and each node's FLEET.md note from the user. Answered from cached profiles, so it is instant. Call this first, and read the notes before acting on a node.",
+        "description": "List the machines (nodes) in the fleet: online status, OS and version, arch, shell, run identity, toolchains, tags (the plane's own machine has the built-in tag \"plane\") and each node's FLEET.md note from the user. Answered from cached profiles, so it is instant. Call this first, and read the notes before acting on a node.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -91,6 +91,31 @@
           "additionalProperties": false
         },
         "name": "fleet_metrics"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "Disk space across the fleet, and what takes it. With no node: every node's disks from its latest metrics sample, fullest first. With a node: its disks and the 20 largest entries directly inside a directory (default: the root of its fullest disk), each with everything beneath it. The directory itself may be a link and is resolved; inside it, the scan does not follow links and stays on one filesystem. It runs on demand and stops after 35 seconds with what it has; pass elevate=true to also measure what the node's user cannot read.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID; omit for every node's disks"
+            },
+            "path": {
+              "type": "string",
+              "description": "Directory to break down; relative paths are under the node's workspace"
+            },
+            "elevate": {
+              "type": "boolean",
+              "description": "Scan as root/SYSTEM, to measure what the node's user cannot read"
+            }
+          },
+          "additionalProperties": false
+        },
+        "name": "fleet_storage"
       },
       {
         "annotations": {

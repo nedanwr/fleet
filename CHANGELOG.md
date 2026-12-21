@@ -7,11 +7,13 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 ### Upgrading from beta.5
 
 - The plane's database moves to schema version 5 on its first start. An older plane then refuses to start on it ("database schema v5 is newer than this build").
-- Nodes send metrics only once they run this release; update them with `fleet node update --all`. A beta.6 node connected to an older plane sends one sample per connection, which that plane refuses as unsupported, and then stops.
+- Nodes send metrics, and can measure storage, only once they run this release; update them with `fleet node update --all`. A beta.6 node connected to an older plane sends one sample per connection, which that plane refuses as unsupported, and then stops.
 
 ### Added
 
 - Nodes send their load to the plane every 30 seconds: CPU usage, load average, memory, swap, used space per local disk (on Linux, each filesystem on a device under `/dev/`, and ZFS, once), network traffic (of the network adapters, such as Ethernet, Wi-Fi or a virtual machine's network card; not loopback, bridges or tunnels such as Tailscale, so traffic isn't counted twice) and uptime. Windows nodes have no load average. The plane keeps the samples for a day, then 5-minute averages for 30 days, and deletes them with the node. `fleet_metrics` shows a node's latest sample and its history over a window (1 hour unless asked, up to 30 days), also for a node that is offline. The admin API serves the same at `GET /admin/nodes/{id}/metrics?window=24h&points=60`, for the dashboard to come.
+- `fleet_storage` shows every node's disks from its latest sample (used, free, total, percent and the sample's age), fullest first, with nodes that sent none or none lately marked as such; a remote MCP token does not see the plane's own machine. Given a node, it also measures on demand the 20 largest entries of a directory (by default the root of the node's fullest disk; on macOS, `/` means the data volume), each with everything beneath it, plus their total and how many files or folders could not be read. The directory itself may be a link or Windows junction and is resolved; inside it, the scan does not follow links and stays on one filesystem. The node measures it itself, as its user, or elevated through its supervisor and elevation setting when asked; it stops after 35 seconds with what it has. The admin API serves the same at `GET /admin/storage` and `POST /admin/nodes/{id}/storage` with `{"path": "...", "elevate": true}`.
+- The plane's own machine (its local node) has the built-in tag `plane`, so `tag:plane` selects it in tools; remote MCP tokens are still refused that machine. The tag is not stored: saving tags drops `plane`, and a `plane` tag stored on another node by an earlier release is ignored, except by secret scopes, which match stored tags only. `fleet plane tag` prints the tags the node has after saving.
 
 ### Known limits
 
@@ -20,6 +22,13 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 - Windows disk figures are what the node's user may use: on a volume with a disk quota, the quota is shown as the disk.
 - In a container, the overlay root filesystem is not listed among the disks.
 - A node reports at most its 64 largest disks, fewer if their paths are very long.
+- A storage scan that reaches its 35-second limit lists the entry it was measuring with what it had measured by then, and leaves out the entries after it. A whole 1 TB home folder on a Mac takes well over the limit, so scan a folder further down.
+- On Windows, a storage scan counts each file's size rather than the space it takes on disk, so compressed and sparse files count in full, and a file with several hard links counts once per link; links, junctions and other reparse points, including files kept only in the cloud (OneDrive), count as nothing.
+- A storage scan counts a bind mount of a folder on the same device twice, and skips btrfs subvolumes as other filesystems.
+- On a node set to approve elevation, an elevated storage scan awaiting approval blocks other storage scans on that node until it is answered or expires (after 5 minutes by default).
+- Past 100,000 hard-linked files, a storage scan counts each further link in full, so its total can be too high.
+- A storage scan stuck uninterruptibly on a hard network mount cannot be killed, and storage scans on that node stay refused until the mount recovers or the node restarts.
+- A storage scan running when a node stops or restarts can outlive it for up to 35 seconds, and the restarted node may start another alongside it.
 
 ## v0.1.0-beta.5 (2026-12-21)
 
