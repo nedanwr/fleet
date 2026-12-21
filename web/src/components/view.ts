@@ -2,15 +2,20 @@ import type { Html } from "@effect/ui/html"
 import { Cause } from "effect"
 import type { NodeStatus } from "../domain/Fleet.ts"
 
-// How long ago an RFC 3339 time was, briefly: "12s", "5m", "3h", "2d".
+// Elapsed time since an RFC 3339 timestamp, e.g. "12s", "5m", "3h", "1d 1h", "2d".
 export const ago = (iso: string | undefined, now: number = Date.now()): string => {
   if (iso === undefined) return ""
   const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000))
   if (s < 60) return `${s}s`
   if (s < 3600) return `${Math.floor(s / 60)}m`
-  if (s < 48 * 3600) return `${Math.floor(s / 3600)}h`
-  return `${Math.floor(s / 86400)}d`
+  const hours = Math.floor(s / 3600)
+  if (hours < 24) return `${hours}h`
+  const rest = hours % 24
+  return `${Math.floor(hours / 24)}d` + (rest ? ` ${rest}h` : "")
 }
+
+export const PlaneHostTag = <M>(h: Html.H<M>) =>
+  h.span.class("tag", "plane-tag").attr("title", "Runs the plane").children("plane")
 
 export const statusText = (node: NodeStatus): string =>
   node.online
@@ -48,16 +53,18 @@ export const failureMessage = (cause: Cause.Cause<unknown>): string => {
 export const Icon = <M>(h: Html.H<M>, d: string) =>
   h.svg.attrs({ viewBox: "0 0 24 24", "aria-hidden": "true" }).children(h.path.attr("d", d))
 
-const colors = [
-  "#89d6b5", "#efdb79", "#c6cc80", "#82ced5", "#df9fba", "#bfa8e3", "#efbd72",
-  "#aab2e4", "#93c5e4", "#9bd48b", "#f2a6ab", "#ef9381", "#ffa56e"
-]
+const emblems = [
+  ["#80d6d6", "M2 16C7 16 7 5 15 5q5 0 7 5c-6-3-10 4-4 6M2 20q3 0 5-2 5 4 10 0 2 2 5 2"],
+  ["#c5a2ef", "M5 12a7 7 0 1 0 14 0 7 7 0 1 0-14 0M5 12C-6 23 26 10 21 7q-1-1-4 0"],
+  ["#e0e595", "M7 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"],
+  ["#82b9f5", "M1 19 9 5l8 14ZM13 12l3-5 7 12h-6M6 11l3 2 3-2"],
+  ["#ed9ecc", "M4 17C1 5 15 7 21 3c0 12-5 19-15 16M2 22l13-12"],
+  ["#d8c5b4", "M14 2 4 14h7l-1 8 10-12h-7Z"]
+] as const
 
-export const MachineTile = <M>(h: Html.H<M>, node: NodeStatus) => {
-  let hash = 0
-  for (const c of node.id) hash = (hash * 31 + c.charCodeAt(0)) >>> 0
-  return h.span.class("tile").attr("aria-hidden", "true").style({ color: colors[hash % colors.length] })
-    .children(node.hostname.charAt(0).toUpperCase())
+export const MachineTile = <M>(h: Html.H<M>, index: number) => {
+  const [color, path] = emblems[index % emblems.length] ?? emblems[0]
+  return h.span.class("tile").style({ color }).children(Icon(h, path))
 }
 
 export const Live = <M>(h: Html.H<M>) =>

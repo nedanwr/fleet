@@ -21,7 +21,6 @@ export const AppMessage = UiSchema.TaggedEnum({
 const nav = [
   ["Machines", AppRoute.Machines(), "M3 4h18v13H3zM12 17v3m-4 0h8"],
   ["Audit log", AppRoute.Audit(), "M2 12h5l3-8 4 16 3-8h5"],
-  ["Connect agent", AppRoute.Connect(), "M9 15l6-6M7 10l-3 3a5 5 0 0 0 7 7l3-3m-4-10 3-3a5 5 0 0 1 7 7l-3 3"],
   ["Plane", AppRoute.Plane(), "M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"]
 ] as const
 
@@ -45,7 +44,7 @@ export const AppNoDeps = Html.component({
   ],
   head: () => [Head.titleTemplate((title) => `${title} · Fleet`), HtmlHead.lang("en")],
   view: (h, { route }) => {
-    const current = route._tag === "Machine" ? "Machines" : route._tag
+    const current = route._tag === "Machine" ? "Machines" : route._tag === "Connect" ? "Plane" : route._tag
     const plane = AsyncResult.isSuccess(h.queries.plane) ? h.queries.plane.value : undefined
     const updateAvailable = AsyncResult.isSuccess(h.queries.update) && h.queries.update.value.available
     return h.div.children(

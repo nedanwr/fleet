@@ -3,7 +3,7 @@ import { Html } from "@effect/ui/html"
 import { RadioGroup } from "@effect/ui-kit"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { ago, Badge, failureMessage, formatTime, Live, MachineTile, StatusDot, statusText } from "../../components/view.ts"
+import { ago, Badge, failureMessage, formatTime, Live, MachineTile, PlaneHostTag, StatusDot, statusText } from "../../components/view.ts"
 import { AuditTag, type NodeStatus, NodesTag, type Profile, runsAsRoot } from "../../domain/Fleet.ts"
 import { GetPlane, ListAudit, ListNodes } from "../../queries.ts"
 import { AppRoute } from "../../routes.ts"
@@ -123,7 +123,7 @@ const elevationItems = [
 
 // Tags as typed: "web, prod db" is ["web", "prod", "db"].
 const parseTags = (text: string): ReadonlyArray<string> =>
-  text.split(/[\s,]+/).map((t) => t.trim().toLowerCase()).filter((t) => t !== "")
+  text.split(/[\s,]+/).map((t) => t.trim().toLowerCase()).filter((t) => t !== "" && t !== "plane")
 
 const MachinePageDef = Html.component({
   name: "MachinePage",
@@ -291,10 +291,13 @@ const noteView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | n
   )
 })
 
-const tagsView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | null) => {
-  const saved = (node.tags ?? []).join(", ")
+const tagsView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | null, isLocal: boolean) => {
+  const saved = (node.tags ?? []).filter((t) => t !== "plane").join(", ")
   return h.section.children(
     h.h2("Tags"),
+    (node.tags?.includes("plane") || isLocal) && h.p.class("muted", "small").children(
+      PlaneHostTag(h), "Built in and permanent wherever the plane runs. Agents select it with ", h.code("tag:plane"), "."
+    ),
     h.p.class("muted").children("Agents can pick machines by tag, and secrets can be scoped to one."),
     h.form.class("inline").on("submit", MachinePageMessage.SubmittedTags()).children(
       h.input.attrs({ "aria-label": "Tags", placeholder: "linux, ci" }).value(draft ?? saved)
@@ -408,11 +411,10 @@ export const MachinePageNoDeps = MachinePageDef.make({
           h.header.class("page-head").children(
             h.div.class("machine-head").children(
               h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("back").children("← All machines"),
-              h.h1.class("machine").children(MachineTile(h, node), node.hostname),
+              h.h1.class("machine").children(MachineTile(h, nodes.indexOf(node)), node.hostname),
               h.p.class("machine-meta").children(
                 StatusDot(h, node.online), h.span(statusText(node)),
                 p.os_version !== undefined && h.span(p.os_version),
-                isLocal && Badge(h, "neutral").children("this machine"),
                 h.span.class("mono").attr("title", "Node ID").children(node.id)
               )
             ),
@@ -431,7 +433,7 @@ export const MachinePageNoDeps = MachinePageDef.make({
             h.div.class("stack").children(
               noteView(h, node, model.noteDraft),
               ElevationCard(h, node),
-              tagsView(h, node, model.tagsDraft)
+              tagsView(h, node, model.tagsDraft, isLocal)
             ),
             h.div.class("stack").children(
               h.section.children(

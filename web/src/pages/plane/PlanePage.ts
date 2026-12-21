@@ -6,12 +6,13 @@ import { ago, Badge, failureMessage, formatTime } from "../../components/view.ts
 import {
   ApiError,
   AuditTag,
+  McpTokensTag,
   type NodeReleaseStatus,
   type PlaneInfo,
   PlaneTag,
   type PlaneUpdateStatus
 } from "../../domain/Fleet.ts"
-import { GetPlane, GetPlaneUpdate } from "../../queries.ts"
+import { GetPlane, GetPlaneUpdate, ListMcpTokens } from "../../queries.ts"
 import { AppRoute } from "../../routes.ts"
 import { FleetApi } from "../../services/FleetApi.ts"
 
@@ -21,8 +22,26 @@ export const PlanePageMessage = UiSchema.TaggedEnum({
   FailedCheck: { reason: Schema.String },
   ClickedUpdate: { startedAt: Schema.String },
   SucceededUpdatePlane: { message: Schema.String },
-  FailedUpdatePlane: { reason: Schema.String }
+  FailedUpdatePlane: { reason: Schema.String },
+  ClickedRevokeToken: { id: Schema.String },
+  SucceededRevokeMcpToken: {},
+  FailedRevokeMcpToken: { reason: Schema.String }
 })
+
+export class RevokeMcpToken extends Command.Service<RevokeMcpToken>()("plane/RevokeMcpToken", {
+  args: { id: Schema.String },
+  success: PlanePageMessage,
+  invalidates: () => [McpTokensTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ id }) =>
+      api.revokeMcpToken(id).pipe(Effect.match({
+        onSuccess: () => PlanePageMessage.SucceededRevokeMcpToken(),
+        onFailure: (e) => PlanePageMessage.FailedRevokeMcpToken({ reason: e.message })
+      }))
+  }))
+}
 
 export class CheckPlaneUpdate extends Command.Service<CheckPlaneUpdate>()("plane/CheckPlaneUpdate", {
   args: {},
@@ -98,6 +117,7 @@ export class UpdatePlane extends Command.Service<UpdatePlane>()("plane/UpdatePla
 const PlanePageDef = Html.component({
   name: "PlanePage",
   model: Schema.Struct({
+    revokeError: Schema.NullOr(Schema.String),
     checkError: Schema.NullOr(Schema.String),
     notice: Schema.NullOr(Schema.String),
     error: Schema.NullOr(Schema.String)
@@ -105,6 +125,7 @@ const PlanePageDef = Html.component({
   message: PlanePageMessage,
   queries: {
     plane: { query: GetPlane, args: () => ({}) },
+    tokens: { query: ListMcpTokens, args: () => ({}) },
     update: { query: GetPlaneUpdate, args: () => ({}) }
   }
 })
@@ -200,7 +221,7 @@ const factsCard = PlanePageDef.fragment((h, plane: PlaneInfo) => {
 })
 
 export const PlanePageNoDeps = PlanePageDef.make({
-  init: () => ({ notice: null, error: null, checkError: null }),
+  init: () => ({ notice: null, error: null, checkError: null, revokeError: null }),
   update: {
     ClickedCheck: ($) => $.evolve({ notice: null, error: null, checkError: null }).run(CheckPlaneUpdate.make({})),
     SucceededCheck: ($) => $.model,
@@ -208,7 +229,10 @@ export const PlanePageNoDeps = PlanePageDef.make({
     ClickedUpdate: ($, { startedAt }) =>
       $.evolve({ notice: null, error: null, checkError: null }).run(UpdatePlane.make({ startedAt })),
     SucceededUpdatePlane: ($, { message }) => $.evolve({ notice: message }),
-    FailedUpdatePlane: ($, { reason }) => $.evolve({ error: reason })
+    FailedUpdatePlane: ($, { reason }) => $.evolve({ error: reason }),
+    ClickedRevokeToken: ($, { id }) => $.evolve({ revokeError: null }).run(RevokeMcpToken.make({ id })),
+    SucceededRevokeMcpToken: ($) => $.model,
+    FailedRevokeMcpToken: ($, { reason }) => $.evolve({ revokeError: reason })
   },
   head: () => [Head.title("Plane")],
   view: (h, model) =>
@@ -227,14 +251,44 @@ export const PlanePageNoDeps = PlanePageDef.make({
             softwareCard(h, plane, h.queries.update, model.checkError),
             factsCard(h, plane)
           )
-      })
+      }),
+      h.section.children(
+        h.div.class("section-head").children(
+          h.h2("Agent access"),
+          h.a.attr("href", AppRoute.print(AppRoute.Connect())).children("Connect an agent")
+        ),
+        model.revokeError !== null && h.p.class("error").attr("role", "alert").children(model.revokeError),
+        AsyncResult.match(h.queries.tokens, {
+          onInitial: () => h.p.class("muted").children("Loading tokens…"),
+          onFailure: ({ cause }) => h.p.class("error").children(failureMessage(cause)),
+          onSuccess: ({ value: tokens }) =>
+            tokens.length === 0
+              ? h.p.class("muted").children("No remote agents have access tokens.")
+              : h.table.class("table", "tokens").children(
+                h.thead(h.tr(h.th("Token"), h.th("Created"), h.th("Last used"), h.th(""))),
+                h.tbody(tokens.map((t) =>
+                  h.tr.key(t.id).children(
+                    h.td(h.strong(t.name), " ", h.code.class("muted").children(t.id)),
+                    h.td.attr("data-label", "Created").children(formatTime(t.created)),
+                    h.td.attr("data-label", "Last used").children(t.last_used !== undefined ? `${ago(t.last_used)} ago` : "never"),
+                    h.td.class("right").children(
+                      h.button.attr("type", "button").class("button", "small", "danger")
+                        .disabled(h.isRunning(RevokeMcpToken))
+                        .on("click", PlanePageMessage.ClickedRevokeToken({ id: t.id })).children("Revoke")
+                    )
+                  )
+                ))
+              )
+        })
+      )
     )
 })
 
 export const PlanePage = PlanePageNoDeps.pipe(
   Component.provide(
-    Layer.mergeAll(GetPlane.layer, GetPlaneUpdate.layer, CheckPlaneUpdate.layer, UpdatePlane.layer).pipe(
-      Layer.provide(FleetApi.layerHttp)
-    )
+    Layer.mergeAll(
+      GetPlane.layer, GetPlaneUpdate.layer, CheckPlaneUpdate.layer, UpdatePlane.layer,
+      ListMcpTokens.layer, RevokeMcpToken.layer
+    ).pipe(Layer.provide(FleetApi.layerHttp))
   )
 )

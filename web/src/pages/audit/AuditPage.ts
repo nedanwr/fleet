@@ -2,13 +2,14 @@ import { Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Badge, failureMessage, formatTime, Live } from "../../components/view.ts"
+import { ago, Badge, failureMessage, formatTime, Live } from "../../components/view.ts"
 import type { AuditEntry } from "../../domain/Fleet.ts"
 import { ListAudit, ListNodes } from "../../queries.ts"
 import { machineUrl } from "../../routes.ts"
 import { FleetApi } from "../../services/FleetApi.ts"
 
 export const AuditPageMessage = UiSchema.TaggedEnum({
+  ToggledEntry: { id: Schema.Number },
   PickedNode: { node: Schema.String }
 })
 
@@ -18,16 +19,17 @@ const duration = (ms: number) => ms < 1000 ? `${ms} ms` : ms < 60_000 ? `${(ms /
 
 export const AuditPageNoDeps = Html.component({
   name: "AuditPage",
-  model: Schema.Struct({ node: Schema.String }),
+  model: Schema.Struct({ node: Schema.String, expanded: Schema.NullOr(Schema.Number) }),
   message: AuditPageMessage,
   queries: {
     audit: { query: ListAudit, args: ({ model }) => ({ node: model.node, limit: 200 }) },
     nodes: { query: ListNodes, args: () => ({}) }
   }
 }).make({
-  init: () => ({ node: "" }),
+  init: () => ({ node: "", expanded: null }),
   update: {
-    PickedNode: ($, { node }) => $.evolve({ node })
+    ToggledEntry: ($, { id }) => $.evolve({ expanded: $.model.expanded === id ? null : id }),
+    PickedNode: ($, { node }) => $.evolve({ node, expanded: null })
   },
   head: () => [Head.title("Audit log")],
   view: (h, model) => {
@@ -37,22 +39,30 @@ export const AuditPageNoDeps = Html.component({
         : e.exit_code === undefined
         ? h.span.class("muted").children("—")
         : Badge(h, e.exit_code === 0 ? "good" : "danger").children(String(e.exit_code))
-      return h.tr.key(String(e.id)).children(
-        h.td.class("nowrap", "mono").children(formatTime(e.at)),
-        h.td.class("small", "nowrap").children(via(e.via)),
-        h.td.class("mono", "tool").children(e.tool.replace(/^fleet\./, "")),
-        h.td.class("nowrap").children(
+      const expanded = model.expanded === e.id
+      const tool = e.tool.replace(/^fleet\./, "")
+      const time = formatTime(e.at)
+      return h.tr.key(String(e.id)).class(expanded && "expanded").children(
+        h.td(
           e.node_id !== undefined && e.node_id !== ""
             ? h.a.attr("href", machineUrl(e.node_id)).children(e.hostname ?? e.node_id)
             : h.span.class("muted").children("—")
         ),
-        h.td.class("small", "identity").children(e.identity ?? "", e.elevated === true && Badge(h, "warn").children("elevated")),
-        h.td(result),
-        h.td.class("nowrap", "mono").children(duration(e.duration_ms)),
         h.td.class("cmd-cell").children(
-          h.code.attr("title", e.command ?? "").children(e.command ?? ""),
+          h.button.attr("type", "button").attr("aria-expanded", expanded ? "true" : "false")
+            .attr("title", e.command || tool).on("click", AuditPageMessage.ToggledEntry({ id: e.id }))
+            .children(h.code(e.command || tool)),
+          expanded && h.time.class("mono", "muted").children(time),
           e.error !== undefined && h.div.class("error", "small").children(e.error)
-        )
+        ),
+        h.td(result),
+        h.td.class("mono").attr("title", time).children(`${ago(e.at)} ago`),
+        h.td.class("mono").attr("data-label", "Tool").children(tool),
+        h.td.class("small").attr("data-label", "As").children(
+          e.identity ?? "—", e.elevated === true && Badge(h, "warn").children("elevated")
+        ),
+        h.td.class("small").attr("data-label", "Via").children(via(e.via)),
+        h.td.class("mono").attr("data-label", "Took").children(duration(e.duration_ms))
       )
     }
     return h.div.class("page").children(
@@ -82,20 +92,12 @@ export const AuditPageNoDeps = Html.component({
         onSuccess: ({ value: entries }) =>
           entries.length === 0
             ? h.div.class("empty").children(h.p("No tool calls recorded yet."))
-            : h.div.class("scroll").children(
-              h.table.class("table").children(
-                h.thead(h.tr(
-                  h.th("Time"),
-                  h.th("Via"),
-                  h.th("Tool"),
-                  h.th("Machine"),
-                  h.th("As"),
-                  h.th("Exit"),
-                  h.th("Took"),
-                  h.th("Command")
-                )),
-                h.tbody(entries.map(row))
-              )
+            : h.table.class("table", "audit").children(
+              h.thead(h.tr(
+                h.th("Machine"), h.th("Command"), h.th("Exit"), h.th("Time"),
+                h.th("Tool"), h.th("As"), h.th("Via"), h.th("Took")
+              )),
+              h.tbody(entries.map(row))
             )
       })
     )

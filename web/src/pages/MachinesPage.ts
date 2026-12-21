@@ -2,7 +2,7 @@ import { Command, Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Badge, failureMessage, Icon, Live, MachineTile, platformOf, StatusDot, statusText } from "../components/view.ts"
+import { Badge, failureMessage, Icon, Live, MachineTile, PlaneHostTag, platformOf, StatusDot, statusText } from "../components/view.ts"
 import { AuditTag, type NodeStatus, NodesTag, runsAsRoot, updatableNodes } from "../domain/Fleet.ts"
 import { GetPlane, ListNodes } from "../queries.ts"
 import { FleetApi } from "../services/FleetApi.ts"
@@ -85,13 +85,10 @@ export const MachinesPageNoDeps = Html.component({
       return h.tr.key(node.id).children(
         h.td(
           h.div.class("host-line").children(
-            MachineTile(h, node),
-            h.a.attr("href", machineUrl(node.id)).class("machine").children(
-              node.hostname
-            ),
+            MachineTile(h, nodes.indexOf(node)),
+            h.a.attr("href", machineUrl(node.id)).class("machine").children(node.hostname),
             h.span.class("status").children(
               StatusDot(h, node.online), statusText(node),
-              node.id === localId && Badge(h, "neutral").children("this machine"),
               node.update_available === true &&
                 Badge(h, "warn").children(
                   node.update_target !== undefined ? `update to ${node.update_target}` : "update available"
@@ -117,7 +114,10 @@ export const MachinesPageNoDeps = Html.component({
             ? h.span.class("muted").children("unavailable")
             : Badge(h, p.elevation === "always" ? "warn" : "neutral").children(p.elevation)
         ),
-        h.td((node.tags ?? []).map((t) => h.span.key(t).class("tag").children(t)))
+        h.td(
+          (node.tags?.includes("plane") || node.id === localId) && PlaneHostTag(h),
+          (node.tags ?? []).filter((t) => t !== "plane").map((t) => h.span.key(t).class("tag").children(t))
+        )
       )
     }
     const nodes = AsyncResult.isSuccess(h.queries.nodes) ? h.queries.nodes.value : []

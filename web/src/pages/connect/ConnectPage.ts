@@ -4,9 +4,9 @@ import { Tabs } from "@effect/ui-kit"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { CopyField } from "../../components/CopyField.ts"
-import { ago, failureMessage, formatTime } from "../../components/view.ts"
 import { McpTokenCreated, McpTokensTag } from "../../domain/Fleet.ts"
-import { GetPlane, ListMcpTokens } from "../../queries.ts"
+import { GetPlane } from "../../queries.ts"
+import { AppRoute } from "../../routes.ts"
 import { FleetApi } from "../../services/FleetApi.ts"
 
 const Agent = Schema.Literals(["claude", "codex", "cursor"])
@@ -18,10 +18,7 @@ export const ConnectPageMessage = UiSchema.TaggedEnum({
   UpdatedTokenName: { name: Schema.String },
   SubmittedTokenForm: {},
   SucceededCreateMcpToken: { token: McpTokenCreated },
-  FailedCreateMcpToken: { reason: Schema.String },
-  ClickedRevokeToken: { id: Schema.String },
-  SucceededRevokeMcpToken: {},
-  FailedRevokeMcpToken: { reason: Schema.String }
+  FailedCreateMcpToken: { reason: Schema.String }
 })
 
 export class CreateMcpToken extends Command.Service<CreateMcpToken>()("connect/CreateMcpToken", {
@@ -35,21 +32,6 @@ export class CreateMcpToken extends Command.Service<CreateMcpToken>()("connect/C
       api.createMcpToken(name).pipe(Effect.match({
         onSuccess: (token) => ConnectPageMessage.SucceededCreateMcpToken({ token }),
         onFailure: (e) => ConnectPageMessage.FailedCreateMcpToken({ reason: e.message })
-      }))
-  }))
-}
-
-export class RevokeMcpToken extends Command.Service<RevokeMcpToken>()("connect/RevokeMcpToken", {
-  args: { id: Schema.String },
-  success: ConnectPageMessage,
-  invalidates: () => [McpTokensTag]
-}) {
-  static readonly layer = this.toLayer(Effect.gen(function*() {
-    const api = yield* FleetApi
-    return ({ id }) =>
-      api.revokeMcpToken(id).pipe(Effect.match({
-        onSuccess: () => ConnectPageMessage.SucceededRevokeMcpToken(),
-        onFailure: (e) => ConnectPageMessage.FailedRevokeMcpToken({ reason: e.message })
       }))
   }))
 }
@@ -117,8 +99,7 @@ const ConnectPageDef = Html.component({
   model: ConnectPageModel,
   message: ConnectPageMessage,
   queries: {
-    plane: { query: GetPlane, args: () => ({}) },
-    tokens: { query: ListMcpTokens, args: () => ({}) }
+    plane: { query: GetPlane, args: () => ({}) }
   },
   // A new token is shown once; don't keep it in browser history.
   restore: (model) => ({ ...model, created: null })
@@ -172,18 +153,19 @@ export const ConnectPageNoDeps = ConnectPageDef.make({
         ? $.model
         : $.evolve({ error: null }).run(CreateMcpToken.make({ name: $.model.tokenName.trim() })),
     SucceededCreateMcpToken: ($, { token }) => $.evolve({ created: token, tokenName: "" }),
-    FailedCreateMcpToken: ($, { reason }) => $.evolve({ error: reason }),
-    ClickedRevokeToken: ($, { id }) =>
-      $.evolve({ created: (c) => c !== null && c.id === id ? null : c }).run(RevokeMcpToken.make({ id })),
-    SucceededRevokeMcpToken: ($) => $.model,
-    FailedRevokeMcpToken: ($, { reason }) => $.evolve({ error: reason })
+    FailedCreateMcpToken: ($, { reason }) => $.evolve({ error: reason })
   },
   head: () => [Head.title("Connect an agent")],
   view: (h, model) => {
     const plane = AsyncResult.isSuccess(h.queries.plane) ? h.queries.plane.value : undefined
     const mcpUrl = plane?.mcp_url ?? model.created?.url
     return h.div.class("page").children(
-      h.header.class("page-head").children(h.h1("Connect an agent")),
+      h.header.class("page-head").children(
+        h.div.class("machine-head").children(
+          h.a.attr("href", AppRoute.print(AppRoute.Plane())).class("back").children("← Plane"),
+          h.h1("Connect an agent")
+        )
+      ),
       h.section.children(
         h.h2("An agent on this machine"),
         h.p.class("muted").children(
@@ -218,26 +200,7 @@ export const ConnectPageNoDeps = ConnectPageDef.make({
           mcpUrl === undefined
             ? CopyField(h, { key: "token", props: { text: model.created.token, label: "MCP token" } })
             : agentTabs(h, model, { url: mcpUrl, token: model.created.token })
-        ),
-        AsyncResult.match(h.queries.tokens, {
-          onInitial: () => null,
-          onFailure: ({ cause }) => h.p.class("error").children(failureMessage(cause)),
-          onSuccess: ({ value: tokens }) =>
-            tokens.length > 0 && h.table.class("table").children(
-              h.thead(h.tr(h.th("Token"), h.th("Created"), h.th("Last used"), h.th(""))),
-              h.tbody(tokens.map((t) =>
-                h.tr.key(t.id).children(
-                  h.td(h.strong(t.name), " ", h.span.class("muted", "small").children(t.id)),
-                  h.td.class("small").children(formatTime(t.created)),
-                  h.td.class("small").children(t.last_used !== undefined ? `${ago(t.last_used)} ago` : "never"),
-                  h.td.class("right").children(
-                    h.button.attr("type", "button").class("button", "small", "danger")
-                      .on("click", ConnectPageMessage.ClickedRevokeToken({ id: t.id })).children("Revoke")
-                  )
-                )
-              ))
-            )
-        })
+        )
       )
     )
   }
@@ -245,7 +208,7 @@ export const ConnectPageNoDeps = ConnectPageDef.make({
 
 export const ConnectPage = ConnectPageNoDeps.pipe(
   Component.provide(
-    Layer.mergeAll(GetPlane.layer, ListMcpTokens.layer, CreateMcpToken.layer, RevokeMcpToken.layer)
+    Layer.mergeAll(GetPlane.layer, CreateMcpToken.layer)
       .pipe(Layer.provide(FleetApi.layerHttp))
   )
 )
