@@ -183,6 +183,9 @@ if (-not $__fleet_ok -and $Error.Count -and $Error[0].FullyQualifiedErrorId -in 
 // own, so it cannot reach into the code around it, and under a name, which
 // errors give as their location. It becomes a function because Write-Error
 // names an unnamed script block by its whole text.
+//
+// It sets the exit code without exit, which would discard a table PowerShell
+// still holds back to work out its column widths.
 func psRun(text, after string) string {
 	return psPrelude + `$global:LASTEXITCODE = 0
 $__fleet_ok = $true
@@ -200,7 +203,7 @@ try {
   if ($null -eq $__fleet_rc) { $__fleet_rc = 0 }
   if ($__fleet_rc -eq 0 -and -not $__fleet_ok) { $__fleet_rc = 1 }
 ` + after + `}
-exit $__fleet_rc
+$host.SetShouldExit($__fleet_rc)
 `
 }
 

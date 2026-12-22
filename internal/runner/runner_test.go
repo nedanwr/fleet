@@ -269,6 +269,18 @@ func testPowerShell(t *testing.T, sh shell) {
 		t.Fatalf("failing last statement, run directly: exit %d", cmd.ProcessState.ExitCode())
 	}
 
+	// A table is returned, and the text after it.
+	const table = "[pscustomobject]@{a='cell'}; 'after'"
+	out.Reset()
+	r.runLocal(context.Background(), sh, st, table, &out, io.Discard)
+	argv = sh.direct(table)
+	stdout, _ = exec.Command(argv[0], argv[1:]...).Output()
+	for _, got := range []string{out.String(), string(stdout)} {
+		if _, rest, _ := strings.Cut(got, "cell"); !strings.Contains(rest, "after") {
+			t.Fatalf("table lost: %q", got)
+		}
+	}
+
 	// Errors give their line in the command, not a file of Fleet's.
 	for _, c := range []string{"\nGet-Item nope", "\nif ("} {
 		out.Reset()
