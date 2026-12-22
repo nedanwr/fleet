@@ -284,6 +284,41 @@ func (p *Plane) AdminHandler() http.Handler {
 		nodes, err := p.fleetDisks(r.Context())
 		respond(w, nodes, err)
 	})
+	mux.HandleFunc("PUT /admin/storage/auto", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Enabled      *bool `json:"enabled"`
+			EveryMinutes *int  `json:"every_minutes"`
+		}
+		if !decodeBody(w, r, 1024, &req) {
+			return
+		}
+		if req.Enabled == nil && req.EveryMinutes == nil ||
+			req.EveryMinutes != nil && !slices.Contains(autoScanMinutes, *req.EveryMinutes) {
+			httpError(w, http.StatusBadRequest, "give enabled, every_minutes or both; every_minutes is 30, 60, 360 or 1440")
+			return
+		}
+		start, word := p.now(), "off"
+		set, changed, err := p.setAutoScan(req.Enabled, req.EveryMinutes)
+		if set.Enabled {
+			word = "on"
+		}
+		if changed || err != nil {
+			p.auditPlane(r.Context(), "plane.auto_scan",
+				fmt.Sprintf("automatic storage scans %s, every %d minutes", word, set.EveryMinutes), start, err)
+		}
+		respond(w, set, err)
+	})
+	mux.HandleFunc("GET /admin/nodes/{id}/storage", func(w http.ResponseWriter, r *http.Request) {
+		t, err := p.resolve(r.Context(), r.PathValue("id"))
+		if err != nil {
+			httpError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		p.mu.Lock()
+		scans := append([]AutoScan{}, p.scans[t.ID]...)
+		p.mu.Unlock()
+		writeJSON(w, http.StatusOK, scans)
+	})
 	mux.HandleFunc("POST /admin/nodes/{id}/storage", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Path    string `json:"path"`
@@ -302,7 +337,7 @@ func (p *Plane) AdminHandler() http.Handler {
 			return
 		}
 		start := p.now()
-		du, err := p.storage(r.Context(), t, req.Path, req.Elevate)
+		du, err := p.storage(r.Context(), t.NodeStatus, req.Path, req.Elevate, false)
 		// Unsupported here means an old node; without a supervisor the node
 		// denies elevation itself.
 		if err = p.auditAdmin(r.Context(), t, tools.Storage, strings.TrimSpace("storage "+req.Path), req.Elevate, start, err, ""); err != nil {

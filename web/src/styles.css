@@ -380,6 +380,21 @@ input, select, .inline, .tabs, .tab-panel, .copy { min-width: 0; }
 }
 
 /* Storage */
+.auto-scan { display: flex; align-items: baseline; gap: 4px; }
+.auto-scan label, .auto-scan button, .scan-interval select { cursor: pointer; }
+.auto-scan button { font: inherit; background: none; border: 0; padding: 8px 0 8px 6px; }
+.scan-interval { position: relative; color: var(--muted); }
+.scan-interval select { field-sizing: content; color: inherit; width: auto; appearance: none; padding: 8px 18px 8px 0; border: 0; }
+.scan-interval svg { position: absolute; right: 0; top: 50%; transform: translateY(-50%); pointer-events: none; }
+.scan-interval:has(select:enabled:hover) { color: var(--link); }
+.scan-interval option { color: var(--ink); background: var(--bg); }
+.auto-scan button::after {
+  content: ""; display: inline-block; vertical-align: middle; width: 30px; height: 18px; border-radius: 9px;
+  background: radial-gradient(circle at 9px, var(--ink) 6px, transparent 6.5px) var(--line-strong);
+}
+.auto-scan [aria-checked="true"]::after { background: radial-gradient(circle at 21px, var(--bg) 6px, transparent 6.5px) var(--link); }
+.auto-scan:has(:disabled) { opacity: .5; }
+.auto-scan:has(:disabled) :is(label, button, select) { cursor: default; }
 .storage-filters svg { width: 16px; height: 16px; vertical-align: -3px; margin-right: 6px; color: var(--warn); }
 .storage .machine:last-child { grid-row: span 2; }
 .storage .status, .storage code { font-size: 13px; }

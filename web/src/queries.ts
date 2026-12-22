@@ -9,6 +9,7 @@ import {
   DashboardTag,
   Device,
   InstallJob,
+  KeptScan,
   McpToken,
   McpTokensTag,
   DiskHistory,
@@ -91,6 +92,19 @@ export class GetMetrics extends Query.Service<GetMetrics>()("fleet/GetMetrics", 
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
     return ({ id, window }) => api.metrics(id, window).pipe(pollTimeout)
+  }))
+}
+
+export class GetKeptScans extends Query.Service<GetKeptScans>()("fleet/GetKeptScans", {
+  args: { id: Schema.String },
+  success: Schema.Array(KeptScan),
+  error: ApiError,
+  staleTime: "1 minute",
+  refetchInterval: "1 minute"
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ id }) => api.keptScans(id).pipe(pollTimeout)
   }))
 }
 

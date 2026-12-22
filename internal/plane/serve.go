@@ -241,6 +241,7 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		OutputLimit: o.OutputLimit, OutputRetention: o.OutputRetention, VaultKey: vaultKey,
 		Binaries: bins, NodeRelease: o.NodeRelease, Devices: tailnetDevices(lc),
 		Executable: o.Executable, Restart: restart, HTTPS: https, LocalURL: uiURL,
+		AutoScanPath: filepath.Join(o.StateDir, "auto-scan.json"),
 		SwitchHTTPS: func(ctx context.Context, on bool) (string, error) {
 			if on {
 				st, err := lc.Status(ctx)

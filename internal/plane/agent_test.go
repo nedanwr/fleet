@@ -441,6 +441,122 @@ func TestAgentStorage(t *testing.T) {
 	}
 }
 
+// Automatic scans, once switched on, scan each disk of an online node and
+// again at the set interval, retry one an on-demand scan displaced, and end at
+// the switch, which keeps the interval.
+func TestAutoScan(t *testing.T) {
+	plane.SetAutoScanTick(t, 10*time.Millisecond)
+	var skew atomic.Int64
+	now := func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	file := filepath.Join(t.TempDir(), "auto-scan.json")
+	h := startHarness(t, plane.Config{Now: now, AutoScanPath: file}, false)
+	var calls, stopped atomic.Int32
+	resume := make(chan struct{})
+	h.startNodeWith("node-s", func(c *node.Client) {
+		c.Handler = func(ctx context.Context, call *node.Call) (any, error) {
+			var req tools.StorageRequest
+			if call.Decode(&req); !req.Auto || req.Elevate {
+				t.Errorf("request %+v", req)
+			}
+			switch calls.Add(1) {
+			case 2:
+				return nil, proto.Errorf(proto.CodeUnavailable, "displaced")
+			case 4, 5:
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			case 6:
+				<-ctx.Done()
+				stopped.Add(1)
+			}
+			return tools.StorageResult{Path: "/real" + req.Path, Total: 7}, nil
+		}
+	})
+	id := mustNodeID(t, h, "node-s")
+	a, b := gateway.Disk{Path: "/a", Total: 4, Used: 2}, gateway.Disk{Path: "/b", Total: 4, Used: 1}
+	sampled := func(ds ...gateway.Disk) {
+		h.st.PutMetrics(context.Background(), id, now(), gateway.Metrics{Disks: ds})
+	}
+	sampled(a, b)
+	admin := h.p.AdminHandler()
+	do := func(method, path, body string, code int, want string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		admin.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		if w.Code != code || !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
+		}
+	}
+	do("GET", "/admin/nodes/node-s/storage", "", 200, "[]")
+	do("PUT", "/admin/storage/auto", `{"enabled":true,"every_minutes":5}`, 400, "30, 60, 360 or 1440")
+	do("PUT", "/admin/storage/auto", `{}`, 400, "30, 60, 360 or 1440")
+	do("GET", "/admin/plane", "", 200, `"auto_scan":{"enabled":false,"every_minutes":60}`)
+	do("PUT", "/admin/storage/auto", `{"enabled":true,"every_minutes":60}`, 200, `{"enabled":true,"every_minutes":60}`)
+	do("PUT", "/admin/storage/auto", `{"enabled":true,"every_minutes":60}`, 200, "")
+	var scans []plane.AutoScan
+	results := func() []plane.AutoScan {
+		w := httptest.NewRecorder()
+		admin.ServeHTTP(w, httptest.NewRequest("GET", "/admin/nodes/node-s/storage", nil))
+		scans = nil
+		json.Unmarshal(w.Body.Bytes(), &scans)
+		return scans
+	}
+	waitFor(t, "both disks", func() bool { return len(results()) == 2 })
+	if scans[0].Disk != "/a" || scans[1].Path != "/real/b" || scans[1].Entries == nil || calls.Load() != 3 {
+		t.Fatalf("%d calls, results %+v", calls.Load(), scans)
+	}
+
+	stays := func(n int32) {
+		t.Helper()
+		time.Sleep(50 * time.Millisecond) // a few ticks
+		if got := calls.Load(); got != n {
+			t.Fatalf("%d calls, want %d", got, n)
+		}
+	}
+	skew.Store(int64(59 * time.Minute))
+	sampled(a, b)
+	stays(3)
+	do("PUT", "/admin/storage/auto", `{"every_minutes":30}`, 200, `{"enabled":true,"every_minutes":30}`)
+	waitFor(t, "a scan at the shorter interval", func() bool { return calls.Load() == 4 })
+	// Raised during the first disk's scan, the interval holds for the second.
+	do("PUT", "/admin/storage/auto", `{"enabled":true,"every_minutes":60}`, 200, "")
+	resume <- struct{}{}
+	stays(4)
+	// A disk unmounted during the scan of the other is not scanned.
+	skew.Store(int64(2 * time.Hour))
+	sampled(a, b)
+	waitFor(t, "a scan an hour later", func() bool { return calls.Load() == 5 })
+	sampled(b)
+	resume <- struct{}{}
+	stays(5)
+	sampled(a, b)
+	waitFor(t, "the remounted disk's scan", func() bool { return calls.Load() == 6 })
+	do("PUT", "/admin/storage/auto", `{"every_minutes":30}`, 200, "")
+	do("PUT", "/admin/storage/auto", `{"enabled":false}`, 200, `{"enabled":false,"every_minutes":30}`)
+	waitFor(t, "the running scan to stop", func() bool { return stopped.Load() == 1 })
+	if len(results()) != 2 || !scans[1].At.After(scans[0].At) {
+		t.Fatalf("results after switching off %+v", scans)
+	}
+	if es, _ := h.st.Audit(context.Background(), store.AuditQuery{}); len(es) != 5 || es[0].Command != "automatic storage scans off, every 30 minutes" {
+		t.Fatalf("audit %+v", es)
+	}
+	if err := h.p.Revoke(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	do("GET", "/admin/nodes/node-s/storage", "", 404, "")
+
+	for _, on := range []bool{false, true} {
+		h.stop()
+		h.start()
+		if got := h.p.Info().AutoScan; got != (plane.AutoScanSetting{Enabled: on, EveryMinutes: 30}) {
+			t.Fatalf("after a restart %+v", got)
+		}
+		admin = h.p.AdminHandler()
+		do("PUT", "/admin/storage/auto", `{"enabled":true,"every_minutes":30}`, 200, "")
+	}
+}
+
 func TestMCPOverHTTP(t *testing.T) {
 	h := newHarness(t)
 	srv := httptest.NewServer(h.p.Handler())

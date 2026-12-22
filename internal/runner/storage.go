@@ -27,15 +27,20 @@ import (
 // result, or a proto.Error with exit code 1, as JSON.
 const StorageScanCommand = "__storage-scan"
 
-// StorageScan runs StorageScanCommand on the directory args[0].
+// StorageScan runs StorageScanCommand for at most the duration args[0] on
+// the directory args[1].
 func StorageScan(args []string) int {
-	if len(args) != 1 {
+	if len(args) != 2 {
 		return 2
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), tools.StorageLimit)
+	limit, err := time.ParseDuration(args[0])
+	if err != nil {
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	// The process exits with the result even while the walk is stuck.
-	res, err := Scan(ctx, args[0])
+	res, err := Scan(ctx, args[1])
 	if err != nil {
 		pe, ok := err.(*proto.Error)
 		if !ok {
@@ -48,33 +53,87 @@ func StorageScan(args []string) int {
 	return 0
 }
 
+// storageScan is a running storage scan.
+type storageScan struct {
+	auto   bool
+	cancel context.CancelFunc
+	done   chan struct{} // closed once another scan may run
+}
+
+// scanWait is how long a scan waits for the automatic one it cancelled,
+// whose child a hung mount can keep from dying.
+const scanWait = 10 * time.Second
+
+// claimScan makes s the node's one storage scan until release is called. An
+// automatic scan already running is cancelled if s is not automatic itself.
+func (r *Runner) claimScan(ctx context.Context, s *storageScan) (release func(), err error) {
+	ctx, cancel := context.WithTimeout(ctx, scanWait)
+	defer cancel()
+	for {
+		r.mu.Lock()
+		cur := r.scan
+		if cur == nil {
+			r.scan = s
+		}
+		r.mu.Unlock()
+		if cur == nil {
+			return func() {
+				r.mu.Lock()
+				r.scan = nil
+				r.mu.Unlock()
+				close(s.done)
+			}, nil
+		}
+		if !s.auto && cur.auto {
+			cur.cancel()
+			select {
+			case <-cur.done:
+				continue
+			case <-ctx.Done():
+			}
+		}
+		return nil, proto.Errorf(proto.CodeUnavailable, "a storage scan is already running on this node")
+	}
+}
+
+// killWait is how long a cancelled scan waits for its child to die.
+const killWait = 2 * time.Second
+
 func (r *Runner) storage(ctx context.Context, _ *node.Call, req tools.StorageRequest) (*tools.StorageResult, error) {
 	path, err := r.join(req.Path)
 	if err != nil {
 		return nil, err
 	}
-	if !r.scanning.CompareAndSwap(false, true) {
-		return nil, proto.Errorf(proto.CodeUnavailable, "a storage scan is already running on this node")
+	if req.Elevate && r.elevator == nil {
+		return nil, proto.Errorf(proto.CodeDenied, "%v", errNoSupervisor)
 	}
-	defer r.scanning.Store(false)
-	// Close cancels the scan and waits until its child is reaped.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	s := &storageScan{req.Auto, cancel, make(chan struct{})}
+	release, err := r.claimScan(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	// Close cancels the scan and waits for this call.
 	defer r.track(&job{cancel: cancel})()
 	// The scan runs as a child process, which can be killed even when a
 	// filesystem call holds its walk.
-	argv := []string{r.self, StorageScanCommand, path}
+	limit := tools.StorageLimit
+	if req.Auto {
+		limit = tools.StorageAutoLimit
+	}
+	argv := []string{r.self, StorageScanCommand, limit.String(), path}
 	var out, errs bytes.Buffer
 	var exit int
 	var timedOut bool
-	limit := tools.StorageLimit + 10*time.Second
-	if req.Elevate {
-		if r.elevator == nil {
-			return nil, proto.Errorf(proto.CodeDenied, "%v", errNoSupervisor)
+	limit += 10 * time.Second // to kill a child stuck past its own limit
+	go func() {
+		defer release()
+		if req.Elevate {
+			exit, timedOut, err = r.elevator.Elevate(ctx, ElevateRequest{Argv: argv, Timeout: limit,
+				Reason: cmp.Or(req.Reason, "storage scan requested through Fleet")}, &out, &errs)
+			return
 		}
-		exit, timedOut, err = r.elevator.Elevate(ctx, ElevateRequest{Argv: argv, Timeout: limit,
-			Reason: cmp.Or(req.Reason, "storage scan requested through Fleet")}, &out, &errs)
-	} else {
 		ctx, cancel := context.WithTimeout(ctx, limit)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -84,8 +143,20 @@ func (r *Runner) storage(ctx context.Context, _ *node.Call, req tools.StorageReq
 			exit, err = ee.ExitCode(), nil
 		}
 		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
+	}()
+	select {
+	case <-s.done:
+	case <-ctx.Done():
+		// A child stuck in the kernel dies late: until then it keeps the
+		// node's scan slot, but not this call.
+		select {
+		case <-s.done:
+		case <-time.After(killWait):
+		}
 	}
-	if err != nil {
+	if ctx.Err() != nil {
+		return nil, proto.Errorf(proto.CodeUnavailable, "the storage scan was interrupted")
+	} else if err != nil {
 		return nil, err
 	}
 	var res tools.StorageResult

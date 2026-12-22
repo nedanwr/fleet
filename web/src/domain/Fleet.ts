@@ -129,7 +129,19 @@ export const DashboardDevice = Schema.Struct({
 })
 export type DashboardDevice = typeof DashboardDevice.Type
 
+export const AutoScan = Schema.Struct({
+  enabled: Schema.Boolean,
+  every_minutes: Schema.Number
+})
+
+export const KeptScan = Schema.Struct({
+  ...StorageResult.fields,
+  disk: Schema.String,
+  at: Schema.String
+})
+
 export const PlaneInfo = Schema.Struct({
+  auto_scan: Schema.optionalKey(AutoScan),
   https: Schema.optionalKey(Schema.Struct({
     enabled: Schema.Boolean,
     serving: Schema.Boolean,

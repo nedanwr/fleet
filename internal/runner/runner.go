@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/nedanwr/fleet/internal/gateway"
@@ -67,7 +66,6 @@ type Runner struct {
 	tailCap   int
 	hashes    xfer.HashCache // file hashes of sync destinations
 	syncMu    sync.Mutex     // guards rewriting sync markers
-	scanning  atomic.Bool    // a storage scan runs; one at a time
 
 	envMu   sync.Mutex
 	envAt   time.Time
@@ -78,6 +76,7 @@ type Runner struct {
 	jobs     map[string]*job
 	sessions map[string]*session
 	inline   map[*job]struct{} // shell and snapshot commands, run in their handlers
+	scan     *storageScan      // the storage scan running; one at a time
 	closed   bool              // Close was called
 	running  sync.WaitGroup    // background job goroutines and inline commands
 }

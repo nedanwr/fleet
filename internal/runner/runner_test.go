@@ -30,6 +30,9 @@ func TestMain(m *testing.M) {
 		os.Exit(EnvDump(os.Args[2:]))
 	}
 	if len(os.Args) > 1 && os.Args[1] == StorageScanCommand {
+		if filepath.Base(os.Args[len(os.Args)-1]) == "hang" {
+			time.Sleep(time.Minute)
+		}
 		os.Exit(StorageScan(os.Args[2:]))
 	}
 	os.Exit(m.Run())
@@ -628,10 +631,38 @@ func TestScanElevated(t *testing.T) {
 			t.Fatalf("reply %+v: %v", e, err)
 		}
 	}
-	r.scanning.Store(true)
-	if _, err := r.storage(context.Background(), nil, tools.StorageRequest{}); !errors.As(err, &pe) || pe.Code != proto.CodeUnavailable {
-		t.Fatalf("second scan: %v", err)
+	// An on-demand scan ends a running automatic one; an automatic one, or a
+	// second on demand, is refused while one runs.
+	autoErr := make(chan error)
+	go func() {
+		_, err := r.storage(context.Background(), nil, tools.StorageRequest{Path: "hang", Auto: true})
+		autoErr <- err
+	}()
+	for running := false; !running; {
+		select {
+		case err := <-autoErr:
+			t.Fatalf("automatic scan ended: %v", err)
+		case <-time.After(time.Millisecond):
+		}
+		r.mu.Lock()
+		running = r.scan != nil
+		r.mu.Unlock()
 	}
+	refused := func(req tools.StorageRequest) {
+		t.Helper()
+		if _, err := r.storage(context.Background(), nil, req); !errors.As(err, &pe) || pe.Code != proto.CodeUnavailable {
+			t.Fatalf("second scan: %v", err)
+		}
+	}
+	refused(tools.StorageRequest{Auto: true})
+	if res, err := r.storage(context.Background(), nil, tools.StorageRequest{}); err != nil || res.Entries[0].Name != "f" {
+		t.Fatalf("on-demand scan during an automatic one: %v %+v", err, res)
+	}
+	if err := <-autoErr; !errors.As(err, &pe) || pe.Code != proto.CodeUnavailable {
+		t.Fatalf("displaced scan: %v", err)
+	}
+	r.scan = &storageScan{}
+	refused(tools.StorageRequest{})
 }
 
 // runElevator runs the request, or with reply set answers it with reply and

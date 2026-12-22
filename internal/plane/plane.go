@@ -97,6 +97,9 @@ type Config struct {
 	SwitchHTTPS func(ctx context.Context, on bool) (refusal string, err error)
 	// LocalURL is the dashboard on localhost, for messages.
 	LocalURL string
+	// AutoScanPath is the file that holds the setting of automatic storage
+	// scans, an AutoScanSetting as JSON.
+	AutoScanPath string
 }
 
 // Plane serves the node gateway.
@@ -135,6 +138,10 @@ type Plane struct {
 	stopMetrics context.CancelFunc
 	metricsDone chan struct{}
 
+	autoScanPath string
+	autoScanMu   sync.Mutex     // held while setAutoScan changes the setting
+	autoScans    sync.WaitGroup // the runAutoScan loop and its rounds
+
 	mu        sync.Mutex
 	sessions  map[string]*session
 	revoking  map[string]*revocation // in flight per node: no session meanwhile
@@ -149,6 +156,9 @@ type Plane struct {
 	// an address of the plane's own machine. It is unset until the node first
 	// connects after the plane starts.
 	onMachine map[string]bool
+	autoScan  AutoScanSetting
+	stopAuto  context.CancelFunc    // set while automatic storage scans are on
+	scans     map[string][]AutoScan // each disk's latest automatic scan, by node ID
 }
 
 // New returns a Plane. Call Close to drop all sessions.
@@ -176,6 +186,9 @@ func New(cfg Config) *Plane {
 		sessions:    make(map[string]*session),
 		revoking:    make(map[string]*revocation),
 		onMachine:   make(map[string]bool),
+		scans:       make(map[string][]AutoScan),
+
+		autoScanPath: cfg.AutoScanPath,
 	}
 	if len(p.binaries.Dirs) == 0 && len(p.binaries.Defaults) == 0 {
 		p.binaries.Defaults = DefaultBinaryDirs("")
@@ -204,6 +217,10 @@ func New(cfg Config) *Plane {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.samples, p.stopMetrics, p.metricsDone = make(chan sample, 64), cancel, make(chan struct{})
 	go p.keepMetrics(ctx)
+	p.autoScan = p.loadAutoScan()
+	if p.autoScan.Enabled {
+		p.startAutoScan()
+	}
 	return p
 }
 
@@ -237,6 +254,9 @@ func (p *Plane) Close() {
 	p.closed = true
 	ss := p.sessions
 	p.sessions = map[string]*session{}
+	if p.stopAuto != nil {
+		p.stopAuto()
+	}
 	p.mu.Unlock()
 	for _, s := range ss {
 		s.close(gateway.CloseShutdown, "plane shutting down")
@@ -244,6 +264,7 @@ func (p *Plane) Close() {
 	for _, s := range ss {
 		<-s.done
 	}
+	p.autoScans.Wait()
 	p.stopMetrics()
 	<-p.metricsDone
 }
@@ -288,6 +309,9 @@ func (p *Plane) Revoke(ctx context.Context, nodeID string) error {
 	if err := p.store.DeleteNode(ctx, nodeID); err != nil {
 		return err
 	}
+	p.mu.Lock()
+	delete(p.scans, nodeID)
+	p.mu.Unlock()
 	p.stopLocal(nodeID, p.log)
 	p.log.Info("node revoked", "node", nodeID)
 	return nil

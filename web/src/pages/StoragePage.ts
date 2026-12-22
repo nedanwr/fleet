@@ -3,8 +3,8 @@ import { Html } from "@effect/ui/html"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { ago, bytes, failureMessage, Icon, latest, machineColor, MachineTile, staleData, StaleNotice } from "../components/view.ts"
-import { AuditTag, NodeDisks, StorageResult } from "../domain/Fleet.ts"
-import { GetDiskHistory, ListNodes, ListStorage } from "../queries.ts"
+import { ApiError, AuditTag, AutoScan, NodeDisks, PlaneInfo, PlaneTag, StorageResult } from "../domain/Fleet.ts"
+import { GetDiskHistory, GetKeptScans, GetPlane, ListNodes, ListStorage } from "../queries.ts"
 import { machineUrl } from "../routes.ts"
 import { FleetApi } from "../services/FleetApi.ts"
 
@@ -37,7 +37,7 @@ const closed = { root: null, path: "", elevate: false, result: null, error: null
 
 const MachineStorage = Html.component({
   name: "MachineStorage",
-  props: Schema.Struct({ node: NodeDisks, index: Schema.Number, elevation: Schema.String, stale: Schema.Boolean }),
+  props: Schema.Struct({ node: NodeDisks, index: Schema.Number, hasAutoScan: Schema.Boolean, elevation: Schema.String, stale: Schema.Boolean }),
   model: Schema.Struct({
     expanded: Schema.Boolean,
     root: Schema.NullOr(Schema.String),
@@ -48,6 +48,11 @@ const MachineStorage = Html.component({
   }),
   message: Msg,
   queries: {
+    scans: {
+      query: GetKeptScans,
+      args: ({ props, model }) => props.hasAutoScan && model.expanded && model.root !== null && !model.result
+        ? { id: props.node.id } : undefined
+    },
     history: {
       query: GetDiskHistory,
       args: ({ props, model }) => model.expanded && props.node.disks.length ? { id: props.node.id } : undefined
@@ -71,7 +76,10 @@ const MachineStorage = Html.component({
     const { node, index, elevation, stale } = h.props
     const running = h.isRunning(ScanDirectory)
     const canElevate = elevation === "always" || elevation === "approve"
-    const result = model.result
+    const scans = latest(h.queries.scans)
+    const kept = !model.result && AsyncResult.isSuccess(scans)
+      ? scans.value.find((scan) => scan.disk === model.root) : undefined
+    const result = model.result ?? kept
     const entries = result?.entries ?? []
     const bar = (percent: number) => h.div.class("disk-bar").children(
       h.div.style({ width: `${percent}%`, backgroundColor: machineColor(index) })
@@ -150,7 +158,7 @@ const MachineStorage = Html.component({
           result && [
             h.div.class("section-head").children(
               h.h2("Largest entries in ", h.code(result.path)),
-              h.div(result.elevated && "Elevated · ", h.code(bytes(result.total)), " measured")
+              h.div(kept && `Automatic scan, ${ago(kept.at)} ago · `, result.elevated && "Elevated · ", h.code(bytes(result.total)), " measured")
             ),
             h.p.class(result.partial || result.unreadable ? "notice" : "muted").children(
               result.partial ? "Partial scan. Try a smaller folder. " : "Scan complete. ",
@@ -184,25 +192,64 @@ const MachineStorage = Html.component({
   }
 })
 
+const intervals = [[30, "every 30 minutes"], [60, "every hour"], [360, "every 6 hours"], [1440, "every day"]] as const
 const Filter = Schema.Literals(["All machines", "Low storage"])
-const PageMsg = UiSchema.TaggedEnum({ Filtered: { filter: Filter } })
+const AutoScanChange = Schema.Union([
+  Schema.Struct({ enabled: Schema.Boolean }),
+  Schema.Struct({ every_minutes: Schema.Number })
+])
+const PageMsg = UiSchema.TaggedEnum({
+  Filtered: { filter: Filter },
+  SetAuto: { settings: AutoScanChange },
+  Saved: { error: Schema.NullOr(Schema.String) }
+})
+
+class SetAutoScan extends Command.Service<SetAutoScan>()("storage/SetAutoScan", {
+  args: { settings: AutoScanChange, plane: PlaneInfo },
+  success: AutoScan,
+  error: ApiError,
+  invalidates: () => [PlaneTag, AuditTag],
+  writes: (auto_scan, { plane }) => [GetPlane.set({}, { ...plane, auto_scan })]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ settings }) => api.setAutoScan(settings)
+  }))
+}
 
 export const StoragePage = Html.component({
   name: "StoragePage",
-  model: Schema.Struct({ filter: Filter }),
+  model: Schema.Struct({ filter: Filter, error: Schema.NullOr(Schema.String) }),
   message: PageMsg,
   queries: {
+    plane: { query: GetPlane, args: () => ({}) },
     storage: { query: ListStorage, args: () => ({}) },
     nodes: { query: ListNodes, args: () => ({}) }
   }
 }).make({
-  init: () => ({ filter: "All machines" }),
-  update: { Filtered: ($, { filter }) => $.evolve({ filter }) },
+  init: () => ({ filter: "All machines", error: null }),
+  update: {
+    Filtered: ($, { filter }) => $.evolve({ filter }),
+    SetAuto: ($, { settings }) => {
+      const plane = latest($.queries.plane)
+      if (!AsyncResult.isSuccess(plane)) return $
+      return $.evolve({ error: null }).run(
+        SetAutoScan.make({ settings, plane: plane.value }).pipe(Command.match({
+          onSuccess: () => PageMsg.Saved({ error: null }),
+          onFailure: (e) => PageMsg.Saved({ error: e.message })
+        }))
+      )
+    },
+    Saved: ($, { error }) => $.evolve({ error })
+  },
   head: () => [Head.title("Storage")],
   view: (h, model) => {
+    const plane = latest(h.queries.plane)
+    const auto = AsyncResult.isSuccess(plane) ? plane.value.auto_scan : undefined
     const nodes = latest(h.queries.nodes)
     const roster = AsyncResult.isSuccess(nodes) ? nodes.value : []
     const stale = staleData(h.queries.storage) !== undefined
+    const disabled = h.isRunning(SetAutoScan) || stale
     const result = latest(h.queries.storage)
     const all = AsyncResult.isSuccess(result) ? result.value : []
     const low = all.filter((node) => node.disks.some((disk) => disk.percent >= 90))
@@ -218,8 +265,22 @@ export const StoragePage = Html.component({
               filter === "Low storage" && low.length > 0 && Icon(h, "M12 3 1.5 21h21L12 3ZM12 9v5m0 3v.2"),
               filter, h.span.class("mono").children(String(filter === "All machines" ? all.length : low.length))
             )
-        ))
+        )),
+        auto && h.div.class("auto-scan").children(
+          h.label.attr("for", "auto-scan").children("Automatic scans"),
+          h.div.class("scan-interval").children(
+            h.select.attr("aria-label", "Automatic scan interval").disabled(disabled)
+              .on("change", ({ value }) => PageMsg.SetAuto({ settings: { every_minutes: Number(value) } }))
+              .children(intervals.map(([minutes, label]) =>
+                h.option.attr("value", String(minutes)).selected(auto.every_minutes === minutes).children(label)
+              )),
+            Icon(h, "M6 9l6 6 6-6")
+          ),
+          h.button.attr("id", "auto-scan").attr("role", "switch").attr("aria-checked", String(auto.enabled))
+            .disabled(disabled).on("click", PageMsg.SetAuto({ settings: { enabled: !auto.enabled } }))
+        )
       ),
+      model.error && h.p.class("error").attr("role", "alert").children(model.error),
       AsyncResult.match(result, {
         onInitial: () => h.p("Loading storage…"),
         onFailure: ({ cause }) => h.p.class("error").attr("role", "alert").children(failureMessage(cause)),
@@ -234,7 +295,7 @@ export const StoragePage = Html.component({
             visible.map((node) => {
               const index = roster.findIndex((n) => n.id === node.id)
               return MachineStorage(h, {
-                key: node.id, props: { node, index, stale, elevation: roster[index]?.profile?.elevation ?? "" }
+                key: node.id, props: { node, index, hasAutoScan: !!auto, stale, elevation: roster[index]?.profile?.elevation ?? "" }
               })
             })
           )
@@ -242,5 +303,8 @@ export const StoragePage = Html.component({
     )
   }
 }).pipe(Component.provide(
-  Layer.mergeAll(ListStorage.layer, ListNodes.layer, GetDiskHistory.layer, ScanDirectory.layer).pipe(Layer.provide(FleetApi.layerHttp))
+  Layer.mergeAll(
+    ListStorage.layer, ListNodes.layer, GetPlane.layer, SetAutoScan.layer,
+    GetDiskHistory.layer, GetKeptScans.layer, ScanDirectory.layer
+  ).pipe(Layer.provide(FleetApi.layerHttp))
 ))

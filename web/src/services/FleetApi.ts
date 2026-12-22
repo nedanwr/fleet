@@ -3,6 +3,8 @@ import { HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/h
 import {
   ApiError,
   AuditEntry,
+  AutoScan,
+  KeptScan,
   DashboardDevice,
   Device,
   ElevationResult,
@@ -36,6 +38,8 @@ export class FleetApi extends Context.Service<FleetApi, {
   readonly storage: Effect.Effect<ReadonlyArray<typeof NodeDisks.Type>, ApiError>
   metrics(id: string, window: string): Effect.Effect<typeof NodeMetrics.Type, ApiError>
   diskHistory(id: string): Effect.Effect<typeof DiskHistory.Type, ApiError>
+  setAutoScan(settings: Partial<typeof AutoScan.Type>): Effect.Effect<typeof AutoScan.Type, ApiError>
+  keptScans(id: string): Effect.Effect<ReadonlyArray<typeof KeptScan.Type>, ApiError>
   scan(id: string, path: string, elevate: boolean): Effect.Effect<typeof StorageResult.Type, ApiError>
   audit(node: string, limit: number): Effect.Effect<ReadonlyArray<AuditEntry>, ApiError>
   readonly devices: Effect.Effect<ReadonlyArray<Device>, ApiError>
@@ -109,6 +113,8 @@ export class FleetApi extends Context.Service<FleetApi, {
         storage: getJson("/admin/storage", Schema.Array(NodeDisks)),
         metrics: (id, window) => getJson(`${node(id)}/metrics?window=${window}&points=${window === "1m" ? 1 : 60}`, NodeMetrics),
         diskHistory: (id) => getJson(`${node(id)}/metrics?window=7d&points=56`, DiskHistory),
+        setAutoScan: (settings) => send(withBody("put", "/admin/storage/auto", settings)).pipe(Effect.flatMap(decode(AutoScan))),
+        keptScans: (id) => getJson(`${node(id)}/storage`, Schema.Array(KeptScan)),
         scan: (id, path, elevate) =>
           send(withBody("post", `${node(id)}/storage`, { path, elevate })).pipe(Effect.flatMap(decode(StorageResult))),
         audit: (nodeId, limit) =>

@@ -39,8 +39,9 @@ type PlaneInfo struct {
 	// replaces.
 	Executable string `json:"executable,omitempty"`
 	// StartedAt is when this plane process started.
-	StartedAt time.Time   `json:"started_at"`
-	HTTPS     HTTPSStatus `json:"https"`
+	StartedAt time.Time       `json:"started_at"`
+	HTTPS     HTTPSStatus     `json:"https"`
+	AutoScan  AutoScanSetting `json:"auto_scan"`
 }
 
 // HTTPSStatus says whether the plane should serve HTTPS on the tailnet
@@ -57,6 +58,7 @@ func (p *Plane) Info() PlaneInfo {
 		StartedAt: p.started}
 	p.mu.Lock()
 	info.HTTPS = p.https
+	info.AutoScan = p.autoScan
 	p.mu.Unlock()
 	if !info.HTTPS.Enabled || info.HTTPS.Serving {
 		info.HTTPS.Error = ""
