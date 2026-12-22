@@ -2,7 +2,7 @@ import { Command, Component, Head, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Effect, Layer, Schedule, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { ago, Badge, failureMessage, formatTime } from "../../components/view.ts"
+import { ago, Badge, failureMessage, formatTime, isLocalDashboard } from "../../components/view.ts"
 import {
   ApiError,
   AuditTag,
@@ -267,8 +267,7 @@ const dashboardAccess = PlanePageDef.fragment((
   const title = h.h2("Dashboard access")
   if (!https) return h.section(title, h.p.class("muted").children("Managing dashboard access requires a newer plane."))
 
-  const host = location.hostname
-  const local = ["localhost", "::1", "[::1]"].includes(host) || /^127(\.\d{1,3}){3}$/.test(host)
+  const local = isLocalDashboard()
   const saving = h.isRunning(ChangeDashboard)
   const busy = saving || h.isRunning(UpdatePlane)
   const toggle = https.enabled ? "Turn off" : "Turn on"
@@ -338,7 +337,8 @@ const dashboardDialog = PlanePageDef.fragment((h, change: typeof DashboardChange
       h.h2(title),
       "device" in change && h.p.class("muted").children(change.device.login, " ", h.code(change.device.tailscale_id)),
       h.p(change.action === "Allow" ? accessWarning
-        : change.action === "Revoke" ? "This removes dashboard access for the login shown above."
+        : change.action === "Revoke" ? "This removes dashboard access for the login shown above. " +
+          "Agent tokens and machines added from this device remain — check Agent access on this page and Machines."
         : change.action === "Turn off"
         ? "The plane will restart. Other devices will lose dashboard access, and remote agents using the HTTPS address will stop connecting. " +
           "Machines that saved that address may go offline until you update them or add them again."

@@ -4,6 +4,7 @@ import { Tabs } from "@effect/ui-kit"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { CopyField } from "../../components/CopyField.ts"
+import { isLocalDashboard } from "../../components/view.ts"
 import { McpTokenCreated, McpTokensTag } from "../../domain/Fleet.ts"
 import { GetPlane } from "../../queries.ts"
 import { AppRoute } from "../../routes.ts"
@@ -190,11 +191,15 @@ export const ConnectPageNoDeps = ConnectPageDef.make({
           mcpUrl !== undefined ? " Endpoint: " : "",
           mcpUrl !== undefined ? h.code(mcpUrl) : ""
         ),
-        h.form.class("inline").on("submit", ConnectPageMessage.SubmittedTokenForm()).children(
+        isLocalDashboard() ? h.form.class("inline").on("submit", ConnectPageMessage.SubmittedTokenForm()).children(
           h.input.attrs({ "aria-label": "Token name", placeholder: "Name, e.g. laptop" }).value(model.tokenName)
             .on("input", ({ value }) => ConnectPageMessage.UpdatedTokenName({ name: value })),
           h.button.attr("type", "submit").class("button", "primary")
             .disabled(model.tokenName.trim() === "" || h.isRunning(CreateMcpToken)).children("Create token")
+        ) : h.p.class("notice").children(
+          "You can only create agent tokens on the plane’s own machine. Use the dashboard on localhost or run ",
+          h.code("fleet plane mcp-token create <name>"),
+          "."
         ),
         model.error !== null && h.p.class("error").attr("role", "alert").children(model.error),
         model.created !== null && h.div.class("created").children(

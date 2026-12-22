@@ -550,8 +550,9 @@ func TestTailnetDashboard(t *testing.T) {
 		{"GET", srv.URL + "/dl/fleet-node/%2e%2e/amd64", host, "", 404},
 		{"GET", srv.URL + "/dl/fleet-node", host, "", 404},
 		{"POST", srv.URL + "/mcp", host, "", 401},
-		// A tailnet device may look, but not admit or remove devices, switch
-		// HTTPS, or forge the CLI's audit entries.
+		// A tailnet device may not admit or remove devices, create agent
+		// tokens, switch HTTPS, or forge the CLI's audit entries.
+		{"POST", srv.URL + "/admin/mcp-tokens", host, "https://" + host, 403},
 		{"GET", srv.URL + "/admin/dashboard/devices", host, "", 200},
 		{"GET", srv.URL + "/admin/dashboard/pending", host, "", 200},
 		{"POST", srv.URL + "/admin/dashboard/devices/ts-other", host, "https://" + host, 403},
@@ -569,6 +570,20 @@ func TestTailnetDashboard(t *testing.T) {
 	do("PUT", srv.URL+"/admin/nodes/plain/elevation", host, "https://"+host, `{"elevation":"off"}`)
 	if a, _ := h.st.Audit(context.Background(), store.AuditQuery{}); len(a) == 0 || a[0].Via != "dashboard:owner@example.com/ts-laptop" {
 		t.Fatalf("audit: %+v", a)
+	}
+
+	// So are agent tokens, without the token; a device may still revoke one.
+	var tok plane.MCPTokenResponse
+	_, body := do("POST", local.URL+"/admin/mcp-tokens", "", "", `{"name":"laptop"}`)
+	json.Unmarshal([]byte(body), &tok)
+	if code, body := do("DELETE", srv.URL+"/admin/mcp-tokens/"+tok.ID, host, "https://"+host, ""); code != 204 {
+		t.Fatalf("revoke token: %d %s", code, body)
+	}
+	do("DELETE", srv.URL+"/admin/mcp-tokens/"+tok.ID, host, "https://"+host, "") // gone: no second entry
+	if a, _ := h.st.Audit(context.Background(), store.AuditQuery{}); tok.Token == "" ||
+		a[0].Via != "dashboard:owner@example.com/ts-laptop" || a[0].Command != "mcp-token revoke "+tok.ID ||
+		a[1].Via != "dashboard" || a[1].Command != "mcp-token create laptop ("+tok.ID+")" {
+		t.Fatalf("token audit: %+v", a)
 	}
 
 	// The approval is the device's alone, and only while it keeps its user.

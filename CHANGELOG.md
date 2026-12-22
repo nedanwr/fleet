@@ -37,6 +37,7 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 
 - The tailnet device of the plane's own machine (the machine's Tailscale app) can no longer open the dashboard over the tailnet, even if allowed before, and cannot be allowed: virtual machines and containers there can reach the plane as that device. Open `http://localhost:7700` there instead. Like remote MCP tokens, this misses that device when its Tailscale has no network interface (userspace networking).
 - A device on the tailnet dashboard can see the allowed and waiting devices, but not allow or revoke one or switch HTTPS.
+- Agent (MCP) tokens can now be created only on the plane's machine, no longer by a device on the tailnet dashboard: such a token kept working after the device's access was revoked. Existing tokens keep working, so check the list on the Plane page once and revoke any you don't recognise. The audit log now records who created or revoked an agent token, created a join token or started an install over SSH.
 - Allowing and revoking tailnet devices, and switching HTTPS, are now also open to the dashboard at localhost, which has no sign-in. So any user or program on the plane's machine that can reach `http://localhost:7700` can do them; before, they needed the plane's own user, through its admin socket.
 
 ### Known limits

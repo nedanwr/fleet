@@ -61,7 +61,12 @@ func (p *Plane) AdminHandler() http.Handler {
 			}
 			ttl = d
 		}
+		start, cmd := p.now(), "create join token"
 		token, exp, err := p.IssueToken(r.Context(), ttl)
+		if err == nil {
+			cmd += ", expires " + exp.UTC().Format(time.RFC3339)
+		}
+		p.auditPlane(r.Context(), "plane.token", cmd, start, err)
 		if err != nil {
 			httpError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -241,6 +246,9 @@ func (p *Plane) AdminHandler() http.Handler {
 			httpError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// The host only: what is before it may hold a password typed by mistake.
+		host := job.Target[strings.LastIndex(job.Target, "@")+1:]
+		p.auditPlane(r.Context(), "plane.install", "install "+host, job.Started, nil)
 		writeJSON(w, http.StatusAccepted, job)
 	})
 	mux.HandleFunc("GET /admin/installs", func(w http.ResponseWriter, r *http.Request) {
@@ -415,6 +423,9 @@ func (p *Plane) AdminHandler() http.Handler {
 		respond(w, entries, err)
 	})
 	mux.HandleFunc("POST /admin/mcp-tokens", func(w http.ResponseWriter, r *http.Request) {
+		if tailnetSession(w, r) {
+			return
+		}
 		var req struct {
 			Name string `json:"name"`
 		}
@@ -422,7 +433,13 @@ func (p *Plane) AdminHandler() http.Handler {
 			httpError(w, http.StatusBadRequest, "a token needs a name")
 			return
 		}
-		res, err := p.IssueMCPToken(r.Context(), strings.TrimSpace(req.Name))
+		start, name := p.now(), strings.TrimSpace(req.Name)
+		res, err := p.IssueMCPToken(r.Context(), name)
+		cmd := "mcp-token create " + name
+		if err == nil {
+			cmd += " (" + res.ID + ")"
+		}
+		p.auditPlane(r.Context(), "plane.mcp_token", cmd, start, err)
 		respond(w, res, err)
 	})
 	mux.HandleFunc("GET /admin/mcp-tokens", func(w http.ResponseWriter, r *http.Request) {
@@ -430,7 +447,12 @@ func (p *Plane) AdminHandler() http.Handler {
 		respond(w, list, err)
 	})
 	mux.HandleFunc("DELETE /admin/mcp-tokens/{id}", func(w http.ResponseWriter, r *http.Request) {
-		deleted(w, p.store.DeleteMCPToken(r.Context(), r.PathValue("id")), "no such token")
+		start, id := p.now(), r.PathValue("id")
+		err := p.store.DeleteMCPToken(r.Context(), id)
+		if !errors.Is(err, store.ErrNotFound) {
+			p.auditPlane(r.Context(), "plane.mcp_token", "mcp-token revoke "+id, start, err)
+		}
+		deleted(w, err, "no such token")
 	})
 	mux.HandleFunc("GET /admin/secrets", func(w http.ResponseWriter, r *http.Request) {
 		list, err := p.Secrets(r.Context())
@@ -502,8 +524,8 @@ func (p *Plane) SocketHandler() http.Handler {
 }
 
 // tailnetSession refuses r if it came through a tailnet device's dashboard:
-// such a device may look, but not admit others or switch HTTPS off under
-// itself.
+// such a device may not admit others, create an agent token that outlives its
+// own access, or switch HTTPS off under itself.
 func tailnetSession(w http.ResponseWriter, r *http.Request) bool {
 	if !strings.HasPrefix(viaOf(r.Context()), "dashboard:") {
 		return false

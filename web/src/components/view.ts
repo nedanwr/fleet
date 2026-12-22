@@ -3,6 +3,11 @@ import { Cause, Option } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import type { NodeStatus } from "../domain/Fleet.ts"
 
+export const isLocalDashboard = (): boolean => {
+  const host = location.hostname
+  return ["localhost", "::1", "[::1]"].includes(host) || /^127(\.\d{1,3}){3}$/.test(host)
+}
+
 // Elapsed time since an RFC 3339 timestamp, e.g. "12s", "5m", "3h", "1d 1h", "2d".
 export const ago = (iso: string | undefined, now: number = Date.now()): string => {
   if (iso === undefined) return ""
