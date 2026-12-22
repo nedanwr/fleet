@@ -66,6 +66,8 @@ export const failureMessage = (cause: Cause.Cause<unknown>): string => {
   return "Something went wrong talking to the plane."
 }
 
+export const downloadIcon = "M12 3v12m-5-5 5 5 5-5M3 15v5h18v-5"
+
 export const Icon = <M>(h: Html.H<M>, d: string) =>
   h.svg.attrs({ viewBox: "0 0 24 24", "aria-hidden": "true" }).children(h.path.attr("d", d))
 

@@ -235,7 +235,7 @@ const noteView = MachinePageDef.fragment((h, node: NodeStatus, draft: string | n
       .on("keydown", ({ ctrl, key, meta }) =>
         (ctrl || meta) && key === "s" ? MachinePageMessage.ClickedSaveNote() : undefined, { preventDefault: true }),
     h.div.class("actions").children(
-      h.button.attr("type", "button").class("button", "primary").disabled(!dirty || h.isRunning(SaveNote))
+      h.button.attr("type", "button").class("button", dirty ? "primary" : "").disabled(!dirty || h.isRunning(SaveNote))
         .on("click", MachinePageMessage.ClickedSaveNote())
         .children(h.isRunning(SaveNote) ? "Saving…" : "Save"),
       dirty && h.button.attr("type", "button").class("button").on("click", MachinePageMessage.ClickedDiscardNote())

@@ -3,7 +3,7 @@ import { Html } from "@effect/ui/html"
 import { Effect, Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { osLogos } from "../components/osLogos.ts"
-import { Badge, bytes, failureMessage, Icon, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, machineColor, sampleAge, StatusDot, statusText } from "../components/view.ts"
+import { Badge, bytes, downloadIcon, failureMessage, Icon, latest, staleData, StaleNotice, MachineTile, PlaneHostTag, machineColor, sampleAge, StatusDot, statusText } from "../components/view.ts"
 import { AuditTag, NodeStatus, NodesTag, runsAsRoot, updatableNodes } from "../domain/Fleet.ts"
 import { GetMetrics, GetPlane, ListNodes } from "../queries.ts"
 import { FleetApi } from "../services/FleetApi.ts"
@@ -123,7 +123,7 @@ const MachineRow = Html.component({
           !local && (node.update_available || busy) ? [
             h.button.class("version-update", "tip").attrs({ type: "button", "aria-label": update })
               .disabled(!node.online || busy).on("click", RowMessage.ClickedUpdate())
-              .children(busy ? update : Icon(h, "M12 3v12m-5-5 5 5 5-5M3 15v5h18v-5"),
+              .children(busy ? update : Icon(h, downloadIcon),
                 tip(node.online ? update : `${update} when the machine is back online`)),
             updateDialog(h, node, confirming, RowMessage.CancelUpdate(), RowMessage.ConfirmUpdate())
           ] : node.newer_than_plane && Badge(h, "neutral").children("newer than plane")
@@ -189,7 +189,7 @@ export const MachinesPageNoDeps = Html.component({
     const online = nodes.filter((n) => n.online).length
     const updatable = updatableNodes(nodes, localId)
     const updatingAll = h.isRunning(UpdateAllNodes)
-    const addMachine = h.a.attr("href", AppRoute.print(AppRoute.Add())).class("button", "primary", "add-machine")
+    const addMachine = h.a.attr("href", AppRoute.print(AppRoute.Add())).class(nodes.length ? "add-machine" : "button primary")
       .children(Icon(h, "M5 12h14M12 5v14"), "Add machine")
     const visible = nodes.filter((n) => model.filter === "All" || n.online === (model.filter === "Online"))
     return h.div.class("page").children(

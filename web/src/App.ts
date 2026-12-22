@@ -2,7 +2,7 @@ import { Command, Component, Head, Router, UiSchema } from "@effect/ui"
 import { Html, HtmlHead } from "@effect/ui/html"
 import { Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { Icon } from "./components/view.ts"
+import { downloadIcon, Icon } from "./components/view.ts"
 import { AddMachinePage } from "./pages/add/AddMachinePage.ts"
 import { AuditPage } from "./pages/audit/AuditPage.ts"
 import { ConnectPage } from "./pages/connect/ConnectPage.ts"
@@ -55,26 +55,23 @@ export const AppNoDeps = Html.component({
           h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("brand").children(
             Icon(h, "M3 19 12 4l9 15-9-5zM12 4v10"), "Fleet"
           ),
-          h.ul(nav.map(([label, target, icon]) =>
-            h.li.key(target._tag).children(
+          h.ul(nav.map(([label, target, icon]) => {
+            const update = target._tag === "Plane" && updateAvailable
+            const title = update ? "Plane update available" : label
+            return h.li.key(target._tag).children(
               h.a.attr("href", AppRoute.print(target)).attr("aria-current", target._tag === current ? "page" : "false")
-                .attr("aria-label", label).children(Icon(h, icon), h.span(label), h.b(target._tag))
-            )
-          )),
-          h.div.class("plane-info").children(
-            AsyncResult.isFailure(h.queries.plane)
-              ? h.span.class("badge error").children("Plane unreachable")
-              : plane === undefined
-              ? null
-              : [
-                h.span.class("plane-host").children(plane.url?.replace(/^https?:\/\//, "") ?? plane.id),
-                h.div.children(
-                  h.code(plane.version),
-                  updateAvailable && current !== "Plane" &&
-                  h.a.class("badge").attr("href", AppRoute.print(AppRoute.Plane())).children("Update available")
+                .attr("aria-label", title).class(update ? "tip" : "").children(
+                  Icon(h, update ? downloadIcon : icon), h.span(label), h.b(target._tag),
+                  update && h.span.class("tip-text").attr("aria-hidden", "true").children(title)
                 )
-              ]
-          )
+            )
+          })),
+          AsyncResult.isFailure(h.queries.plane)
+            ? h.span.class("badge", "error").children("Plane unreachable")
+            : plane && h.div.class("plane-host").children(
+              h.span(plane.url?.replace(/^https?:\/\//, "") ?? plane.id),
+              h.code.class("muted").children(plane.version)
+            )
         )
       ),
       h.main.children(
