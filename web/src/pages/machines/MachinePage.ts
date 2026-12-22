@@ -8,6 +8,7 @@ import { AuditTag, MetricWindow, type NodeStatus, NodesTag, type Profile, runsAs
 import { GetMetrics, GetPlane, ListAudit, ListNodes } from "../../queries.ts"
 import { AppRoute } from "../../routes.ts"
 import { FleetApi } from "../../services/FleetApi.ts"
+import { UpdateNode, updateDialog, updateLabel, updateResults } from "./UpdateNode.ts"
 
 export const MachinePageMessage = UiSchema.TaggedEnum({
   SelectedWindow: { window: MetricWindow },
@@ -27,8 +28,7 @@ export const MachinePageMessage = UiSchema.TaggedEnum({
   ClickedUpdate: {},
   ClickedCancelUpdate: {},
   ClickedConfirmUpdate: {},
-  SucceededUpdateNode: { message: Schema.String },
-  FailedUpdateNode: { reason: Schema.String },
+  ...updateResults,
   ClickedRevoke: {},
   ClickedCancelRevoke: {},
   ClickedConfirmRevoke: {},
@@ -78,28 +78,6 @@ export class SetElevation extends Command.Service<SetElevation>()("machines/SetE
       api.setElevation(id, elevation).pipe(Effect.match({
         onSuccess: (res) => MachinePageMessage.SucceededSetElevation({ elevation: res.elevation }),
         onFailure: (e) => MachinePageMessage.FailedSetElevation({ reason: e.message })
-      }))
-  }))
-}
-
-export class UpdateNode extends Command.Service<UpdateNode>()("machines/UpdateNode", {
-  args: { id: Schema.String },
-  success: MachinePageMessage,
-  invalidates: () => [NodesTag, AuditTag]
-}) {
-  static readonly layer = this.toLayer(Effect.gen(function*() {
-    const api = yield* FleetApi
-    return ({ id }) =>
-      api.updateNode(id).pipe(Effect.match({
-        onSuccess: (res) =>
-          MachinePageMessage.SucceededUpdateNode({
-            message: res.restarting
-              ? `Updated from ${res.from} to ${res.to ?? "the plane's build"}; the node is back online.`
-              : res.to !== undefined && res.to !== res.from
-              ? `Runs ${res.from}, newer than ${res.to} that the plane hands out; left as it is.`
-              : `Already on ${res.from}.`
-          }),
-        onFailure: (e) => MachinePageMessage.FailedUpdateNode({ reason: e.message })
       }))
   }))
 }
@@ -223,16 +201,14 @@ const ElevationValue = MachinePageDef.fragment((h, node: NodeStatus, open: boole
   })
 })
 
-const updateLabel = (node: NodeStatus) => `Update ${node.hostname} to ${node.update_target ?? "the plane’s build"}`
-
 const VersionRow = MachinePageDef.fragment((h, node: NodeStatus, isLocal: boolean, planeVersion: string | undefined) => {
-  const busy = h.isRunning(UpdateNode)
+  const busy = h.isRunning(UpdateNode, { id: node.id })
   const version = node.profile?.software ?? "unknown"
   return h.div(
     h.dt("Node version"),
     h.dd.class("actions", "small").children(
       !isLocal && node.update_available === true
-        ? h.button.attr("type", "button").class("version-update", "mono", "danger").disabled(!node.online || busy)
+        ? h.button.attr("type", "button").class("version-update", "mono").disabled(!node.online || busy)
           .attr("aria-label", busy ? "Updating…" : updateLabel(node))
           .attr("title", node.online ? updateLabel(node) : "This machine is offline. Connect it to update.")
           .on("click", MachinePageMessage.ClickedUpdate())
@@ -386,21 +362,6 @@ const resourcesView = MachinePageDef.fragment((h, node: NodeStatus, index: numbe
   )
 })
 
-const updateDialog = MachinePageDef.fragment((h, node: NodeStatus, open: boolean) =>
-  h.dialog.class("dialog", "update-dialog").attr("aria-label", updateLabel(node)).modal(open)
-    .on("cancel", MachinePageMessage.ClickedCancelUpdate())
-    .on("close", MachinePageMessage.ClickedCancelUpdate())
-    .children(
-      h.h2(`${updateLabel(node)}?`),
-      h.p("The supervisor checks the release, installs it and restarts the node. The node reconnects automatically."),
-      h.div.class("actions").children(
-        h.button.attr("type", "button").class("button").on("click", MachinePageMessage.ClickedCancelUpdate())
-          .children("Cancel"),
-        h.button.attr("type", "button").class("button", "primary").disabled(!node.online || h.isRunning(UpdateNode))
-          .on("click", MachinePageMessage.ClickedConfirmUpdate()).children("Update")
-      )
-    ))
-
 const revokeDialog = MachinePageDef.fragment((h, node: NodeStatus, open: boolean, isLocal: boolean) =>
   h.dialog.class("dialog").attr("aria-label", `Revoke ${node.hostname}?`).modal(open)
     .on("cancel", MachinePageMessage.ClickedCancelRevoke())
@@ -514,7 +475,7 @@ export const MachinePageNoDeps = MachinePageDef.make({
             h.button.attr("type", "button").class("button", "danger").on("click", MachinePageMessage.ClickedRevoke())
               .children("Revoke")
           ),
-          updateDialog(h, node, model.confirmingUpdate),
+          updateDialog(h, node, model.confirmingUpdate, MachinePageMessage.ClickedCancelUpdate(), MachinePageMessage.ClickedConfirmUpdate()),
           revokeDialog(h, node, model.confirmingRevoke, isLocal)
         )
       }

@@ -123,23 +123,35 @@ section, .empty { border-top: 1px solid var(--line); padding-top: 24px; gap: 16p
 .banner { border-left: 2px solid; padding-left: 12px; }
 
 @media (min-width: 821px) {
-  .roster { table-layout: fixed; }
-  .roster th:first-child { width: 30%; }
-  .roster th:nth-child(2) { width: 5%; }
-  .roster th:last-child { width: 124px; }
+  .machines { display: grid; grid-template-columns: minmax(0, 1fr) 5% repeat(3, calc((var(--metrics, 65%) - 124px) / 3)) 124px max-content; }
+  .machines :is(thead, tbody, tr) { display: grid; grid-template-columns: subgrid; grid-column: 1/-1; align-items: center; }
+  .machines :is(th, td):last-child { padding-right: 4px; }
+  .machines .machine-tags > div { max-width: 22.6ch; }
+  .machines .machine-tags > div:has(button) { width: 22.6ch; }
+  .machines .machine-tags .extra { display: none; }
   .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+@media (820px < width <= 1120px) {
+  .machines .machine-tags > div { max-width: 10ch; }
+  .machines .host-line { gap: 4px 8px; }
+  .machines .tile { grid-row: 1; width: 30px; height: 26px; }
+  .machines .host-line > .status:last-child { grid-column: 1/-1; }
+}
 @media (min-width: 1121px) {
-  .roster th:first-child { width: 44%; }
+  .machines { --metrics: 51%; }
   .charts:has(> :last-child:nth-child(3)) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-.os svg { fill: currentColor; stroke: none; }
-.os span { position: relative; display: inline-flex; vertical-align: middle; color: var(--muted); }
-.roster .machine { color: var(--ink); }
-.reading { display: grid; grid-template-columns: 5ch 1fr; gap: 10px; align-items: center; }
-.roster .disk-bar { height: 8px; pointer-events: none; }
-.roster tr:hover .disk-bar { background: var(--line); }
-.rates { display: grid; white-space: nowrap; }
+.machines .os svg { fill: currentColor; stroke: none; }
+.machines .os { color: var(--muted); }
+.machines .machine { color: var(--ink); }
+.machines .reading { display: grid; grid-template-columns: 5ch 1fr; gap: 10px; align-items: center; }
+.machines .disk-bar { height: 8px; pointer-events: none; }
+.machines tr:hover .disk-bar { background: var(--line); }
+.machines .machine-tags > div { display: flex; flex-wrap: wrap; align-items: center; column-gap: 1.5ch; font: 12px var(--mono); }
+.machines .machine-tags .tag { margin-right: 0; max-width: 100%; }
+.machines .machine-tags button { position: relative; border: 0; padding: 0; font: inherit; color: var(--link); background: none; cursor: pointer; }
+.machines .machine-tags button::after { content: ""; position: absolute; inset: -6px; }
+.machines .rates { display: grid; white-space: nowrap; }
 
 .charts { display: grid; gap: 24px 36px; }
 .chart-label { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -157,7 +169,31 @@ section, .empty { border-top: 1px solid var(--line); padding-top: 24px; gap: 16p
 .facts > div { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: baseline; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-.version-update { background: none; border: 0; padding: 0; }
+.version-update { color: var(--warn); background: none; border: 0; padding: 0; }
+.tip { position: relative; display: inline-flex; vertical-align: middle; font: inherit; anchor-name: --tip; anchor-scope: --tip; }
+.tip-text {
+  position: fixed; position-anchor: --tip; position-area: top; position-try-fallbacks: flip-block; container-type: anchored;
+  z-index: 5; pointer-events: none; width: max-content; max-width: min(32ch, 94vw); margin-block: 10px;
+  background: var(--ink); color: var(--bg); font: 12px/16px "Geist Variable", sans-serif; text-wrap: balance;
+  padding: 6px 12px; border-radius: 8px; opacity: 0; scale: .95; transform-origin: bottom;
+}
+.tip-text::before { content: ""; position: absolute; left: 50%; bottom: -3px; translate: -50%; rotate: 45deg;
+  width: 10px; height: 10px; border-radius: 2px; background: inherit; }
+@container anchored(fallback: flip-block) { .tip-text::before { bottom: auto; top: -3px; } }
+@supports not (position-area: top) {
+  .tip-text { position: absolute; bottom: 100%; left: 50%; translate: -50%; }
+  @media (max-width: 820px) { .machines .os .tip-text { left: auto; right: 0; translate: none; } }
+}
+.tip:focus-visible > .tip-text { opacity: 1; scale: 1; }
+@media (hover: hover) { .tip:hover > .tip-text { opacity: 1; scale: 1; } }
+.tip[data-dismissed] > .tip-text { opacity: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .tip-text { transition: opacity 150ms, scale 150ms; }
+  .tip:is(:hover, :focus-visible) > .tip-text { animation: tip-in 150ms; }
+  @keyframes tip-in { from { transform: translateY(8px); } }
+}
+.machines .version-update::after { content: ""; position: absolute; inset: -4px; }
+.toolbar .version-update { font: inherit; margin-right: 8px; }
 .version-update:enabled { cursor: pointer; }
 .version-update:enabled:is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 3px; }
 .elevation-trigger { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
@@ -279,7 +315,7 @@ input, select, .inline, .tabs, .tab-panel, .copy { min-width: 0; }
 /* Dialog */
 .dialog { border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--ink); padding: 22px; max-width: 460px; }
 .dialog[open] { display: grid; gap: 8px; }
-.page > .update-dialog[open] { margin: auto; width: min(460px, 92%); }
+.page .update-dialog[open] { font-size: 14px; margin: auto; width: min(460px, 92%); }
 .dialog::backdrop { background: rgba(0, 0, 0, 0.5); }
 .dialog .actions { justify-content: flex-end; margin-top: 8px; }
 
@@ -307,15 +343,21 @@ input, select, .inline, .tabs, .tab-panel, .copy { min-width: 0; }
   .roster, .roster tbody, .tokens, .tokens tbody { display: block; }
   .roster tr, .tokens tr { display: grid; grid-template-columns: 1fr auto; padding: 14px 0; border-bottom: 1px solid var(--line); }
   .roster td, .tokens td { border: 0; padding: 2px 0; }
-  .roster tr { grid-template-columns: repeat(3, 1fr); gap: 0 16px; }
-  .roster td:first-child { grid-area: 1 / 1 / 2 / -1; padding: 2px 24px 6px 0; }
-  .roster .os { grid-area: 1 / 3; place-self: center end; }
-  .roster td[data-label]::before { float: left; margin-right: 6px; }
-  .roster .reading { display: block; }
-  .roster .disk-bar { margin-top: 4px; }
+  .roster td:first-child, .roster td:nth-child(2), .roster td:last-child { grid-column: 1/-1; }
+  .roster td:last-child:empty { display: none; }
+  .roster td:first-child { padding-bottom: 6px; }
+  .machines tr { grid-template-columns: repeat(3, 1fr); gap: 0 16px; }
+  .machines td:first-child { grid-area: 1 / 1 / 2 / -1; padding: 2px 24px 6px 0; }
+  .machines td.os { grid-area: 1 / 3; place-self: center end; }
+  .machines .os .tip-text { position-area: top span-left; justify-self: end; }
+  .machines .os .tip-text::before { left: calc(100% - 9px); }
+  .machines td[data-label]::before { float: left; margin-right: 6px; }
+  .machines .reading { display: block; }
+  .machines .disk-bar { margin-top: 4px; }
   .charts { grid-template-columns: 1fr; }
   .time-axis code:nth-child(even) { display: none; }
-  .roster td:last-child { display: none; }
+  .machines td:nth-last-child(2) { display: none; }
+  .machines .machine-tags button { display: none; }
   .roster td[data-label]::before, .tokens td[data-label]::before { content: attr(data-label) " "; color: var(--muted); font-size: 13px; }
 
   .tokens td[data-label] { grid-column: 1; font-size: 13px; }

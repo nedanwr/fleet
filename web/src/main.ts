@@ -13,3 +13,12 @@ const Main = BrowserHost.mount(App, Router.props(AppRoute), document.getElementB
 )
 
 Layer.launch(Main).pipe(Effect.runFork)
+
+// Escape dismisses a tooltip without moving focus or the pointer.
+document.addEventListener("keydown", ({ key }) => {
+  if (key !== "Escape") return
+  for (const tip of document.querySelectorAll(".tip:is(:hover, :focus-visible):not([data-dismissed])")) {
+    tip.setAttribute("data-dismissed", "")
+    tip.addEventListener(tip.matches(":hover") ? "mouseleave" : "blur", () => tip.removeAttribute("data-dismissed"), { once: true })
+  }
+})

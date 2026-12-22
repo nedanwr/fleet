@@ -8,11 +8,14 @@ import { AuditTag, NodeStatus, NodesTag, runsAsRoot, updatableNodes } from "../d
 import { GetMetrics, GetPlane, ListNodes } from "../queries.ts"
 import { FleetApi } from "../services/FleetApi.ts"
 import { AppRoute, machineUrl } from "../routes.ts"
+import { UpdateNode, updateDialog, updateResults } from "./machines/UpdateNode.ts"
 
 const Filter = Schema.Literals(["All", "Online", "Offline"])
 
 export const MachinesPageMessage = UiSchema.TaggedEnum({
   Filtered: { filter: Filter },
+  ConfirmedUpdate: { id: Schema.String },
+  ...updateResults,
   ClickedUpdateAll: { nodes: Schema.Array(Schema.Struct({ id: Schema.String, hostname: Schema.String })) },
   FinishedUpdateAll: { notice: Schema.NullOr(Schema.String), error: Schema.NullOr(Schema.String) }
 })
@@ -61,18 +64,40 @@ export class UpdateAllNodes extends Command.Service<UpdateAllNodes>()("machines/
 
 const osNames: Record<string, string> = { darwin: "macOS", windows: "Windows", linux: "Linux" }
 
+const RowMessage = UiSchema.TaggedEnum({ ToggleTags: {}, ClickedUpdate: {}, CancelUpdate: {}, ConfirmUpdate: {} })
+const RowEvents = UiSchema.TaggedEnum({ ConfirmedUpdate: { id: Schema.String } })
+
 const MachineRow = Html.component({
   name: "MachineRow",
-  props: Schema.Struct({ node: NodeStatus, index: Schema.Number, stale: Schema.Boolean, local: Schema.Boolean }),
-  model: Schema.Struct({}),
-  message: UiSchema.TaggedEnum({}),
+  props: Schema.Struct({ node: NodeStatus, index: Schema.Number, stale: Schema.Boolean, local: Schema.Boolean, busy: Schema.Boolean }),
+  model: Schema.Struct({ expanded: Schema.Boolean, confirming: Schema.Boolean }),
+  events: RowEvents,
+  message: RowMessage,
   queries: { metrics: { query: GetMetrics, args: ({ props }) => ({ id: props.node.id, window: "1m" as const }) } }
 }).make({
-  init: () => ({}),
-  update: {},
-  view: (h) => {
-    const { node, index, stale, local } = h.props
+  init: () => ({ expanded: false, confirming: false }),
+  update: {
+    ToggleTags: ($) => $.evolve({ expanded: !$.model.expanded }),
+    ClickedUpdate: ($) => $.evolve({ confirming: true }),
+    CancelUpdate: ($) => $.evolve({ confirming: false }),
+    ConfirmUpdate: ($) => $.evolve({ confirming: false }).emit(RowEvents.ConfirmedUpdate({ id: $.props.node.id }))
+  },
+  view: (h, { expanded, confirming }) => {
+    const { node, index, stale, local, busy } = h.props
     const p = node.profile
+    const tags = (node.tags ?? []).filter((tag) => tag !== "plane")
+    if (local || node.tags?.includes("plane")) tags.unshift("plane")
+    // Count in ch, reserving a gap and the ellipsis when tags overflow.
+    let width = 0
+    let shown = 0
+    for (const tag of tags) {
+      width += tag.length + (width ? 1.5 : 0)
+      if (width + 1.5 + 1 <= 22.5) shown++
+    }
+    const more = width > 22.5 ? tags.length - shown : 0
+    const account = `Agent runs as ${p?.os === "windows" ? "SYSTEM" : p?.run_as}`
+    const update = busy ? "Updating…" : node.update_target ? `Update to ${node.update_target}` : "Update available"
+    const tip = (text: string) => h.span.class("tip-text").attr("aria-hidden", "true").children(text)
     const os = p?.os ?? ""
     const label = p?.os_version || osNames[os] || os || "Unknown OS"
     const system = os === "linux" ? `linux ${label}` : os
@@ -93,11 +118,15 @@ const MachineRow = Html.component({
         MachineTile(h, index),
         h.div.class("status").children(
           h.a.attr("href", machineUrl(node.id)).class("machine").children(node.hostname),
-          (local || node.tags?.includes("plane")) && PlaneHostTag(h),
-          runsAsRoot(p) && Badge(h, "danger").children(p?.run_as ?? "root"),
-          p?.elevation === "always" && Badge(h, "warn").children("Elevation always allowed"),
-          node.update_available ? Badge(h, "warn").children(node.update_target ? `update to ${node.update_target}` : "update available")
-            : node.newer_than_plane && Badge(h, "neutral").children("newer than plane")
+          runsAsRoot(p) && h.span.class("danger", "tip").attrs({ role: "img", tabindex: "0", "aria-label": account })
+            .children(Icon(h, "M12 2 3 6v5c0 5 4 9 9 11 5-2 9-6 9-11V6ZM12 8v5m0 3v.2"), tip(account)),
+          !local && (node.update_available || busy) ? [
+            h.button.class("version-update", "tip").attrs({ type: "button", "aria-label": update })
+              .disabled(!node.online || busy).on("click", RowMessage.ClickedUpdate())
+              .children(busy ? update : Icon(h, "M12 3v12m-5-5 5 5 5-5M3 15v5h18v-5"),
+                tip(node.online ? update : `${update} when the machine is back online`)),
+            updateDialog(h, node, confirming, RowMessage.CancelUpdate(), RowMessage.ConfirmUpdate())
+          ] : node.newer_than_plane && Badge(h, "neutral").children("newer than plane")
         ),
         h.span.class("status").children(
           StatusDot(h, node.online, stale), statusText(node, stale),
@@ -106,14 +135,24 @@ const MachineRow = Html.component({
         )
       )),
       h.td.class("os").children(
-        h.span.attrs({ role: "img", title: label, "aria-label": label }).children(Icon(h, path))
+        h.span.class("tip").attrs({ role: "img", tabindex: "0", "aria-label": label }).children(Icon(h, path), tip(label))
       ),
       reading("CPU", sample?.cpu),
       reading("Memory", sample?.mem_total ? 100 * sample.mem_used / sample.mem_total : undefined),
       reading("Disk", disk?.total ? 100 * disk.used / disk.total : undefined),
       h.td(sample ? h.div.class("rates").children(
         h.code(`↓ ${bytes(sample.net_in)}/s`), h.code(`↑ ${bytes(sample.net_out)}/s`)
-      ) : "—")
+      ) : "—"),
+      h.td.class("machine-tags").children(
+        tags.length > 0 && h.div.children(
+          tags.map((tag, i) => tag === "plane" ? PlaneHostTag(h) :
+            h.span.key(tag).class("tag", more && !expanded && i >= shown ? "extra" : "").children(tag)),
+          more > 0 && h.button.attrs({
+            "aria-expanded": expanded ? "true" : "false",
+            "aria-label": expanded ? "Collapse tags" : `Show ${more} more ${more === 1 ? "tag" : "tags"}`
+          }).on("click", RowMessage.ToggleTags()).children(expanded ? "Less" : "…")
+        )
+      )
     )
   }
 })
@@ -134,6 +173,9 @@ export const MachinesPageNoDeps = Html.component({
   init: () => ({ filter: "All", notice: null, error: null }),
   update: {
     Filtered: ($, { filter }) => $.evolve({ filter }),
+    ConfirmedUpdate: ($, { id }) => $.evolve({ notice: null, error: null }).run(UpdateNode.make({ id })),
+    SucceededUpdateNode: ($, { message }) => $.evolve({ notice: message }),
+    FailedUpdateNode: ($, { reason }) => $.evolve({ error: reason }),
     ClickedUpdateAll: ($, { nodes }) => $.evolve({ notice: null, error: null }).run(UpdateAllNodes.make({ nodes })),
     FinishedUpdateAll: ($, { error, notice }) => $.evolve({ notice, error })
   },
@@ -163,7 +205,7 @@ export const MachinesPageNoDeps = Html.component({
         ),
         h.div.class("actions").children(
           (updatable.length > 0 || updatingAll) &&
-          h.button.attr("type", "button").class("button").disabled(updatingAll)
+          h.button.attr("type", "button").class("version-update").disabled(updatingAll)
             .attr("title", "Send this plane's node binary to every online machine that runs an older version")
             .on(
               "click",
@@ -188,13 +230,15 @@ export const MachinesPageNoDeps = Html.component({
               addMachine
             )
             : visible.length === 0 ? h.p.class("muted").children(`No ${model.filter.toLowerCase()} machines.`)
-            : h.table.class("table", "roster").children(
+            : h.table.class("table", "roster", "machines").children(
                 h.thead(h.tr(
                   h.th("Machine"), h.th("OS"),
-                  h.th("CPU"), h.th("Memory"), h.th("System disk"), h.th("Network")
+                  h.th("CPU"), h.th("Memory"), h.th("System disk"), h.th("Network"), h.th("Tags")
                 )),
                 h.tbody(visible.map((node) => MachineRow(h, {
-                  key: node.id, props: { node, index: nodes.indexOf(node), stale, local: node.id === localId }
+                  key: node.id,
+                  props: { node, index: nodes.indexOf(node), stale, local: node.id === localId, busy: h.isRunning(UpdateNode, { id: node.id }) },
+                  onEmit: { ConfirmedUpdate: ({ id }) => MachinesPageMessage.ConfirmedUpdate({ id }) }
                 })))
               )
       })
@@ -204,6 +248,6 @@ export const MachinesPageNoDeps = Html.component({
 
 export const MachinesPage = MachinesPageNoDeps.pipe(
   Component.provide(
-    Layer.mergeAll(ListNodes.layer, GetMetrics.layer, GetPlane.layer, UpdateAllNodes.layer).pipe(Layer.provide(FleetApi.layerHttp))
+    Layer.mergeAll(ListNodes.layer, GetMetrics.layer, GetPlane.layer, UpdateNode.layer, UpdateAllNodes.layer).pipe(Layer.provide(FleetApi.layerHttp))
   )
 )
