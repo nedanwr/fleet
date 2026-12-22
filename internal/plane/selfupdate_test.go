@@ -49,8 +49,9 @@ func TestCheckPlaneUpdate(t *testing.T) {
 	calls := 0
 	latest, latestErr := "v0.2.0", error(nil)
 	latestRelease = func(context.Context, string) (string, error) { calls++; return latest, latestErr }
-	now := time.Now()
-	p, _ := newTestPlane(t, Config{Now: func() time.Time { return now }})
+	var skew atomic.Int64
+	now := func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	p, _ := newTestPlane(t, Config{Now: now})
 
 	version.Version = "v0.1.0"
 	st := p.CheckPlaneUpdate(context.Background(), false)
@@ -65,7 +66,7 @@ func TestCheckPlaneUpdate(t *testing.T) {
 	if st = p.CheckPlaneUpdate(context.Background(), true); st.Latest != "v0.3.0" || calls != 2 {
 		t.Errorf("refresh: %+v after %d calls", st, calls)
 	}
-	now = now.Add(latestTTL + time.Minute)
+	skew.Store(int64(latestTTL + time.Minute))
 	latestErr = errors.New("offline")
 	if st = p.CheckPlaneUpdate(context.Background(), false); st.Error != "offline" || calls != 3 {
 		t.Errorf("stale: %+v after %d calls", st, calls)
