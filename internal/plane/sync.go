@@ -2,6 +2,7 @@ package plane
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -45,13 +48,13 @@ func localPath(ctx context.Context, p, what string) (string, error) {
 
 // --- fleet_sync ---
 
-const descSync = `Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default files the source no longer has are deleted, but only at paths an earlier fleet_sync wrote, only in a destination fleet_sync created or found empty, and never ones the ignore rules cover. Files at other paths, such as ones that were already there or made on the node (build output, logs), are kept; the list is by path, so a file the node makes at a path an earlier sync wrote is deleted once the source no longer has it. Files named .fleet-sync are never sent. Nodes before v0.1.0-beta.5 delete every file the source no longer has, except ignored ones, in a destination fleet_sync created or found empty. The default destination is the node's workspace/<source directory name>. source is a path on this machine; local agents only.`
+const descSync = `Push a local project directory, or a single file, to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default files the source no longer has are deleted, but only at paths an earlier fleet_sync wrote, only in a destination fleet_sync created or found empty, and never ones the ignore rules cover. Files at other paths, such as ones that were already there or made on the node (build output, logs), are kept; the list is by path, so a file the node makes at a path an earlier sync wrote is deleted once the source no longer has it. Files named .fleet-sync, and anything named .fleet-parts, are never sent. Nodes before v0.1.0-beta.5 delete every file the source no longer has, except ignored ones, in a destination fleet_sync created or found empty. The default destination is the node's workspace/<source directory name>. A single file is sent whatever the ignore rules say, into the destination directory (default: the workspace) under its own name; delete does not apply, and a link to a file is refused. The node checks each file's hash before it replaces the old one. If the connection drops during a large file, sync again: the node tries to keep what arrived, in .fleet-parts in the destination, and one such file per sync continues from there. Nodes before v0.1.0-beta.6 start over and do not check the hash. source is a path on this machine; local agents only.`
 
 type syncArgs struct {
-	Source  string   `json:"source" req:"" desc:"Absolute local directory to push"`
+	Source  string   `json:"source" req:"" desc:"Absolute local directory or file to push"`
 	Node    string   `json:"node" desc:"Node hostname or ID"`
 	Nodes   []string `json:"nodes" desc:"Several nodes at once: hostnames or IDs, \"all\", \"tag:<tag>\" or \"os:<os>\""`
-	Dest    string   `json:"dest" desc:"Destination directory on the node; relative paths are under its workspace (default: workspace/<source name>)"`
+	Dest    string   `json:"dest" desc:"Destination directory on the node; relative paths are under its workspace (default: workspace/<source name>, or the workspace for a file)"`
 	Delete  *bool    `json:"delete" desc:"Delete files on the node that the source no longer has, only at paths an earlier fleet_sync wrote and only in a destination fleet_sync created or found empty (default true)"`
 	Exclude []string `json:"exclude" desc:"Extra gitignore-style patterns to leave out"`
 	DryRun  bool     `json:"dry_run" desc:"Report what would change without changing anything"`
@@ -66,10 +69,16 @@ func (p *Plane) toolSync(ctx context.Context, a *audit, args json.RawMessage) (*
 	if err != nil {
 		return nil, err
 	}
-	if fi, err := os.Stat(src); err != nil {
+	fi, err := os.Stat(src)
+	if err != nil {
 		return nil, err
-	} else if !fi.IsDir() {
-		return nil, fmt.Errorf("%s is not a directory; use fleet_write for a single file", src)
+	}
+	if name := filepath.Base(src); !fi.IsDir() {
+		if to, err := os.Readlink(src); err == nil {
+			return nil, fmt.Errorf("%s is a link to %s; pass that file instead", src, to)
+		} else if !fi.Mode().IsRegular() || strings.EqualFold(name, ".git") || xfer.IsMarker(name) {
+			return nil, fmt.Errorf("%s is not a file fleet_sync sends", src)
+		}
 	}
 	var targets []*target
 	switch {
@@ -97,7 +106,18 @@ func (p *Plane) toolSync(ctx context.Context, a *audit, args json.RawMessage) (*
 	}
 
 	start := p.now()
-	man, err := xfer.Scan(src, req.Exclude, &p.hashes)
+	root, man := src, &tools.SyncManifest{}
+	if fi.IsDir() {
+		man, err = xfer.Scan(src, req.Exclude, &p.hashes)
+	} else {
+		root, req.Dest, req.Delete = filepath.Dir(src), cmp.Or(req.Dest, "."), new(bool)
+		e := tools.SyncEntry{Path: filepath.Base(src), Size: fi.Size(), Exec: xfer.Executable(fi.Mode())}
+		e.Hash, err = p.hashes.Hash(src, fi)
+		man.Entries = []tools.SyncEntry{e}
+		// The node need not walk all else in the destination. The name is
+		// escaped character by character.
+		man.Exclude = []string{"/*", "!/" + regexp.MustCompile(`(?s).`).ReplaceAllString(e.Path, `\$0`)}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("scanning %s: %v", src, err)
 	}
@@ -122,7 +142,7 @@ func (p *Plane) toolSync(ctx context.Context, a *audit, args json.RawMessage) (*
 	for i, t := range targets {
 		wg.Go(func() {
 			s := p.now()
-			text, err := p.syncNode(ctx, t, src, man, mbuf.Bytes(), req)
+			text, err := p.syncNode(ctx, t, src, root, man, mbuf.Bytes(), req)
 			if err != nil {
 				text = fmt.Sprintf("%s: error: %v\n", t.Hostname, err)
 			}
@@ -155,7 +175,7 @@ func (p *Plane) toolSync(ctx context.Context, a *audit, args json.RawMessage) (*
 }
 
 // syncNode plans and applies a sync to one node.
-func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.SyncManifest, manifest []byte, args syncArgs) (string, error) {
+func (p *Plane) syncNode(ctx context.Context, t *target, src, root string, man *tools.SyncManifest, manifest []byte, args syncArgs) (string, error) {
 	if !t.Online {
 		return "", errors.New("offline")
 	}
@@ -166,17 +186,25 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.
 	if err := p.Call(ctx, t.ID, tools.Sync, req, bytes.NewReader(manifest), nil, &plan); err != nil {
 		return "", callErr(t, err)
 	}
-	sizes := make(map[string]int64, len(man.Entries))
+	files := make(map[string]tools.SyncEntry, len(man.Entries))
 	for _, e := range man.Entries {
-		sizes[e.Path] = e.Size
+		files[e.Path] = e
 	}
 	var need int64
 	for _, rel := range plan.Need {
-		size, ok := sizes[rel]
+		e, ok := files[rel]
 		if !ok {
 			return "", fmt.Errorf("%s: asked for %q, which is not in the source manifest", t.Hostname, rel)
 		}
-		need += size
+		need += e.Size
+	}
+	// The node rereads a resumed file to check its hash. It goes last, as
+	// what follows it would stall meanwhile.
+	if i := slices.Index(plan.Need, plan.Resume); i >= 0 && plan.Offset > 0 && plan.Offset <= files[plan.Resume].Size {
+		plan.Need = append(slices.Delete(plan.Need, i, i+1), plan.Resume)
+		need -= plan.Offset
+	} else {
+		plan.Resume = ""
 	}
 
 	var w strings.Builder
@@ -189,6 +217,9 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.
 	}
 	tail := func() {
 		listPaths(&w, "sent", plan.Need)
+		if plan.Resume != "" {
+			fmt.Fprintf(&w, "  resumed: %s, of which the node had %sB\n", plan.Resume, humanSize(plan.Offset))
+		}
 		listPaths(&w, "deleted", plan.Remove)
 		if plan.Kept > 0 {
 			why := "fleet_sync did not write them, or wrote them before it kept a list"
@@ -219,13 +250,17 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.
 
 	pr, pw := io.Pipe()
 	go func() {
-		pw.CloseWithError(packFiles(pw, src, man, plan))
+		pw.CloseWithError(packFiles(pw, root, man, files, plan))
 	}()
 	var res tools.SyncResult
 	req = tools.SyncRequest{Action: tools.SyncApply, Dest: plan.Dest, Delete: del}
 	err := p.Call(ctx, t.ID, tools.Sync, req, pr, nil, &res)
 	pr.CloseWithError(errors.New("sync finished")) // stop the packer if the node gave up early
 	if err != nil {
+		// A hash may be outdated: a file can change and keep its size and time.
+		for _, rel := range plan.Need {
+			p.hashes.Forget(filepath.Join(root, filepath.FromSlash(rel)))
+		}
 		return "", callErr(t, err)
 	}
 	head("synced")
@@ -239,13 +274,17 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src string, man *tools.
 
 // packFiles writes the apply stream: deletions, then the files the node
 // needs.
-func packFiles(w io.Writer, src string, man *tools.SyncManifest, plan tools.SyncPlanResult) error {
+func packFiles(w io.Writer, root string, man *tools.SyncManifest, files map[string]tools.SyncEntry, plan tools.SyncPlanResult) error {
 	pk, err := xfer.NewPacker(w, tools.SyncApplyHeader{Remove: plan.Remove, Ignore: man.Ignore, Exclude: man.Exclude})
 	if err != nil {
 		return err
 	}
 	for _, rel := range plan.Need {
-		if _, err := pk.Add(rel, filepath.Join(src, filepath.FromSlash(rel))); err != nil {
+		var off int64
+		if rel == plan.Resume {
+			off = plan.Offset
+		}
+		if _, err := pk.AddFrom(rel, filepath.Join(root, filepath.FromSlash(rel)), off, files[rel]); err != nil {
 			return fmt.Errorf("sending %s: %v", rel, err)
 		}
 	}

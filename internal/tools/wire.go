@@ -351,6 +351,10 @@ type SyncPlanResult struct {
 	// Unlisted: Dest's marker, from an older node, does not list the files
 	// syncs wrote, so nothing there is deleted; an apply starts the list.
 	Unlisted bool `json:"unlisted,omitempty"`
+	// Resume is the file in Need of which the node has the first Offset
+	// bytes. Sent last, it needs only the rest.
+	Resume string `json:"resume,omitempty"`
+	Offset int64  `json:"offset,omitempty"`
 }
 
 // SyncApplyHeader leads an apply call's input.

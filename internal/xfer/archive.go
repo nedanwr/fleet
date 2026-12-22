@@ -14,7 +14,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/nedanwr/fleet/internal/tools"
@@ -47,12 +49,28 @@ var ErrUnreadable = errors.New("unreadable")
 // (slash-separated). It returns the content bytes written. A file that
 // changes size while it is read is an error, and leaves the stream broken.
 func (p *Packer) Add(rel, full string) (int64, error) {
+	return p.AddFrom(rel, full, 0, tools.SyncEntry{})
+}
+
+// Records AddFrom tags a file with, for an Extractor with Resume.
+const (
+	paxHash   = "FLEET.hash"
+	paxOffset = "FLEET.offset"
+)
+
+// AddFrom is Add for the planned entry want: a regular file goes from byte
+// off on, tagged with off and the hash of the whole file. A file that is now
+// a link, or a link that is now a file, is an error.
+func (p *Packer) AddFrom(rel, full string, off int64, want tools.SyncEntry) (int64, error) {
+	hash := want.Hash
 	unreadable := func(err error) (int64, error) { return 0, fmt.Errorf("%w: %v", ErrUnreadable, err) }
 	fi, err := os.Lstat(full)
 	if err != nil {
 		return unreadable(err)
 	}
 	switch {
+	case hash != "" && !fi.Mode().IsRegular(), want.Link != "" && fi.Mode()&fs.ModeSymlink == 0:
+		return 0, fmt.Errorf("%s changed while it was sent", full)
 	case fi.Mode()&fs.ModeSymlink != 0:
 		target, err := os.Readlink(full)
 		if err != nil {
@@ -68,16 +86,23 @@ func (p *Packer) Add(rel, full string) (int64, error) {
 		return unreadable(err)
 	}
 	defer f.Close()
+	size := fi.Size() - off
+	if _, err := f.Seek(off, io.SeekStart); err != nil || size < 0 {
+		return 0, fmt.Errorf("%s changed while it was sent", full)
+	}
 	mode := int64(0o644)
 	if Executable(fi.Mode()) {
 		mode = 0o755
 	}
-	hdr := &tar.Header{Typeflag: tar.TypeReg, Name: rel, Size: fi.Size(), Mode: mode,
+	hdr := &tar.Header{Typeflag: tar.TypeReg, Name: rel, Size: size, Mode: mode,
 		ModTime: fi.ModTime(), Format: tar.FormatPAX}
+	if hash != "" {
+		hdr.PAXRecords = map[string]string{paxHash: hash, paxOffset: strconv.FormatInt(off, 10)}
+	}
 	if err := p.tw.WriteHeader(hdr); err != nil {
 		return 0, err
 	}
-	n, err := io.CopyN(p.tw, f, fi.Size())
+	n, err := io.CopyN(p.tw, f, size)
 	if err != nil {
 		return n, fmt.Errorf("%s changed while it was sent: %w", full, err)
 	}
@@ -192,7 +217,10 @@ type Extractor struct {
 	// Contain refuses, with ErrLinkOutside, a link that may lead outside
 	// the root.
 	Contain bool
-	dirs    map[string]bool // verified directories, relative to Root
+	// Resume checks files against the hash AddFrom gave them, and keeps one
+	// that is cut off in Parts, for a later AddFrom to continue.
+	Resume bool
+	dirs   map[string]bool // verified directories, relative to Root
 }
 
 // Written describes one extracted entry.
@@ -275,16 +303,44 @@ func (x *Extractor) Extract(rel string, hdr *tar.Header, r io.Reader) (Written, 
 		return Written{}, err
 	}
 	defer os.Remove(tmp.Name()) //nolint:errcheck // gone after the rename
+	var hash string
+	var off int64
+	if x.Resume {
+		hash = hdr.PAXRecords[paxHash]
+		off, _ = strconv.ParseInt(hdr.PAXRecords[paxOffset], 10, 64) // a bad one fails the hash check
+	}
+	if off != 0 {
+		tmp.Close()
+		part := PartPath(x.Root, rel, hash)
+		if fi, err := os.Lstat(part); err != nil || fi.Size() != off || os.Rename(part, tmp.Name()) != nil {
+			return Written{}, fmt.Errorf("%s: its partial file changed; sync again", rel)
+		}
+		if tmp, err = os.OpenFile(tmp.Name(), os.O_RDWR, 0); err != nil {
+			return Written{}, err
+		}
+		tmp.Seek(off, io.SeekStart) //nolint:errcheck // the hash check would tell
+	}
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(tmp, h), r)
+	if err == nil && off != 0 {
+		h.Reset()
+		_, err = io.Copy(h, io.NewSectionReader(tmp, 0, off+n))
+	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
+		if hash != "" && off+n > 0 {
+			keepPart(tmp.Name(), x.Root, rel, hash)
+		}
 		return Written{}, err
 	}
 	if n != hdr.Size {
 		return Written{}, fmt.Errorf("%s: got %d bytes, expected %d", rel, n, hdr.Size)
+	}
+	sum := HashString(h.Sum(nil))
+	if hash != "" && sum != hash {
+		return Written{}, fmt.Errorf("%s: what arrived does not match the source's hash; sync again", rel)
 	}
 	if runtime.GOOS != "windows" {
 		mode := fs.FileMode(0o644)
@@ -298,12 +354,49 @@ func (x *Extractor) Extract(rel string, hdr *tar.Header, r io.Reader) (Written, 
 	if err := place(tmp.Name()); err != nil {
 		return Written{}, err
 	}
+	if x.Resume {
+		if part := PartPath(x.Root, rel, hash); part != "" {
+			os.RemoveAll(filepath.Dir(part))        //nolint:errcheck // best effort
+			os.Remove(filepath.Join(x.Root, Parts)) //nolint:errcheck // once empty
+		}
+	}
 	if x.Cache != nil {
 		if fi, err := os.Stat(full); err == nil {
-			x.Cache.Put(full, fi, HashString(h.Sum(nil)))
+			x.Cache.Put(full, fi, sum)
 		}
 	}
 	return Written{Rel: rel, Path: full, Bytes: n}, nil
+}
+
+// PartPath returns where under root the start of file rel with content hash
+// is kept, or "" if root has no Parts directory that only this user can use.
+func PartPath(root, rel, hash string) string {
+	dir := filepath.Join(root, Parts)
+	fi, err := os.Lstat(dir)
+	if err != nil || !fi.IsDir() {
+		return ""
+	}
+	// Uid is in Unix's Stat_t only. Windows has the folder's permissions.
+	uid := reflect.ValueOf(fi.Sys()).Elem().FieldByName("Uid")
+	if uid.IsValid() && (fi.Mode().Perm() != 0o700 || uid.Uint() != uint64(os.Geteuid())) {
+		return ""
+	}
+	name := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return HashString(sum[:])
+	}
+	return filepath.Join(dir, name(rel), name(hash))
+}
+
+// keepPart moves tmp to its PartPath, in place of any other start of rel. If
+// it can't, as from another filesystem, the next sync starts over.
+func keepPart(tmp, root, rel, hash string) {
+	os.Mkdir(filepath.Join(root, Parts), 0o700) //nolint:errcheck // PartPath checks
+	if part := PartPath(root, rel, hash); part != "" {
+		os.RemoveAll(filepath.Dir(part))    //nolint:errcheck // best effort
+		os.Mkdir(filepath.Dir(part), 0o700) //nolint:errcheck // best effort
+		os.Rename(tmp, part)                //nolint:errcheck // best effort
+	}
 }
 
 // resolve resolves the existing path p and fails if it leads outside the

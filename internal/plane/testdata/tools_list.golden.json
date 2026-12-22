@@ -590,13 +590,13 @@
           "readOnlyHint": false,
           "destructiveHint": true
         },
-        "description": "Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default files the source no longer has are deleted, but only at paths an earlier fleet_sync wrote, only in a destination fleet_sync created or found empty, and never ones the ignore rules cover. Files at other paths, such as ones that were already there or made on the node (build output, logs), are kept; the list is by path, so a file the node makes at a path an earlier sync wrote is deleted once the source no longer has it. Files named .fleet-sync are never sent. Nodes before v0.1.0-beta.5 delete every file the source no longer has, except ignored ones, in a destination fleet_sync created or found empty. The default destination is the node's workspace/\u003csource directory name\u003e. source is a path on this machine; local agents only.",
+        "description": "Push a local project directory, or a single file, to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default files the source no longer has are deleted, but only at paths an earlier fleet_sync wrote, only in a destination fleet_sync created or found empty, and never ones the ignore rules cover. Files at other paths, such as ones that were already there or made on the node (build output, logs), are kept; the list is by path, so a file the node makes at a path an earlier sync wrote is deleted once the source no longer has it. Files named .fleet-sync, and anything named .fleet-parts, are never sent. Nodes before v0.1.0-beta.5 delete every file the source no longer has, except ignored ones, in a destination fleet_sync created or found empty. The default destination is the node's workspace/\u003csource directory name\u003e. A single file is sent whatever the ignore rules say, into the destination directory (default: the workspace) under its own name; delete does not apply, and a link to a file is refused. The node checks each file's hash before it replaces the old one. If the connection drops during a large file, sync again: the node tries to keep what arrived, in .fleet-parts in the destination, and one such file per sync continues from there. Nodes before v0.1.0-beta.6 start over and do not check the hash. source is a path on this machine; local agents only.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "source": {
               "type": "string",
-              "description": "Absolute local directory to push"
+              "description": "Absolute local directory or file to push"
             },
             "node": {
               "type": "string",
@@ -611,7 +611,7 @@
             },
             "dest": {
               "type": "string",
-              "description": "Destination directory on the node; relative paths are under its workspace (default: workspace/\u003csource name\u003e)"
+              "description": "Destination directory on the node; relative paths are under its workspace (default: workspace/\u003csource name\u003e, or the workspace for a file)"
             },
             "delete": {
               "type": "boolean",

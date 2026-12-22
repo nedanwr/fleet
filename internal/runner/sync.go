@@ -44,7 +44,7 @@ func (r *Runner) sync(ctx context.Context, call *node.Call, req tools.SyncReques
 		if err != nil {
 			return nil, badRequest("%v", err)
 		}
-		defer io.Copy(io.Discard, call) //nolint:errcheck // drain on error
+		// Not drained: on a failure the reply stops the plane sending.
 		return r.syncApply(ctx, dest, &hdr, tr)
 	}
 	return nil, badRequest("unknown sync action %q", req.Action)
@@ -154,8 +154,11 @@ func (r *Runner) syncPlan(dest string, del bool, man *tools.SyncManifest) (*tool
 		full := filepath.Join(dest, filepath.FromSlash(e.Path))
 		if r.syncSame(full, e, local[e.Path]) {
 			res.Unchanged++
-		} else {
-			res.Need = append(res.Need, e.Path)
+			continue
+		}
+		res.Need = append(res.Need, e.Path)
+		if fi, err := os.Lstat(xfer.PartPath(dest, path.Clean(e.Path), e.Hash)); err == nil && fi.Size() > res.Offset && fi.Size() <= e.Size {
+			res.Resume, res.Offset = e.Path, fi.Size()
 		}
 	}
 	for rel, fi := range local {
@@ -221,7 +224,7 @@ func (r *Runner) syncApply(ctx context.Context, dest string, hdr *tools.SyncAppl
 		return nil, err
 	}
 	res = &tools.SyncResult{Dest: dest}
-	x := &xfer.Extractor{Root: dest, Cache: &r.hashes, Keep: true}
+	x := &xfer.Extractor{Root: dest, Cache: &r.hashes, Keep: true, Resume: true}
 	wrote := map[string]bool{}
 	if managed {
 		defer func() { // even if this apply fails partway
@@ -260,7 +263,7 @@ func (r *Runner) syncApply(ctx context.Context, dest string, hdr *tools.SyncAppl
 		}
 		// Only this node writes a marker.
 		if xfer.IsMarker(th.Name) {
-			res.Skipped = append(res.Skipped, th.Name+": the name of fleet_sync's marker")
+			res.Skipped = append(res.Skipped, th.Name+": a name fleet_sync keeps for itself")
 			continue
 		}
 		w, err := x.Extract(th.Name, th, tr)
