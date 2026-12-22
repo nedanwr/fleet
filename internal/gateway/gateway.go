@@ -26,6 +26,16 @@
 // not been seen before. The node accepts the plane only if the plane ID and
 // signature match the key pinned at pairing. Any failure ends the call with
 // a [proto.CodeUnauthorized] error and closes the connection.
+//
+// # Parts
+//
+// A call that moves files may carry a ticket. The node then moves the big
+// ones apart from the call's stream, in parts of up to 1 MiB: it sends part i
+// of the call's nth big file with a PUT to [PartsPath]<ticket>/<n>/<i>, and
+// fetches it with a GET, where ?got= names the part that arrived before. The
+// plane takes these only while the call runs, from the Tailscale device of
+// that node's session, and in the direction the call goes. A part is
+// compressed if its Content-Encoding is gzip.
 package gateway
 
 import (
@@ -46,7 +56,11 @@ import (
 const (
 	PairPath    = "/v1/pair"
 	ConnectPath = "/v1/connect"
+	PartsPath   = "/v1/parts/"
 )
+
+// PartWorkers is how many parts a node moves at a time.
+const PartWorkers = 16
 
 // Methods on a plane–node connection. Auth methods are only valid during the
 // handshake; node methods only after it.

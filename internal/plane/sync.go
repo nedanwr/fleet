@@ -1,6 +1,7 @@
 package plane
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -249,11 +250,27 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src, root string, man *
 	}
 
 	pr, pw := io.Pipe()
+	tr, ticket, end := p.newTransfer(ctx, "", t.ID)
+	defer end()
+	var parts func(*os.File, int64, int64) error
+	if ticket != "" {
+		parts = tr.serve()
+		// These go last, also after a resumed file whose rest is smaller:
+		// only their entries wait while the node rereads that one.
+		big := func(rel string) int {
+			if inParts(files, plan, rel) {
+				return 1
+			}
+			return 0
+		}
+		slices.SortStableFunc(plan.Need, func(a, b string) int { return big(a) - big(b) })
+	}
 	go func() {
-		pw.CloseWithError(packFiles(pw, root, man, files, plan))
+		bw := bufio.NewWriterSize(pw, inputChunk)
+		pw.CloseWithError(cmp.Or(packFiles(bw, root, man, files, plan, parts), bw.Flush()))
 	}()
 	var res tools.SyncResult
-	req = tools.SyncRequest{Action: tools.SyncApply, Dest: plan.Dest, Delete: del}
+	req = tools.SyncRequest{Action: tools.SyncApply, Dest: plan.Dest, Delete: del, Ticket: ticket}
 	err := p.Call(ctx, t.ID, tools.Sync, req, pr, nil, &res)
 	pr.CloseWithError(errors.New("sync finished")) // stop the packer if the node gave up early
 	if err != nil {
@@ -272,14 +289,26 @@ func (p *Plane) syncNode(ctx context.Context, t *target, src, root string, man *
 	return w.String(), nil
 }
 
+// inParts reports whether what the node needs of rel is big enough for parts.
+func inParts(files map[string]tools.SyncEntry, plan tools.SyncPlanResult, rel string) bool {
+	size := files[rel].Size
+	if rel == plan.Resume {
+		size -= plan.Offset
+	}
+	return size >= xfer.PartsFrom
+}
+
 // packFiles writes the apply stream: deletions, then the files the node
-// needs.
-func packFiles(w io.Writer, root string, man *tools.SyncManifest, files map[string]tools.SyncEntry, plan tools.SyncPlanResult) error {
+// needs, of which parts, if set, sends the big ones at the end.
+func packFiles(w io.Writer, root string, man *tools.SyncManifest, files map[string]tools.SyncEntry, plan tools.SyncPlanResult, parts func(*os.File, int64, int64) error) error {
 	pk, err := xfer.NewPacker(w, tools.SyncApplyHeader{Remove: plan.Remove, Ignore: man.Ignore, Exclude: man.Exclude})
 	if err != nil {
 		return err
 	}
 	for _, rel := range plan.Need {
+		if inParts(files, plan, rel) {
+			pk.Parts = parts
+		}
 		var off int64
 		if rel == plan.Resume {
 			off = plan.Offset
@@ -344,8 +373,11 @@ func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage
 		err            error
 	}
 	done := make(chan extracted, 1)
+	tr, ticket, end := p.newTransfer(cctx, t.ID, "")
+	defer end()
+	fetch := tr.receive()
 	go func() {
-		files, skipped, root, err := xfer.ExtractDownload(pr, dest, limit)
+		files, skipped, root, err := xfer.ExtractDownload(pr, dest, limit, fetch)
 		if err != nil {
 			pr.CloseWithError(err)
 			cancel() // stop the node sending
@@ -355,13 +387,14 @@ func (p *Plane) toolDownload(ctx context.Context, a *audit, args json.RawMessage
 		done <- extracted{files, skipped, root, err}
 	}()
 	var res tools.DownloadResult
-	wire := tools.DownloadRequest{Path: req.Path, Exclude: req.Exclude, MaxBytes: limit}
+	wire := tools.DownloadRequest{Path: req.Path, Exclude: req.Exclude, MaxBytes: limit, Ticket: ticket}
 	err = p.Call(cctx, t.ID, tools.Download, wire, nil, func(ch proto.Channel, data []byte) {
 		if ch == proto.ChannelData {
 			pw.Write(data) //nolint:errcheck // a failed extraction reports itself
 		}
 	}, &res)
 	pw.CloseWithError(err)
+	end() // parts still missing do not come any more
 	x := <-done
 	ourCancel := x.err != nil && ctx.Err() == nil && errors.Is(err, context.Canceled)
 	if err != nil && !ourCancel {
@@ -449,10 +482,13 @@ func (p *Plane) copy(ctx context.Context, from, to *target, req copyArgs, limit 
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pr, pw := io.Pipe()
+	tr, ticket, end := p.newTransfer(cctx, from.ID, to.ID)
+	defer end()
+	sent := tr.relay()
 	var got tools.CopyResult
 	done := make(chan error, 1)
 	go func() {
-		err := p.Call(cctx, to.ID, tools.Copy, tools.CopyRequest{Dest: req.Dest, MaxBytes: limit}, pr, nil, &got)
+		err := p.Call(cctx, to.ID, tools.Copy, tools.CopyRequest{Dest: req.Dest, MaxBytes: limit, Ticket: ticket}, pr, nil, &got)
 		pr.Close() // stop the source if the destination gave up
 		if err != nil {
 			cancel()
@@ -460,13 +496,14 @@ func (p *Plane) copy(ctx context.Context, from, to *target, req copyArgs, limit 
 		done <- err
 	}()
 	var res tools.DownloadResult
-	wire := tools.DownloadRequest{Path: req.Path, Exclude: req.Exclude, MaxBytes: limit}
+	wire := tools.DownloadRequest{Path: req.Path, Exclude: req.Exclude, MaxBytes: limit, Ticket: ticket}
 	err := p.Call(cctx, from.ID, tools.Download, wire, nil, func(ch proto.Channel, data []byte) {
 		if ch == proto.ChannelData {
 			pw.Write(data) //nolint:errcheck // a failed destination reports itself
 		}
 	}, &res)
 	pw.CloseWithError(err)
+	sent()
 	rerr := <-done
 	if err != nil && (rerr == nil || ctx.Err() != nil || !errors.Is(err, context.Canceled)) {
 		return res, got, callErr(from, err)

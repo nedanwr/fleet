@@ -322,6 +322,9 @@ type SyncRequest struct {
 	// an empty one), and never touches files the source's ignore rules
 	// cover.
 	Delete bool `json:"delete,omitempty"`
+	// Ticket is for the parts of big files, whose content the input leaves
+	// out (see package gateway).
+	Ticket string `json:"ticket,omitempty"`
 }
 
 // SyncEntry is one file or symlink of a source tree.
@@ -394,6 +397,8 @@ type DownloadRequest struct {
 	// MaxBytes stops the transfer when the content exceeds it. Default
 	// DefaultDownloadSize.
 	MaxBytes int64 `json:"max_bytes,omitempty"`
+	// Ticket, if set, has the node send big files in parts.
+	Ticket string `json:"ticket,omitempty"`
 }
 
 // DownloadHeader leads a download stream.
@@ -417,6 +422,7 @@ type DownloadResult struct {
 type CopyRequest struct {
 	Dest     string `json:"dest"`
 	MaxBytes int64  `json:"max_bytes"` // the limit the source was given
+	Ticket   string `json:"ticket,omitempty"`
 }
 
 // CopyResult answers a CopyRequest.

@@ -225,7 +225,7 @@ func TestPackExtract(t *testing.T) {
 		pk.tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: l[0], Linkname: l[1], Format: tar.FormatPAX})
 	}
 	pk.Close()
-	files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20)
+	files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20, nil)
 	des, _ := os.ReadDir(filepath.Join(dst, "sub"))
 	if err != nil || len(des) != len(files) || len(files)+len(skipped) != 7 || runtime.GOOS != "windows" && len(files) != 3 {
 		t.Fatalf("extracted %v, skipped %v, %v; sub holds %v", files, skipped, err, des)
@@ -238,7 +238,7 @@ func TestPackExtract(t *testing.T) {
 	pk.tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: "sub/l", Linkname: "/etc/hosts", Format: tar.FormatPAX})
 	pk.Add("ok", filepath.Join(src, "run.sh"))
 	pk.Close()
-	if files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20); err != nil || len(files) != 1 || len(skipped) != 1 {
+	if files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20, nil); err != nil || len(files) != 1 || len(skipped) != 1 {
 		t.Fatalf("extracted %v, skipped %v, %v", files, skipped, err)
 	}
 }
@@ -332,7 +332,7 @@ func TestUnpackLimit(t *testing.T) {
 		pk.Add(".fleet-sync", filepath.Join(src, "f"))
 		pk.Add("f", filepath.Join(src, "f"))
 		pk.Close()
-		if _, _, _, err := ExtractDownload(&buf, t.TempDir(), limit); limit == 3 != errors.Is(err, ErrTooLarge) || limit == 4 && err != nil {
+		if _, _, _, err := ExtractDownload(&buf, t.TempDir(), limit, nil); limit == 3 != errors.Is(err, ErrTooLarge) || limit == 4 && err != nil {
 			t.Fatalf("limit %d: %v", limit, err)
 		}
 	}

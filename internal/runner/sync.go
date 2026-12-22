@@ -45,7 +45,7 @@ func (r *Runner) sync(ctx context.Context, call *node.Call, req tools.SyncReques
 			return nil, badRequest("%v", err)
 		}
 		// Not drained: on a failure the reply stops the plane sending.
-		return r.syncApply(ctx, dest, &hdr, tr)
+		return r.syncApply(ctx, dest, &hdr, tr, call.Parts(req.Ticket).Fetch)
 	}
 	return nil, badRequest("unknown sync action %q", req.Action)
 }
@@ -206,7 +206,7 @@ func (r *Runner) syncSame(full string, e tools.SyncEntry, fi fs.FileInfo) bool {
 	return err == nil && h == e.Hash
 }
 
-func (r *Runner) syncApply(ctx context.Context, dest string, hdr *tools.SyncApplyHeader, tr *tar.Reader) (res *tools.SyncResult, err error) {
+func (r *Runner) syncApply(ctx context.Context, dest string, hdr *tools.SyncApplyHeader, tr *tar.Reader, fetch xfer.FetchFunc) (res *tools.SyncResult, err error) {
 	r.syncMu.Lock()
 	synced, managed, err := r.managed(dest)
 	if err == nil && managed && synced == nil { // claim it first, for a concurrent apply
@@ -224,7 +224,7 @@ func (r *Runner) syncApply(ctx context.Context, dest string, hdr *tools.SyncAppl
 		return nil, err
 	}
 	res = &tools.SyncResult{Dest: dest}
-	x := &xfer.Extractor{Root: dest, Cache: &r.hashes, Keep: true, Resume: true}
+	x := &xfer.Extractor{Root: dest, Cache: &r.hashes, Keep: true, Resume: true, Fetch: fetch}
 	wrote := map[string]bool{}
 	if managed {
 		defer func() { // even if this apply fails partway
@@ -372,7 +372,7 @@ func (r *Runner) receive(_ context.Context, call *node.Call, req tools.CopyReque
 	if err != nil {
 		return nil, err
 	}
-	files, skipped, root, err := xfer.ExtractDownload(call, dest, req.MaxBytes)
+	files, skipped, root, err := xfer.ExtractDownload(call, dest, req.MaxBytes, call.Parts(req.Ticket).Fetch)
 	if err != nil {
 		return nil, fileError(err)
 	}
@@ -409,6 +409,16 @@ func (r *Runner) download(ctx context.Context, call *node.Call, req tools.Downlo
 	if err != nil {
 		return nil, err
 	}
+	var parts func(f *os.File, off, size int64) error
+	if req.Ticket != "" {
+		p := call.Parts(req.Ticket)
+		parts = func(f *os.File, _, size int64) error {
+			if err := bw.Flush(); err != nil {
+				return err
+			}
+			return p.Send(f, size)
+		}
+	}
 	add := func(rel, full string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -428,6 +438,7 @@ func (r *Runner) download(ctx context.Context, call *node.Call, req tools.Downlo
 		return nil
 	}
 	if res.Dir {
+		var big []string // go last (see xfer.Packer.Parts)
 		err = xfer.Walk(p, m, nil, func(rel string, d fs.DirEntry) error {
 			if d.IsDir() {
 				return nil
@@ -435,9 +446,24 @@ func (r *Runner) download(ctx context.Context, call *node.Call, req tools.Downlo
 			if t := d.Type(); t&fs.ModeSymlink == 0 && !t.IsRegular() {
 				return nil // devices, sockets and pipes
 			}
+			if fi, err := d.Info(); err == nil && fi.Size() >= xfer.PartsFrom {
+				big = append(big, rel)
+				return nil
+			}
 			return add(rel, filepath.Join(p, filepath.FromSlash(rel)))
 		})
+		// By the size the walk saw: one that has changed since goes the
+		// same way.
+		pk.Parts = parts
+		for _, rel := range big {
+			if err == nil {
+				err = add(rel, filepath.Join(p, filepath.FromSlash(rel)))
+			}
+		}
 	} else {
+		if fi.Size() >= xfer.PartsFrom {
+			pk.Parts = parts
+		}
 		err = add(filepath.Base(p), p)
 	}
 	if err == nil {

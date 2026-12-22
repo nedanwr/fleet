@@ -118,6 +118,7 @@ type Plane struct {
 	vaultKey  []byte
 	redact    redactor
 	hashes    xfer.HashCache // sync sources
+	transfers sync.Map       // open *transfer by ticket
 	binaries  Binaries
 	// nodeRelease and nodes choose the node release handed out; see
 	// nodeTarget.
@@ -238,6 +239,8 @@ func (p *Plane) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+gateway.PairPath, p.handlePair)
 	mux.HandleFunc("GET "+gateway.ConnectPath, p.handleConnect)
+	mux.HandleFunc("GET "+gateway.PartsPath+"{ticket}/{file}/{part}", p.handlePart)
+	mux.HandleFunc("PUT "+gateway.PartsPath+"{ticket}/{file}/{part}", p.handlePart)
 	mux.Handle(MCPPath, p.tokenAuth(p.mcp.HTTPHandler()))
 	mux.HandleFunc("GET "+InstallPath, p.handleInstallScript(shTemplate, "text/x-shellscript; charset=utf-8"))
 	mux.HandleFunc("GET "+InstallPath+".sh", p.handleInstallScript(shTemplate, "text/x-shellscript; charset=utf-8"))

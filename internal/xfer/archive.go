@@ -28,6 +28,11 @@ import (
 
 // Packer writes a transfer stream.
 type Packer struct {
+	// Parts, if set, sends the size bytes of f from off on, whose entry has
+	// just gone out without them. The receiver reads nothing else meanwhile,
+	// so set it for the last files only, those of PartsFrom bytes or more.
+	Parts func(f *os.File, off, size int64) error
+
 	gz *gzip.Writer
 	tw *tar.Writer
 }
@@ -95,9 +100,16 @@ func (p *Packer) AddFrom(rel, full string, off int64, want tools.SyncEntry) (int
 		mode = 0o755
 	}
 	hdr := &tar.Header{Typeflag: tar.TypeReg, Name: rel, Size: size, Mode: mode,
-		ModTime: fi.ModTime(), Format: tar.FormatPAX}
+		ModTime: fi.ModTime(), Format: tar.FormatPAX, PAXRecords: map[string]string{}}
 	if hash != "" {
-		hdr.PAXRecords = map[string]string{paxHash: hash, paxOffset: strconv.FormatInt(off, 10)}
+		hdr.PAXRecords[paxHash], hdr.PAXRecords[paxOffset] = hash, strconv.FormatInt(off, 10)
+	}
+	if p.Parts != nil && size > 0 {
+		hdr.Size, hdr.PAXRecords[paxParts] = 0, strconv.FormatInt(size, 10)
+		if err := errors.Join(p.tw.WriteHeader(hdr), p.gz.Flush()); err != nil {
+			return 0, err
+		}
+		return size, p.Parts(f, off, size)
 	}
 	if err := p.tw.WriteHeader(hdr); err != nil {
 		return 0, err
@@ -220,7 +232,9 @@ type Extractor struct {
 	// Resume checks files against the hash AddFrom gave them, and keeps one
 	// that is cut off in Parts, for a later AddFrom to continue.
 	Resume bool
-	dirs   map[string]bool // verified directories, relative to Root
+	// Fetch gets the content of files that travel apart from the stream.
+	Fetch FetchFunc
+	dirs  map[string]bool // verified directories, relative to Root
 }
 
 // Written describes one extracted entry.
@@ -321,8 +335,17 @@ func (x *Extractor) Extract(rel string, hdr *tar.Header, r io.Reader) (Written, 
 		tmp.Seek(off, io.SeekStart) //nolint:errcheck // the hash check would tell
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), r)
-	if err == nil && off != 0 {
+	var n int64
+	size, apart, err := partsSize(hdr)
+	if apart && err == nil {
+		hdr.Size = size
+		if n, err = x.Fetch(size, io.NewOffsetWriter(tmp, off)); err != nil {
+			tmp.Truncate(off + n) //nolint:errcheck // the hash check would tell
+		}
+	} else if err == nil {
+		n, err = io.Copy(io.MultiWriter(tmp, h), r)
+	}
+	if err == nil && (off != 0 || apart && hash != "") {
 		h.Reset()
 		_, err = io.Copy(h, io.NewSectionReader(tmp, 0, off+n))
 	}
@@ -515,14 +538,14 @@ func (x *Extractor) Remove(rel string) error {
 // ExtractDownload unpacks a download stream into dest and returns the
 // paths written (relative to the returned root) and the symlinks skipped,
 // with why.
-func ExtractDownload(r io.Reader, dest string, limit int64) (files, skipped []string, root string, err error) {
+func ExtractDownload(r io.Reader, dest string, limit int64, fetch FetchFunc) (files, skipped []string, root string, err error) {
 	var hdr tools.DownloadHeader
 	// This bounds the tar framing too; the content is counted below.
 	tr, err := Unpack(r, &hdr, 2*limit+64<<20)
 	if err != nil {
 		return nil, nil, "", err
 	}
-	x := &Extractor{Root: dest, Keep: true, Contain: true}
+	x := &Extractor{Root: dest, Keep: true, Contain: true, Fetch: fetch}
 	name := func(rel string) string { return rel }
 	if hdr.Dir {
 		// Up front, so an empty directory is created and checked too.
@@ -553,10 +576,15 @@ func ExtractDownload(r io.Reader, dest string, limit int64) (files, skipped []st
 		} else if err != nil {
 			return files, skipped, root, err
 		}
+		apart, _, err := partsSize(th)
+		if err != nil {
+			return files, skipped, root, err
+		}
 		// The sending node may have read a file that grew.
-		if size += th.Size; size > limit {
+		if size += th.Size; size > limit || apart > limit-size {
 			return files, skipped, root, fmt.Errorf("%w: the files hold more than %d bytes", ErrTooLarge, limit)
 		}
+		size += apart
 		if hdr.Dir && IsMarker(th.Name) {
 			continue // an older node may send one; only fleet_sync writes it
 		}

@@ -31,16 +31,22 @@ import (
 )
 
 // device fakes Tailscale WhoIs: every connection appears to come from the
-// device currently set, signed in as login (default owner@example.com), at
-// addrs.
-type device struct{ id, login, addrs atomic.Value }
+// device currently set, or the one in conns for its remote address, signed in
+// as login (default owner@example.com), at addrs.
+type device struct {
+	id, login, addrs atomic.Value
+	conns            sync.Map
+}
 
 var elsewhere = []netip.Addr{netip.MustParseAddr("192.0.2.1")} // TEST-NET-1: no machine's own
 
 func (d *device) set(id string) { d.id.Store(id) }
 
-func (d *device) WhoIs(context.Context, string) (plane.Peer, error) {
+func (d *device) WhoIs(_ context.Context, addr string) (plane.Peer, error) {
 	id, _ := d.id.Load().(string)
+	if v, ok := d.conns.Load(addr); ok {
+		id = v.(string)
+	}
 	if id == "" {
 		return plane.Peer{}, errors.New("not on tailnet")
 	}

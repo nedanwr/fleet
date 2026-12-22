@@ -39,7 +39,7 @@ var ErrBadPlane = errors.New("plane failed verification")
 type Client struct {
 	State      State
 	Logger     *slog.Logger  // defaults to slog.Default()
-	HTTPClient *http.Client  // for the WebSocket dial; defaults to http.DefaultClient
+	HTTPClient *http.Client  // to reach the plane; defaults to http.DefaultClient, and partsClient for parts
 	MinBackoff time.Duration // first retry delay, default 1s
 	MaxBackoff time.Duration // retry delay cap, default 1m
 	// PingInterval overrides gateway.PingInterval (tests).
@@ -208,7 +208,8 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 			return nil, cmp.Or(err, ErrNoPendingKey)
 		}
 	}
-	ws, _, err := websocket.Dial(hctx, cfg.PlaneURL+gateway.ConnectPath, &websocket.DialOptions{HTTPClient: c.HTTPClient})
+	base := cfg.PlaneURL
+	ws, _, err := websocket.Dial(hctx, base+gateway.ConnectPath, &websocket.DialOptions{HTTPClient: c.HTTPClient})
 	if plain := tailnetHTTP(cfg.PlaneURL); err != nil && plain != "" && ctx.Err() == nil {
 		// Paired while the plane served HTTPS, which may since be off. A
 		// fresh timeout, so a dropped HTTPS dial leaves this one its time.
@@ -217,12 +218,12 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 		defer fcancel()
 		// Never redirected off the tailnet.
 		hc := *cmp.Or(c.HTTPClient, http.DefaultClient)
-		hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		hc.CheckRedirect = noRedirect
 		var ferr error
 		if ws, _, ferr = websocket.Dial(hctx, plain+gateway.ConnectPath, &websocket.DialOptions{HTTPClient: &hc}); ferr != nil {
 			err = errors.Join(err, ferr)
 		} else {
-			err = nil
+			base, err = plain, nil
 		}
 	}
 	if err != nil {
@@ -242,6 +243,7 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 	sctx, scancel := context.WithCancel(context.Background())
 	s := &Session{
 		cfg: cfg, conn: conn, version: v, log: c.log(),
+		base: base, http: cmp.Or(c.HTTPClient, partsClient),
 		ids:     proto.NewIDs(proto.RoleNode),
 		inbound: map[uint64]*inbound{},
 		handler: c.Handler,
@@ -334,6 +336,8 @@ type Session struct {
 	ids     *proto.IDs
 
 	handler Handler
+	base    string          // the plane's address that worked
+	http    *http.Client    // for parts
 	ctx     context.Context // ends with the session; parent of inbound calls
 	cancel  context.CancelFunc
 

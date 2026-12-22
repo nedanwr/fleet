@@ -547,6 +547,7 @@ func TestTailnetDashboard(t *testing.T) {
 		{"POST", srv.URL + "/admin/tokens", host, "https://" + host, 200},
 		// Node endpoints answer as before, never with the dashboard.
 		{"GET", srv.URL + "/v1/pair", host, "", 405},
+		{"POST", srv.URL + "/v1/parts/x/1/0", host, "", 405},
 		{"GET", srv.URL + "/dl/fleet-node/%2e%2e/amd64", host, "", 404},
 		{"GET", srv.URL + "/dl/fleet-node", host, "", 404},
 		{"POST", srv.URL + "/mcp", host, "", 401},

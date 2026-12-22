@@ -110,7 +110,7 @@ func (p *Plane) TailnetHandler(static fs.FS, host string) http.Handler {
 	})
 	// Handler's paths, whatever the method, so a wrong one still gets its 405.
 	mux := http.NewServeMux()
-	for _, pat := range []string{gateway.PairPath, gateway.ConnectPath, MCPPath, InstallPath, InstallPath + ".sh", InstallPS1Path, DownloadPath, strings.TrimSuffix(DownloadPath, "/")} {
+	for _, pat := range []string{gateway.PairPath, gateway.ConnectPath, gateway.PartsPath, MCPPath, InstallPath, InstallPath + ".sh", InstallPS1Path, DownloadPath, strings.TrimSuffix(DownloadPath, "/")} {
 		mux.Handle(pat, node)
 	}
 	mux.Handle("/", ui)
