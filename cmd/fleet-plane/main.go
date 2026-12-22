@@ -633,7 +633,9 @@ func dashboard(args []string) error {
 			"  fleet plane dashboard revoke [flags] <tailscale-id>\n\n"+
 			"A tailnet device opens the dashboard at the plane's https:// name (serve\n"+
 			"--https, or the dashboard's Plane page) once allowed; the page it is refused\n"+
-			"shows its Tailscale ID. The plane's own machine is never allowed: open\n"+
+			"shows its Tailscale ID. An allowed device controls every machine in the\n"+
+			"fleet, and so does anything whose traffic leaves through it, such as virtual\n"+
+			"machines and containers on it. The plane's own machine is never allowed: open\n"+
 			"http://localhost:7700 there.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
