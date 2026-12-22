@@ -3,6 +3,7 @@ package xfer
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"io/fs"
@@ -10,8 +11,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/nedanwr/fleet/internal/tools"
 )
@@ -164,6 +167,17 @@ func TestPackExtract(t *testing.T) {
 	if _, err := pk.Add("missing", filepath.Join(src, "missing")); err == nil {
 		t.Fatal("missing file accepted")
 	}
+	// A link is sent as one, unless a file with a hash turned into it. Nor
+	// is a file sent in place of a planned link.
+	if link := filepath.Join(src, "link"); os.Symlink("run.sh", link) == nil {
+		_, err := pk.AddFrom("link", link, 0, tools.SyncEntry{Link: "run.sh"})
+		if _, herr := pk.AddFrom("link", link, 0, tools.SyncEntry{Hash: "hash"}); err != nil || herr == nil {
+			t.Fatalf("link: %v; in place of a file: %v", err, herr)
+		}
+	}
+	if _, err := pk.AddFrom("run.sh", filepath.Join(src, "run.sh"), 0, tools.SyncEntry{Link: "a"}); err == nil {
+		t.Fatal("a file sent in place of a link")
+	}
 	pk.Close()
 
 	var hdr tools.SyncApplyHeader
@@ -211,7 +225,7 @@ func TestPackExtract(t *testing.T) {
 		pk.tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: l[0], Linkname: l[1], Format: tar.FormatPAX})
 	}
 	pk.Close()
-	files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20)
+	files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20, nil)
 	des, _ := os.ReadDir(filepath.Join(dst, "sub"))
 	if err != nil || len(des) != len(files) || len(files)+len(skipped) != 7 || runtime.GOOS != "windows" && len(files) != 3 {
 		t.Fatalf("extracted %v, skipped %v, %v; sub holds %v", files, skipped, err, des)
@@ -224,7 +238,7 @@ func TestPackExtract(t *testing.T) {
 	pk.tw.WriteHeader(&tar.Header{Typeflag: tar.TypeSymlink, Name: "sub/l", Linkname: "/etc/hosts", Format: tar.FormatPAX})
 	pk.Add("ok", filepath.Join(src, "run.sh"))
 	pk.Close()
-	if files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20); err != nil || len(files) != 1 || len(skipped) != 1 {
+	if files, skipped, _, err := ExtractDownload(&buf, dst, 1<<20, nil); err != nil || len(files) != 1 || len(skipped) != 1 {
 		t.Fatalf("extracted %v, skipped %v, %v", files, skipped, err)
 	}
 }
@@ -318,8 +332,79 @@ func TestUnpackLimit(t *testing.T) {
 		pk.Add(".fleet-sync", filepath.Join(src, "f"))
 		pk.Add("f", filepath.Join(src, "f"))
 		pk.Close()
-		if _, _, _, err := ExtractDownload(&buf, t.TempDir(), limit); limit == 3 != errors.Is(err, ErrTooLarge) || limit == 4 && err != nil {
+		if _, _, _, err := ExtractDownload(&buf, t.TempDir(), limit, nil); limit == 3 != errors.Is(err, ErrTooLarge) || limit == 4 && err != nil {
 			t.Fatalf("limit %d: %v", limit, err)
 		}
 	}
+}
+
+// A sync's file that is cut off is kept to continue from, and is checked
+// whole against the source's hash. A download does neither.
+func TestExtractResume(t *testing.T) {
+	dst := t.TempDir()
+	name := strings.Repeat("n", 220) // as long as a sync could always write
+	full, content := filepath.Join(dst, name), strings.Repeat("0123456789", 100)
+	sum := sha256.Sum256([]byte(content))
+	hash := HashString(sum[:])
+	x := &Extractor{Root: dst, Resume: true}
+	entry := func(off, end int) error {
+		hdr := &tar.Header{Typeflag: tar.TypeReg, Size: int64(len(content) - off), Mode: 0o644,
+			PAXRecords: map[string]string{paxHash: hash, paxOffset: strconv.Itoa(off)}}
+		r := io.Reader(strings.NewReader(content[off:end]))
+		if end < len(content) {
+			r = io.MultiReader(r, iotest.ErrReader(errors.New("cut")))
+		}
+		_, err := x.Extract(name, hdr, r)
+		return err
+	}
+	// holds fails unless dst has just these entries.
+	holds := func(want ...string) {
+		t.Helper()
+		des, _ := os.ReadDir(dst)
+		if !slices.EqualFunc(des, want, func(d fs.DirEntry, n string) bool { return d.Name() == n }) {
+			t.Fatalf("holds %v, want %v", des, want)
+		}
+	}
+	x.Resume = false
+	if err := entry(0, 400); err == nil {
+		t.Fatal("cut download accepted")
+	}
+	holds()
+	x.Resume = true
+	for _, cut := range [][2]int{{0, 400}, {400, 700}} { // cut off twice
+		if err := entry(cut[0], cut[1]); err == nil {
+			t.Fatal("cut transfer accepted")
+		}
+		holds(Parts)
+		if fi, err := os.Stat(PartPath(dst, name, hash)); err != nil || fi.Size() != int64(cut[1]) {
+			t.Fatalf("partial file: %v, %v", fi, err)
+		}
+	}
+	if err := entry(700, 1000); err != nil {
+		t.Fatal(err)
+	}
+	holds(name)
+	if b, _ := os.ReadFile(full); string(b) != content {
+		t.Fatalf("resumed to %d bytes", len(b))
+	}
+
+	// An outdated offset leaves what is kept; a start that is not the
+	// source's is caught and dropped.
+	part := func() string { b, _ := os.ReadFile(PartPath(dst, name, hash)); return string(b) }
+	entry(0, 400)
+	if err := entry(300, 1000); err == nil || part() != content[:400] {
+		t.Fatalf("outdated offset: %v, kept %d bytes", err, len(part()))
+	}
+	os.WriteFile(PartPath(dst, name, hash), []byte(strings.Repeat("x", 400)), 0o644)
+	if err := entry(400, 1000); err == nil || !strings.Contains(err.Error(), "does not match") || part() != "" {
+		t.Fatalf("wrong start: %v", err)
+	}
+	if b, _ := os.ReadFile(full); string(b) != content {
+		t.Fatal("a mismatch replaced the file")
+	}
+}
+
+func exists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
 }

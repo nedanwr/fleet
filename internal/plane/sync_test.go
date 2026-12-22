@@ -2,6 +2,7 @@ package plane_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
@@ -23,6 +24,7 @@ import (
 	"github.com/nedanwr/fleet/internal/runner"
 	"github.com/nedanwr/fleet/internal/store"
 	"github.com/nedanwr/fleet/internal/tools"
+	"github.com/nedanwr/fleet/internal/xfer"
 	"modernc.org/sqlite"
 )
 
@@ -241,7 +243,7 @@ func TestSyncSeveralNodes(t *testing.T) {
 		t.Fatalf("renamed.txt = %q", b)
 	}
 	// A destination that fails ends the copy with its error.
-	if r := h.tool("fleet_copy", map[string]any{"from": "node-a", "path": src, "to": "node-b", "dest": "copy/f.txt"}); !r.isError || !strings.Contains(r.text, "node-b:") {
+	if r := h.tool("fleet_copy", map[string]any{"from": "node-a", "path": src, "to": "node-b", "dest": "copy/f.txt"}); !r.isError || !strings.Contains(r.text, "node-b: a file is in the way: "+filepath.Join(wsB, "copy", "f.txt")) {
 		t.Fatalf("copy onto a file: %s", r.text)
 	}
 	// Refused: a file in the way of a directory, an empty dest, a copy within
@@ -302,6 +304,77 @@ func TestSyncRefusesUnlistedNeed(t *testing.T) {
 			t.Fatalf("%s: node got an unlisted path (applied %v):\n%s", rel, applied.Load(), r.text)
 		}
 	}
+}
+
+// A single file goes into the destination, leaving what else is there, and
+// a file cut off earlier continues from what the node kept.
+func TestSyncFileResume(t *testing.T) {
+	h := newHarness(t)
+	ws := h.startNode("node-a")
+	src, content := t.TempDir(), strings.Repeat("fleet ", 200_000)
+	name := "big [1].bin" // the exclude rules sent for it must escape this
+	sum := sha256.Sum256([]byte(content))
+	keep := func(dest, start string) {
+		os.MkdirAll(filepath.Join(dest, xfer.Parts), 0o700)
+		part := xfer.PartPath(dest, name, xfer.HashString(sum[:]))
+		writeFile(t, filepath.Dir(part), filepath.Base(part), start)
+	}
+	file := map[string]any{"source": filepath.Join(src, name), "node": "node-a"}
+	writeFile(t, src, name, content)
+	// Planning leaves a directory of that name as it was.
+	parts := filepath.Join(ws, xfer.Parts)
+	os.Mkdir(parts, 0o755)
+	before, _ := os.Stat(parts)
+	h.mustTool("fleet_sync", map[string]any{"source": file["source"], "node": "node-a", "dry_run": true}, "would sync")
+	if after, err := os.Stat(parts); err != nil || after.Mode() != before.Mode() {
+		t.Fatalf("dry run changed %v: %v", before.Mode(), err)
+	}
+	os.Remove(parts)
+	keep(ws, content[:1_000_000])
+	h.mustTool("fleet_sync", file, "-> "+ws, "1 file(s) sent (195.3KB)", "resumed: "+name)
+	if b, _ := os.ReadFile(filepath.Join(ws, name)); string(b) != content || exists(filepath.Join(ws, xfer.Parts)) {
+		t.Fatalf("resumed to %d bytes, or a partial file is left", len(b))
+	}
+	h.mustTool("fleet_sync", file, "up to date")
+
+	// In a directory the resumed file goes last, for the node to reread
+	// with nothing waiting. An ordinary file is never taken for a partial one.
+	odd := "." + name + ".fleet-part-" + strings.Repeat("a", 32)
+	writeFile(t, src, odd, "mine")
+	writeFile(t, src, "z/child", "z")
+	dir := map[string]any{"source": src, "node": "node-a", "dest": "proj"}
+	h.mustTool("fleet_sync", dir, "3 file(s) sent")
+	for _, rel := range []string{odd, name, "z/child"} {
+		os.Remove(filepath.Join(ws, "proj", rel))
+	}
+	keep(filepath.Join(ws, "proj"), content[:1_000_000])
+	h.mustTool("fleet_sync", dir, "sent: "+odd+", z/child, "+name, "resumed: "+name)
+	h.mustTool("fleet_sync", dir, "up to date", "3 file(s) unchanged")
+
+	// A file does not replace the directory an earlier sync wrote, which
+	// stays listed for a later sync to delete.
+	writeFile(t, src, "other/z", "a file")
+	z := map[string]any{"source": filepath.Join(src, "other", "z"), "node": "node-a", "dest": "proj", "delete": true}
+	if r := h.tool("fleet_sync", z); !r.isError || !strings.Contains(r.text, "a directory is in the way") || !exists(filepath.Join(ws, "proj", "z", "child")) {
+		t.Fatalf("file onto a directory: %s", r.text)
+	}
+	os.RemoveAll(filepath.Join(src, "z"))
+	h.mustTool("fleet_sync", dir, "deleted: z/child")
+
+	writeFile(t, src, "other/.GIT", "gitdir: elsewhere")
+	if r := h.tool("fleet_sync", map[string]any{"source": filepath.Join(src, "other", ".GIT"), "node": "node-a"}); !r.isError {
+		t.Fatalf(".GIT sent: %s", r.text)
+	}
+
+	// New content behind an unchanged size and time fails one sync, not all.
+	fi, _ := os.Stat(filepath.Join(src, name))
+	writeFile(t, src, name, strings.ToUpper(content))
+	os.Chtimes(filepath.Join(src, name), fi.ModTime(), fi.ModTime())
+	os.Remove(filepath.Join(ws, name))
+	if r := h.tool("fleet_sync", file); !r.isError || !strings.Contains(r.text, "does not match") {
+		t.Fatalf("stale hash: %s", r.text)
+	}
+	h.mustTool("fleet_sync", file, "1 file(s) sent")
 }
 
 // TestSyncSpeed checks that re-syncing a one-file change in a

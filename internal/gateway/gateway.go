@@ -26,6 +26,16 @@
 // not been seen before. The node accepts the plane only if the plane ID and
 // signature match the key pinned at pairing. Any failure ends the call with
 // a [proto.CodeUnauthorized] error and closes the connection.
+//
+// # Parts
+//
+// A call that moves files may carry a ticket. The node then moves the big
+// ones apart from the call's stream, in parts of up to 1 MiB: it sends part i
+// of the call's nth big file with a PUT to [PartsPath]<ticket>/<n>/<i>, and
+// fetches it with a GET, where ?got= names the part that arrived before. The
+// plane takes these only while the call runs, from the Tailscale device of
+// that node's session, and in the direction the call goes. A part is
+// compressed if its Content-Encoding is gzip.
 package gateway
 
 import (
@@ -46,7 +56,11 @@ import (
 const (
 	PairPath    = "/v1/pair"
 	ConnectPath = "/v1/connect"
+	PartsPath   = "/v1/parts/"
 )
+
+// PartWorkers is how many parts a node moves at a time.
+const PartWorkers = 16
 
 // Methods on a plane–node connection. Auth methods are only valid during the
 // handshake; node methods only after it.
@@ -152,6 +166,34 @@ type Profile struct {
 	PackageManagers []string          `json:"package_managers,omitempty"`
 	Toolchains      map[string]string `json:"toolchains,omitempty"`
 	Services        []string          `json:"services,omitempty"` // running system services
+}
+
+// MethodMetrics is how a node sends a Metrics sample, every 30 seconds. A
+// plane that answers it with proto.CodeUnsupported (older than
+// v0.1.0-beta.6) gets no more samples on that session.
+const MethodMetrics = "node.metrics"
+
+// Metrics is one sample of a node's load. Byte counts are bytes; CPU and the
+// network rates cover the time since the previous sample.
+type Metrics struct {
+	CPU       *float64  `json:"cpu,omitempty"`  // percent busy
+	Load      []float64 `json:"load,omitempty"` // 1, 5 and 15 min; not on Windows
+	MemTotal  uint64    `json:"mem_total"`
+	MemUsed   uint64    `json:"mem_used"`
+	MemAvail  uint64    `json:"mem_available"`
+	SwapTotal uint64    `json:"swap_total"`
+	SwapUsed  uint64    `json:"swap_used"`
+	Disks     []Disk    `json:"disks,omitempty"`
+	NetIn     float64   `json:"net_in"`  // bytes per second
+	NetOut    float64   `json:"net_out"` // bytes per second
+	Uptime    int64     `json:"uptime"`  // seconds
+}
+
+// Disk is one local filesystem.
+type Disk struct {
+	Path  string `json:"path"`
+	Total uint64 `json:"total"`
+	Used  uint64 `json:"used"`
 }
 
 // Domain-separation prefixes so a signature made for one purpose can never be
@@ -267,9 +309,13 @@ func (c *NonceCache) Use(nonce []byte, now time.Time) bool {
 	return true
 }
 
-// Unauthorized is the error sent to a peer that fails the handshake. Details
-// are logged locally and never sent, so a prober learns nothing.
-var Unauthorized = &proto.Error{Code: proto.CodeUnauthorized, Message: "authentication failed"}
+// Unauthorized is the error sent to a peer that fails the handshake. It names
+// only device, the peer's own Tailscale device, and is the same whatever the
+// reason. Details are logged locally, so a prober learns nothing about nodes.
+func Unauthorized(device string) *proto.Error {
+	return proto.Errorf(proto.CodeUnauthorized, "authentication failed; this connection reached the plane as Tailscale device %s. "+
+		"If that is not this machine, its own Tailscale may not be up yet", device)
+}
 
 // MethodSecrets is how a worker resolves the secret:// references in a
 // command's environment when it starts. The plane answers only for secrets

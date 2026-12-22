@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 
 	"github.com/nedanwr/fleet/internal/gateway"
 	"github.com/nedanwr/fleet/internal/node"
@@ -243,12 +244,29 @@ func TestLocalNode(t *testing.T) {
 	handle := match(t, handleRE, got)
 	// A remote token may use other nodes, but not this one, not even in "all".
 	h.startNode(other)
+	// The local node has the built-in tag "plane". The dashboard sends it back
+	// unstored; one stored on another node (an old database) is ignored,
+	// except by secret scopes, which keep matching stored tags.
+	if h.st.SetTags(ctx, mustNodeID(t, h, other), []string{"plane"}) != nil || h.p.SetSecret(ctx, "old", []byte("tagged-value"), []string{"tag:plane"}) != nil {
+		t.Fatal("storing tag plane")
+	}
+	h.mustTool("fleet_secrets_list", map[string]any{"node": other}, "secret://old")
+	h.mustTool("fleet_secrets_list", map[string]any{"node": id}, "No secrets")
+	rec := httptest.NewRecorder()
+	h.p.AdminHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/admin/nodes/"+id+"/tags", strings.NewReader(`{"tags":["plane","gpu"]}`)))
+	if n, _ := h.st.Node(ctx, id); rec.Code != 200 || strings.Join(n.Tags, ",") != "gpu" {
+		t.Fatalf("saving the local node's tags: %d %s, stored %v", rec.Code, rec.Body, n.Tags)
+	}
+	if got := h.mustTool("fleet_machines", map[string]any{"tag": "plane"}, "tags: plane, gpu"); strings.Contains(got, other) {
+		t.Fatalf("tag plane lists another node: %s", got)
+	}
+	h.mustTool("fleet_exec_many", map[string]any{"nodes": []string{"tag:plane"}, "command": "echo hi"}, "1 node(s)", "=== "+host)
 	remote := func(name string, args any) string {
 		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 			"params": map[string]any{"name": name, "arguments": args}})
 		return string(h.p.MCP().Handle(plane.WithVia(ctx, "token:laptop"), b))
 	}
-	for _, args := range []map[string]any{{"node": id}, {"node": host}, {"nodes": []string{"all"}}} {
+	for _, args := range []map[string]any{{"node": id}, {"node": host}, {"nodes": []string{"all"}}, {"nodes": []string{"tag:plane"}}} {
 		args["command"] = "echo hi from local"
 		tool := map[bool]string{true: "fleet_exec_many", false: "fleet_exec"}[args["nodes"] != nil]
 		if got := remote(tool, args); !strings.Contains(got, "remote MCP tokens cannot use") {
@@ -263,6 +281,9 @@ func TestLocalNode(t *testing.T) {
 	}
 	if got := remote("fleet_exec", map[string]any{"node": other, "command": "echo 'hi from other'"}); !strings.Contains(got, "hi from other") {
 		t.Fatalf("remote exec on another node: %s", got)
+	}
+	if got := remote("fleet_storage", map[string]any{}); !strings.Contains(got, other) || strings.Contains(strings.ReplaceAll(got, other, ""), host) {
+		t.Fatalf("remote fleet storage shows the plane's machine: %s", got)
 	}
 	// Nor one the plane judges to run on its machine, by tailnet address
 	// (none counts as ours) or hostname, or cannot judge yet; a local agent may.
@@ -314,6 +335,40 @@ func TestLocalNode(t *testing.T) {
 		t.Fatalf("remote output of the revoked local node: %s", got)
 	}
 	h.mustTool("fleet_output", map[string]any{"handle": handle}, "hi from local")
+}
+
+// A slow reader must block the built-in node's writer, not grow its queue.
+func TestBufConnBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		far, near := net.Pipe()
+		c := plane.NewBufConn(near)
+		defer c.Close()
+		var sent atomic.Int64
+		done := make(chan error, 1)
+		go func() {
+			for range 64 { // 4 MiB, well past the limit
+				if _, err := c.Write(make([]byte, 64<<10)); err != nil {
+					done <- err
+					return
+				}
+				sent.Add(64 << 10)
+			}
+			done <- nil
+		}()
+		synctest.Wait()
+		before := sent.Load()
+		if before < 1<<20 || before > 2<<20 {
+			t.Fatalf("queued %d bytes with no reader", before)
+		}
+		io.ReadFull(far, make([]byte, 512<<10))
+		synctest.Wait()
+		if sent.Load() <= before {
+			t.Fatal("writer did not resume after a read")
+		}
+		if c.Close(); <-done == nil {
+			t.Fatal("blocked write survived Close")
+		}
+	})
 }
 
 func TestLocalNodeIdentityNotReachableFromTailnet(t *testing.T) {
@@ -464,8 +519,22 @@ func TestTailnetDashboard(t *testing.T) {
 	if code, body := do("GET", srv.URL+"/admin/nodes", host, "", ""); code != 403 || strings.Contains(body, "plain") {
 		t.Fatalf("unapproved admin API: %d %s", code, body)
 	}
-	if code, body := do("POST", socket.URL+"/admin/dashboard/devices/ts-laptop", "", "", ""); code != 200 || !strings.Contains(body, "owner@example.com") {
+	// The dashboard on localhost lists it as waiting and allows it.
+	if code, body := do("GET", local.URL+"/admin/dashboard/pending", "", "", ""); code != 200 || !strings.Contains(body, `"tailscale_id":"ts-laptop"`) {
+		t.Fatalf("pending: %d %s", code, body)
+	}
+	// Not if it signed in as someone else since the owner looked.
+	if code, body := do("POST", local.URL+"/admin/dashboard/devices/ts-laptop", "", "", `{"login":"tag:server"}`); code != 409 || !strings.Contains(body, "now signs in as owner@example.com") {
+		t.Fatalf("allow under a stale login: %d %s", code, body)
+	}
+	if _, body := do("GET", local.URL+"/admin/dashboard/devices", "", "", ""); strings.Contains(body, "ts-laptop") {
+		t.Fatalf("stale allow granted: %s", body)
+	}
+	if code, body := do("POST", local.URL+"/admin/dashboard/devices/ts-laptop", "", "", `{"login":"owner@example.com"}`); code != 200 || !strings.Contains(body, "owner@example.com") {
 		t.Fatalf("allow: %d %s", code, body)
+	}
+	if a, _ := h.st.Audit(context.Background(), store.AuditQuery{}); len(a) == 0 || a[0].Via != "dashboard" || a[0].Command != "dashboard allow ts-laptop (dev-ts-laptop)" {
+		t.Fatalf("allow audit: %+v", a)
 	}
 	for _, c := range []struct {
 		method, url, host, origin string
@@ -478,15 +547,19 @@ func TestTailnetDashboard(t *testing.T) {
 		{"POST", srv.URL + "/admin/tokens", host, "https://" + host, 200},
 		// Node endpoints answer as before, never with the dashboard.
 		{"GET", srv.URL + "/v1/pair", host, "", 405},
+		{"POST", srv.URL + "/v1/parts/x/1/0", host, "", 405},
 		{"GET", srv.URL + "/dl/fleet-node/%2e%2e/amd64", host, "", 404},
 		{"GET", srv.URL + "/dl/fleet-node", host, "", 404},
 		{"POST", srv.URL + "/mcp", host, "", 401},
-		// Socket only: neither dashboard can manage devices or forge the
-		// CLI's audit entries.
-		{"GET", srv.URL + "/admin/dashboard/devices", host, "", 404},
+		// A tailnet device may not admit or remove devices, create agent
+		// tokens, switch HTTPS, or forge the CLI's audit entries.
+		{"POST", srv.URL + "/admin/mcp-tokens", host, "https://" + host, 403},
+		{"GET", srv.URL + "/admin/dashboard/devices", host, "", 200},
+		{"GET", srv.URL + "/admin/dashboard/pending", host, "", 200},
+		{"POST", srv.URL + "/admin/dashboard/devices/ts-other", host, "https://" + host, 403},
+		{"DELETE", srv.URL + "/admin/dashboard/devices/ts-laptop", host, "https://" + host, 403},
+		{"PUT", srv.URL + "/admin/plane/https", host, "https://" + host, 403},
 		{"POST", srv.URL + "/admin/plane/update/audit", host, "https://" + host, 404},
-		{"GET", local.URL + "/admin/dashboard/devices", "", "", 404},
-		{"POST", local.URL + "/admin/dashboard/devices/ts-other", "", "", 404},
 		{"POST", local.URL + "/admin/plane/update/audit", "", "", 404},
 		{"GET", socket.URL + "/admin/dashboard/devices", "", "", 200},
 	} {
@@ -498,6 +571,20 @@ func TestTailnetDashboard(t *testing.T) {
 	do("PUT", srv.URL+"/admin/nodes/plain/elevation", host, "https://"+host, `{"elevation":"off"}`)
 	if a, _ := h.st.Audit(context.Background(), store.AuditQuery{}); len(a) == 0 || a[0].Via != "dashboard:owner@example.com/ts-laptop" {
 		t.Fatalf("audit: %+v", a)
+	}
+
+	// So are agent tokens, without the token; a device may still revoke one.
+	var tok plane.MCPTokenResponse
+	_, body := do("POST", local.URL+"/admin/mcp-tokens", "", "", `{"name":"laptop"}`)
+	json.Unmarshal([]byte(body), &tok)
+	if code, body := do("DELETE", srv.URL+"/admin/mcp-tokens/"+tok.ID, host, "https://"+host, ""); code != 204 {
+		t.Fatalf("revoke token: %d %s", code, body)
+	}
+	do("DELETE", srv.URL+"/admin/mcp-tokens/"+tok.ID, host, "https://"+host, "") // gone: no second entry
+	if a, _ := h.st.Audit(context.Background(), store.AuditQuery{}); tok.Token == "" ||
+		a[0].Via != "dashboard:owner@example.com/ts-laptop" || a[0].Command != "mcp-token revoke "+tok.ID ||
+		a[1].Via != "dashboard" || a[1].Command != "mcp-token create laptop ("+tok.ID+")" {
+		t.Fatalf("token audit: %+v", a)
 	}
 
 	// The approval is the device's alone, and only while it keeps its user.
@@ -514,6 +601,17 @@ func TestTailnetDashboard(t *testing.T) {
 	if code, _ := do("GET", srv.URL+"/", host, "", ""); code != 403 {
 		t.Fatalf("retagged device: %d", code)
 	}
+	// Its old grant stays listed, to revoke; it waits under its new tags.
+	_, devices := do("GET", local.URL+"/admin/dashboard/devices", "", "", "")
+	_, pending := do("GET", local.URL+"/admin/dashboard/pending", "", "", "")
+	if !strings.Contains(devices, `"login":"owner@example.com"`) || !strings.Contains(pending, `"tailscale_id":"ts-laptop","login":"tag:server"`) {
+		t.Fatalf("retagged device: devices %s, pending %s", devices, pending)
+	}
+	// Allowed as it is now (by a racing allow, say): no longer waiting.
+	h.st.AllowDashboard(context.Background(), store.DashboardDevice{TailscaleID: "ts-laptop", Login: "tag:server"})
+	if _, pending := do("GET", local.URL+"/admin/dashboard/pending", "", "", ""); strings.Contains(pending, "ts-laptop") {
+		t.Fatalf("allowed device still pending: %s", pending)
+	}
 	h.dev.login.Store("")
 	// Pairing ends it for good: revoking the node does not restore it.
 	h.startNode("laptop")
@@ -528,6 +626,31 @@ func TestTailnetDashboard(t *testing.T) {
 	}
 	if code, body := do("GET", srv.URL+"/", host, "", ""); code != 403 || !strings.Contains(body, "dashboard allow ts-laptop") {
 		t.Fatalf("revoked node: %d %s", code, body)
+	}
+
+	// The plane's own machine never gets in, even if allowed before: virtual
+	// machines and containers there reach the plane as that device.
+	var own netip.Addr
+	ifs, err := net.InterfaceAddrs()
+	for _, ia := range ifs {
+		if n, ok := ia.(*net.IPNet); ok && !own.IsValid() {
+			own, _ = netip.AddrFromSlice(n.IP)
+		}
+	}
+	if err != nil || !own.IsValid() {
+		t.Fatalf("this machine's addresses: %v %v", ifs, err)
+	}
+	h.dev.set("ts-host")
+	h.dev.addrs.Store([]netip.Addr{own})
+	h.st.AllowDashboard(context.Background(), store.DashboardDevice{TailscaleID: "ts-host", Login: "owner@example.com"})
+	if code, body := do("GET", srv.URL+"/", host, "", ""); code != 403 || !strings.Contains(body, "plane's own machine") {
+		t.Fatalf("own machine: %d %s", code, body)
+	}
+	if _, body := do("GET", local.URL+"/admin/dashboard/pending", "", "", ""); strings.Contains(body, "ts-host") || !strings.Contains(body, "ts-phone") {
+		t.Fatalf("pending: %s", body)
+	}
+	if code, body := do("POST", socket.URL+"/admin/dashboard/devices/ts-host", "", "", ""); code != 403 || !strings.Contains(body, "plane's own machine") {
+		t.Fatalf("allow own machine: %d %s", code, body)
 	}
 }
 

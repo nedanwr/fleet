@@ -177,34 +177,43 @@ if (-not $__fleet_ok -and $Error.Count -and $Error[0].FullyQualifiedErrorId -in 
 }
 `
 
-// psRun dot-sources the script source and exits with a native program's
-// exit code, else 1 if the last statement failed or the script threw. after
-// runs in its finally block.
-func psRun(source, after string) string {
+// psRun runs the command that the expression text yields and exits with a
+// native program's exit code, else 1 if the last statement failed or the
+// command threw. after runs in its finally block. The command is parsed on its
+// own, so it cannot reach into the code around it, and under a name, which
+// errors give as their location. It becomes a function because Write-Error
+// names an unnamed script block by its whole text.
+//
+// It sets the exit code without exit, which would discard a table PowerShell
+// still holds back to work out its column widths.
+func psRun(text, after string) string {
 	return psPrelude + `$global:LASTEXITCODE = 0
 $__fleet_ok = $true
 try {
-  . ` + source + `
+  $__fleet_e = $null
+  $__fleet_a = [Management.Automation.Language.Parser]::ParseInput(` + text + `, 'command', [ref]$null, [ref]$__fleet_e)
+  if ($__fleet_e) { throw [Management.Automation.ParseException]::new($__fleet_e) }
+  Set-Item function:__fleet_command $__fleet_a.GetScriptBlock()
+  . __fleet_command
 } catch {
-  [Console]::Error.WriteLine(($_ | Out-String))
   $__fleet_ok = $false
+  [Console]::Error.WriteLine(($_ | Out-String))
 } finally {
   $__fleet_rc = $global:LASTEXITCODE
   if ($null -eq $__fleet_rc) { $__fleet_rc = 0 }
   if ($__fleet_rc -eq 0 -and -not $__fleet_ok) { $__fleet_rc = 1 }
 ` + after + `}
-exit $__fleet_rc
+$host.SetShouldExit($__fleet_rc)
 `
 }
 
-var psWrapper = psRun("$env:FLEET_SCRIPT", `  if ($env:FLEET_SELF) {
+var psWrapper = psRun("[IO.File]::ReadAllText($env:FLEET_SCRIPT)", `  if ($env:FLEET_SELF) {
     & $env:FLEET_SELF `+EnvDumpCommand+` $env:FLEET_STATE (Get-Location -PSProvider FileSystem).ProviderPath *> $null
   }
 `)
 
-// psDecode starts the source of an elevated command: the script as base64,
-// so it is parsed on its own and cannot reach into the code around it.
-const psDecode = `([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('`
+// psDecode starts the text of an elevated command, which is passed as base64.
+const psDecode = `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('`
 
 // wrapped returns the argv that runs the command file named by
 // $FLEET_SCRIPT and records state on exit.
@@ -223,8 +232,8 @@ var psFlags = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Byp
 // state capture, for the supervisor to run elevated.
 func (s shell) direct(command string) []string {
 	if s.powershell() {
-		src := psDecode + base64.StdEncoding.EncodeToString([]byte(command+"\n"+psOK)) + "'))))"
-		return slices.Concat([]string{s.Path}, psFlags, []string{psRun(src, "")})
+		text := psDecode + base64.StdEncoding.EncodeToString([]byte(command+"\n"+psOK)) + "'))"
+		return slices.Concat([]string{s.Path}, psFlags, []string{psRun(text, "")})
 	}
 	return []string{s.Path, "-c", command}
 }
@@ -256,20 +265,14 @@ func isPowerShell(path string) bool {
 	return name == "powershell" || name == "pwsh"
 }
 
-// writeScript writes command to a temporary file the wrapper sources.
+// writeScript writes command to a temporary file the wrapper runs.
 func (s shell) writeScript(command string) (string, error) {
-	ext := ".sh"
-	var data []byte
-	if s.powershell() {
-		// Windows PowerShell reads BOM-less scripts in the ANSI code page.
-		ext, data = ".ps1", []byte("\xef\xbb\xbf")
-	}
-	data = append(data, command...)
+	ext, data := ".sh", []byte(command)
 	if !strings.HasSuffix(command, "\n") {
 		data = append(data, '\n')
 	}
 	if s.powershell() {
-		data = append(data, psOK...)
+		ext, data = ".ps1", append(data, psOK...)
 	}
 	f, err := os.CreateTemp("", "fleet-cmd-*"+ext)
 	if err != nil {

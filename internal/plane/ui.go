@@ -1,6 +1,7 @@
 package plane
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,7 +31,7 @@ const UIHeader = "X-Fleet-UI"
 // PlaneInfo describes the plane, for the dashboard's header and connect page.
 type PlaneInfo struct {
 	ID          string `json:"id"`
-	URL         string `json:"url,omitempty"`     // on the tailnet
+	URL         string `json:"url,omitempty"`     // on the tailnet, HTTPS while served
 	MCPURL      string `json:"mcp_url,omitempty"` // for remote agents, with a token
 	Version     string `json:"version"`
 	LocalNodeID string `json:"local_node_id,omitempty"`
@@ -38,15 +39,36 @@ type PlaneInfo struct {
 	// replaces.
 	Executable string `json:"executable,omitempty"`
 	// StartedAt is when this plane process started.
-	StartedAt time.Time `json:"started_at"`
+	StartedAt time.Time       `json:"started_at"`
+	HTTPS     HTTPSStatus     `json:"https"`
+	AutoScan  AutoScanSetting `json:"auto_scan"`
+}
+
+// HTTPSStatus says whether the plane should serve HTTPS on the tailnet
+// (Enabled), whether it does, and if it should but does not, why.
+type HTTPSStatus struct {
+	Enabled bool   `json:"enabled"`
+	Serving bool   `json:"serving"`
+	Error   string `json:"error"`
 }
 
 // Info describes the plane.
 func (p *Plane) Info() PlaneInfo {
 	info := PlaneInfo{ID: p.id, URL: p.url, Version: version.Version, LocalNodeID: p.LocalNodeID(), Executable: p.exe,
 		StartedAt: p.started}
-	if p.url != "" {
-		info.MCPURL = p.url + MCPPath
+	p.mu.Lock()
+	info.HTTPS = p.https
+	info.AutoScan = p.autoScan
+	p.mu.Unlock()
+	if !info.HTTPS.Enabled || info.HTTPS.Serving {
+		info.HTTPS.Error = ""
+	}
+	// For browsers and remote agents; nodes keep p.url.
+	if info.HTTPS.Serving {
+		info.URL = "https://" + strings.TrimPrefix(p.url, "http://")
+	}
+	if info.URL != "" {
+		info.MCPURL = info.URL + MCPPath
 	}
 	return info
 }
@@ -88,7 +110,7 @@ func (p *Plane) TailnetHandler(static fs.FS, host string) http.Handler {
 	})
 	// Handler's paths, whatever the method, so a wrong one still gets its 405.
 	mux := http.NewServeMux()
-	for _, pat := range []string{gateway.PairPath, gateway.ConnectPath, MCPPath, InstallPath, InstallPath + ".sh", InstallPS1Path, DownloadPath, strings.TrimSuffix(DownloadPath, "/")} {
+	for _, pat := range []string{gateway.PairPath, gateway.ConnectPath, gateway.PartsPath, MCPPath, InstallPath, InstallPath + ".sh", InstallPS1Path, DownloadPath, strings.TrimSuffix(DownloadPath, "/")} {
 		mux.Handle(pat, node)
 	}
 	mux.Handle("/", ui)
@@ -104,13 +126,14 @@ func (p *Plane) dashboardPeer(r *http.Request) (via, refusal string) {
 		return "", "This request did not come from a known tailnet device."
 	}
 	login, node, err := p.store.DashboardAccess(r.Context(), peer.NodeID)
+	own := ownAddress(peer.Addrs)
 	switch {
 	case err != nil:
 		p.log.Error("checking dashboard access", "err", err)
 		return "", "internal error"
 	case node:
 		return "", peer.Name + " is a Fleet node, so it may not open the dashboard."
-	case login != peer.Login:
+	case own || login != peer.Login:
 		p.mu.Lock()
 		if p.refused == nil {
 			p.refused = map[string]Peer{}
@@ -123,6 +146,9 @@ func (p *Plane) dashboardPeer(r *http.Request) (via, refusal string) {
 		}
 		p.refused[peer.NodeID] = peer
 		p.mu.Unlock()
+		if own {
+			return "", p.ownDevice(peer.Name)
+		}
 		return "", fmt.Sprintf("%s (%s, Tailscale ID %s) may not open the Fleet dashboard.\n\n"+
 			"To allow it, run on the plane's machine:\n\n  fleet plane dashboard allow %s", peer.Name, peer.Login, peer.NodeID, peer.NodeID)
 	}
@@ -133,8 +159,9 @@ func (p *Plane) dashboardPeer(r *http.Request) (via, refusal string) {
 const maxRefused = 64
 
 // AllowDashboard lets the tailnet device tsID, refused the dashboard since
-// the plane started, open it while it keeps the same user or tags.
-func (p *Plane) AllowDashboard(ctx context.Context, tsID string) (store.DashboardDevice, error) {
+// the plane started, open it while it keeps the same user or tags. If login
+// is set, the device must still be refused under it: what the owner saw.
+func (p *Plane) AllowDashboard(ctx context.Context, tsID, login string) (store.DashboardDevice, error) {
 	p.mu.Lock()
 	peer, ok := p.refused[tsID]
 	p.mu.Unlock()
@@ -142,17 +169,37 @@ func (p *Plane) AllowDashboard(ctx context.Context, tsID string) (store.Dashboar
 		return store.DashboardDevice{}, &proto.Error{Code: proto.CodeNotFound, Message: "device " + tsID +
 			" has not opened the dashboard since the plane started; open it there first"}
 	}
+	if ownAddress(peer.Addrs) {
+		return store.DashboardDevice{}, &proto.Error{Code: proto.CodeDenied, Message: p.ownDevice(peer.Name)}
+	}
+	if login != "" && login != peer.Login {
+		return store.DashboardDevice{}, fmt.Errorf("%w: %s now signs in as %s, not %s; look at it again before allowing it",
+			errSignInChanged, peer.Name, peer.Login, login)
+	}
 	d := store.DashboardDevice{TailscaleID: tsID, Login: peer.Login, Name: peer.Name, AllowedAt: p.now()}
 	if err := p.store.AllowDashboard(ctx, d); errors.Is(err, store.ErrNotFound) {
 		return d, &proto.Error{Code: proto.CodeDenied, Message: peer.Name + " is a Fleet node"}
 	} else if err != nil {
 		return d, err
 	}
+	// Unless refused since under another user or tags, which stays pending.
 	p.mu.Lock()
-	delete(p.refused, tsID)
+	if cur, ok := p.refused[tsID]; ok && cur.Login == peer.Login {
+		delete(p.refused, tsID)
+	}
 	p.mu.Unlock()
 	p.log.Info("device allowed on the dashboard", "device", peer.Name, "login", peer.Login, "tailscale_id", tsID)
 	return d, nil
+}
+
+var errSignInChanged = errors.New("the device's sign-in changed")
+
+// ownDevice explains why the plane's own machine may not open the
+// dashboard over the tailnet.
+func (p *Plane) ownDevice(name string) string {
+	return fmt.Sprintf("%s is the plane's own machine. Virtual machines and containers there can reach the plane "+
+		"as this device, so it may not open the dashboard over the tailnet; open %s on it instead.",
+		name, cmp.Or(p.localURL, "the dashboard on localhost"))
 }
 
 // dashboard serves the web app and the admin API to the requests admit

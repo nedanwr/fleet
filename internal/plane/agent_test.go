@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -30,10 +31,13 @@ import (
 )
 
 // TestMain lets the test binary stand in for the node binary's hidden
-// env-dump command, which the runner's shell wrapper calls.
+// env-dump and storage-scan commands, which the runner calls.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == runner.EnvDumpCommand {
 		os.Exit(runner.EnvDump(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == runner.StorageScanCommand {
+		os.Exit(runner.StorageScan(os.Args[2:]))
 	}
 	os.Exit(m.Run())
 }
@@ -227,6 +231,9 @@ func TestAgentTools(t *testing.T) {
 	if r := h.tool("fleet_write", map[string]any{"node": "node-a", "path": "dir/a.txt", "content": "x", "mode": "create"}); !r.isError {
 		t.Fatal("create over an existing file succeeded")
 	}
+	if r := h.tool("fleet_write", map[string]any{"node": "node-a", "path": "dir/a.txt/sub/x", "content": "x", "mkdirs": true}); !strings.Contains(r.text, "a file is in the way: ") {
+		t.Fatalf("write below a file: %s", r.text)
+	}
 	h.mustTool("fleet_read", map[string]any{"node": "node-a", "path": "dir/a.txt"}, "hi\nthere\n")
 	h.mustTool("fleet_read", map[string]any{"node": "node-a", "path": "dir/big.txt", "offset": 16, "length": 16},
 		"showing bytes 16-32", "0123456789abcdef")
@@ -298,6 +305,258 @@ func TestAgentOffline(t *testing.T) {
 	h.mustTool("fleet_machines", map[string]any{}, "offline")
 }
 
+// A node sends metrics, which fleet_metrics and the admin API read back;
+// a node that sends none (older than beta.6) is reported as such, also once
+// the plane pruned its samples at start.
+func TestAgentMetrics(t *testing.T) {
+	h := newHarness(t)
+	_, old := h.pair()
+	if err := h.st.PutMetrics(context.Background(), old.NodeID, time.Now().Add(-40*24*time.Hour), gateway.Metrics{}); err != nil {
+		t.Fatal(err)
+	}
+	h.stop()
+	h.start()
+	waitFor(t, "the old sample pruned", func() bool {
+		return strings.Contains(h.tool("fleet_metrics", map[string]any{"node": old.NodeID}).text, "has sent no metrics yet")
+	})
+	h.dev.set("ts-2")
+	h.startNodeWith("node-m", func(c *node.Client) { c.MetricsInterval = 20 * time.Millisecond })
+	waitFor(t, "a sample", func() bool {
+		return !strings.Contains(h.tool("fleet_metrics", map[string]any{"node": "node-m"}).text, "no metrics")
+	})
+	h.mustTool("fleet_metrics", map[string]any{"node": "node-m", "window": "7d"}, "node-m, sampled", "memory", "Last 7d, averaged per 2h50m")
+	if r := h.tool("fleet_metrics", map[string]any{"node": "node-m"}); !regexp.MustCompile(`\n  \d\d-\d\d \d\d:\d\d:\d\d `).MatchString(r.text) {
+		t.Fatalf("history times without seconds: %s", r.text)
+	}
+	if r := h.tool("fleet_metrics", map[string]any{"node": "node-m", "window": "40d"}); !r.isError {
+		t.Fatalf("40d window: %+v", r)
+	}
+
+	admin := httptest.NewServer(h.p.AdminHandler())
+	defer admin.Close()
+	get := func(path string, want int) *http.Response {
+		res, err := http.Get(admin.URL + path)
+		if err != nil || res.StatusCode != want {
+			t.Fatalf("GET %s: %v %+v", path, err, res)
+		}
+		return res
+	}
+	res := get("/admin/nodes/node-m/metrics?window=24h&points=10", 200)
+	defer res.Body.Close()
+	var nm plane.NodeMetrics
+	if err := json.NewDecoder(res.Body).Decode(&nm); err != nil || nm.Latest == nil || nm.Latest.MemTotal == 0 ||
+		len(nm.History) == 0 || nm.Step != 8640 {
+		t.Fatalf("admin metrics %+v %v", nm, err)
+	}
+	// Past a day, a point holds whole 5-minute averages: two samples in an
+	// odd one (so not on a 120 s step) come back as one point at its start.
+	bucket := time.Now().Add(-25 * time.Hour).Truncate(10 * time.Minute).Add(5 * time.Minute)
+	for i, cpu := range []float64{0, 100} {
+		h.st.PutMetrics(context.Background(), nm.ID, bucket.Add(time.Duration(60+210*i)*time.Second), gateway.Metrics{CPU: &cpu})
+	}
+	res = get("/admin/nodes/node-m/metrics?window=30h&points=900", 200)
+	defer res.Body.Close()
+	if err := json.NewDecoder(res.Body).Decode(&nm); err != nil || nm.Step != 300 || !nm.History[0].At.Equal(bucket) || *nm.History[0].CPU != 50 {
+		t.Fatalf("history across 5-minute averages %+v %v", nm, err)
+	}
+	for _, q := range []string{"window=soon", "window=-213474d", "points=abc", "points=0"} {
+		get("/admin/nodes/node-m/metrics?"+q, 400).Body.Close()
+	}
+	get("/admin/nodes/nope/metrics", 404).Body.Close()
+}
+
+// fleet_storage shows every node's disks, a node without a sample too, and
+// sizes a directory's entries; an odd path reaches the scan as data only.
+func TestAgentStorage(t *testing.T) {
+	h := newHarness(t)
+	_, old := h.pair()
+	h.dev.set("ts-2")
+	h.startNode("node-s")
+	if r := h.tool("fleet_storage", map[string]any{"node": "node-s"}); !strings.Contains(r.text, "no disk sample yet; pass a path") {
+		t.Fatalf("no sample: %+v", r)
+	}
+	root := t.TempDir()
+	ns, _ := h.p.Nodes(context.Background())
+	for _, n := range ns {
+		if n.Hostname == "node-s" {
+			h.st.PutMetrics(context.Background(), n.ID, time.Now(), gateway.Metrics{Disks: []gateway.Disk{{Path: root, Total: 4 << 30, Used: 1 << 30}}})
+		}
+	}
+	h.mustTool("fleet_storage", map[string]any{}, "node-s (sampled ", "1.0GB used, 3.0GB free of 4.0GB (25%)", "no metrics yet")
+
+	odd := filepath.Join(root, "-a b; $(touch pwned) 'q'")
+	os.Mkdir(odd, 0o755)
+	os.WriteFile(filepath.Join(odd, "f"), make([]byte, 3<<20), 0o644)
+	os.WriteFile(filepath.Join(odd, "one"), []byte("1"), 0o644)
+	os.WriteFile(filepath.Join(root, "small"), make([]byte, 1<<20), 0o644)
+	out := h.mustTool("fleet_storage", map[string]any{"node": "node-s"}, "node-s (sampled ", "in all; largest entries:") // the disk's root
+	if i, j := strings.Index(out, odd[len(root)+1:]), strings.Index(out, "small"); i < 0 || j < i {
+		t.Fatalf("entries not largest first:\n%s", out)
+	}
+	if r := h.tool("fleet_storage", map[string]any{"node": "node-s", "path": filepath.Join(root, "nope")}); !r.isError {
+		t.Fatalf("missing directory: %+v", r)
+	}
+
+	admin := httptest.NewServer(h.p.AdminHandler())
+	defer admin.Close()
+	get := func(method, path, body string, want int, v any) {
+		t.Helper()
+		req, _ := http.NewRequest(method, admin.URL+path, strings.NewReader(body))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil || res.StatusCode != want {
+			t.Fatalf("%s %s: %v %+v", method, path, err, res)
+		}
+		defer res.Body.Close()
+		json.NewDecoder(res.Body).Decode(v)
+	}
+	var du plane.DirUsage
+	b, _ := json.Marshal(map[string]string{"path": odd})
+	get("POST", "/admin/nodes/node-s/storage", string(b), 200, &du)
+	if len(du.Entries) != 2 || du.Entries[0].Name != "f" || du.Entries[1].Name != "one" || du.Total < 3<<20+1 || du.Partial {
+		t.Fatalf("admin storage %+v", du)
+	}
+	if _, err := os.Stat(filepath.Join(odd, "pwned")); err == nil {
+		t.Fatal("the path ran as a command")
+	}
+	var nodes []plane.NodeDisks
+	get("GET", "/admin/storage", "", 200, &nodes)
+	if len(nodes) != 2 || len(nodes[0].Disks) == 0 || nodes[0].Stale || nodes[1].ID != old.NodeID || !nodes[1].Stale || len(nodes[1].Disks) != 0 {
+		t.Fatalf("admin fleet storage %+v", nodes)
+	}
+	get("POST", "/admin/nodes/node-s/storage", `{"path":"secret://x"}`, 400, &du)
+	get("POST", "/admin/nodes/node-s/storage", `{"path":"`+strings.Repeat("a", 4097)+`"}`, 400, &du)
+	get("POST", "/admin/nodes/"+old.NodeID+"/storage", `{}`, 503, &du)
+
+	// A node older than beta.6 does not know the call: the answer and the
+	// audit log say to update it.
+	h.dev.set("ts-3")
+	h.startNodeWith("node-old", func(c *node.Client) {
+		c.Handler = func(context.Context, *node.Call) (any, error) {
+			return nil, proto.Errorf(proto.CodeUnsupported, "unknown")
+		}
+	})
+	get("POST", "/admin/nodes/node-old/storage", `{"path":"/"}`, 501, &du)
+	if es, _ := h.st.Audit(context.Background(), store.AuditQuery{Limit: 1}); len(es) != 1 || !strings.Contains(es[0].Error, "needs fleet-node v0.1.0-beta.6") {
+		t.Fatalf("audit %+v", es)
+	}
+}
+
+// Automatic scans, once switched on, scan each disk of an online node and
+// again at the set interval, retry one an on-demand scan displaced, and end at
+// the switch, which keeps the interval.
+func TestAutoScan(t *testing.T) {
+	plane.SetAutoScanTick(t, 10*time.Millisecond)
+	var skew atomic.Int64
+	now := func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	file := filepath.Join(t.TempDir(), "auto-scan.json")
+	h := startHarness(t, plane.Config{Now: now, AutoScanPath: file}, false)
+	var calls, stopped atomic.Int32
+	resume := make(chan struct{})
+	h.startNodeWith("node-s", func(c *node.Client) {
+		c.Handler = func(ctx context.Context, call *node.Call) (any, error) {
+			var req tools.StorageRequest
+			if call.Decode(&req); !req.Auto || req.Elevate {
+				t.Errorf("request %+v", req)
+			}
+			switch calls.Add(1) {
+			case 2:
+				return nil, proto.Errorf(proto.CodeUnavailable, "displaced")
+			case 4, 5:
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			case 6:
+				<-ctx.Done()
+				stopped.Add(1)
+			}
+			return tools.StorageResult{Path: "/real" + req.Path, Total: 7}, nil
+		}
+	})
+	id := mustNodeID(t, h, "node-s")
+	a, b := gateway.Disk{Path: "/a", Total: 4, Used: 2}, gateway.Disk{Path: "/b", Total: 4, Used: 1}
+	sampled := func(ds ...gateway.Disk) {
+		h.st.PutMetrics(context.Background(), id, now(), gateway.Metrics{Disks: ds})
+	}
+	sampled(a, b)
+	admin := h.p.AdminHandler()
+	do := func(method, path, body string, code int, want string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		admin.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		if w.Code != code || !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
+		}
+	}
+	do("GET", "/admin/nodes/node-s/storage", "", 200, "[]")
+	do("PUT", "/admin/storage/auto", `{"enabled":true,"every_minutes":5}`, 400, "30, 60, 360 or 1440")
+	do("PUT", "/admin/storage/auto", `{}`, 400, "30, 60, 360 or 1440")
+	do("GET", "/admin/plane", "", 200, `"auto_scan":{"enabled":false,"every_minutes":60}`)
+	do("PUT", "/admin/storage/auto", `{"enabled":true,"every_minutes":60}`, 200, `{"enabled":true,"every_minutes":60}`)
+	do("PUT", "/admin/storage/auto", `{"enabled":true,"every_minutes":60}`, 200, "")
+	var scans []plane.AutoScan
+	results := func() []plane.AutoScan {
+		w := httptest.NewRecorder()
+		admin.ServeHTTP(w, httptest.NewRequest("GET", "/admin/nodes/node-s/storage", nil))
+		scans = nil
+		json.Unmarshal(w.Body.Bytes(), &scans)
+		return scans
+	}
+	waitFor(t, "both disks", func() bool { return len(results()) == 2 })
+	if scans[0].Disk != "/a" || scans[1].Path != "/real/b" || scans[1].Entries == nil || calls.Load() != 3 {
+		t.Fatalf("%d calls, results %+v", calls.Load(), scans)
+	}
+
+	stays := func(n int32) {
+		t.Helper()
+		time.Sleep(50 * time.Millisecond) // a few ticks
+		if got := calls.Load(); got != n {
+			t.Fatalf("%d calls, want %d", got, n)
+		}
+	}
+	skew.Store(int64(59 * time.Minute))
+	sampled(a, b)
+	stays(3)
+	do("PUT", "/admin/storage/auto", `{"every_minutes":30}`, 200, `{"enabled":true,"every_minutes":30}`)
+	waitFor(t, "a scan at the shorter interval", func() bool { return calls.Load() == 4 })
+	// Raised during the first disk's scan, the interval holds for the second.
+	do("PUT", "/admin/storage/auto", `{"enabled":true,"every_minutes":60}`, 200, "")
+	resume <- struct{}{}
+	stays(4)
+	// A disk unmounted during the scan of the other is not scanned.
+	skew.Store(int64(2 * time.Hour))
+	sampled(a, b)
+	waitFor(t, "a scan an hour later", func() bool { return calls.Load() == 5 })
+	sampled(b)
+	resume <- struct{}{}
+	stays(5)
+	sampled(a, b)
+	waitFor(t, "the remounted disk's scan", func() bool { return calls.Load() == 6 })
+	do("PUT", "/admin/storage/auto", `{"every_minutes":30}`, 200, "")
+	do("PUT", "/admin/storage/auto", `{"enabled":false}`, 200, `{"enabled":false,"every_minutes":30}`)
+	waitFor(t, "the running scan to stop", func() bool { return stopped.Load() == 1 })
+	if len(results()) != 2 || !scans[1].At.After(scans[0].At) {
+		t.Fatalf("results after switching off %+v", scans)
+	}
+	if es, _ := h.st.Audit(context.Background(), store.AuditQuery{}); len(es) != 5 || es[0].Command != "automatic storage scans off, every 30 minutes" {
+		t.Fatalf("audit %+v", es)
+	}
+	if err := h.p.Revoke(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	do("GET", "/admin/nodes/node-s/storage", "", 404, "")
+
+	for _, on := range []bool{false, true} {
+		h.stop()
+		h.start()
+		if got := h.p.Info().AutoScan; got != (plane.AutoScanSetting{Enabled: on, EveryMinutes: 30}) {
+			t.Fatalf("after a restart %+v", got)
+		}
+		admin = h.p.AdminHandler()
+		do("PUT", "/admin/storage/auto", `{"enabled":true,"every_minutes":30}`, 200, "")
+	}
+}
+
 func TestMCPOverHTTP(t *testing.T) {
 	h := newHarness(t)
 	srv := httptest.NewServer(h.p.Handler())
@@ -347,13 +606,29 @@ func TestMCPOverHTTP(t *testing.T) {
 func TestMCPBridge(t *testing.T) {
 	h := newHarness(t)
 	sock := shortSocket(t)
+	const list = `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
+	const call = `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_machines"}}`
 	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}` + "\n" +
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
-		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n")
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" + list + "\n")
 	var out bytes.Buffer
 	done := make(chan error, 1)
 	bridge := plane.MCPBridge(sock)
 	go func() { done <- mcpRelay(context.Background(), in, &out, bridge) }()
+	if err := recv(t, done); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if want := string(h.p.MCP().Handle(context.Background(), []byte(list))); len(lines) != 2 ||
+		!slices.Contains(lines, want) || !strings.Contains(out.String(), `"protocolVersion"`) {
+		t.Fatalf("bridge output:\n%s", out.String())
+	}
+
+	// A tool call waits for the plane.
+	called := make(chan string, 1)
+	go func() {
+		res, err := bridge(context.Background(), []byte(call))
+		called <- fmt.Sprintf("%s %v", res, err)
+	}()
 	time.Sleep(300 * time.Millisecond)
 	ln, err := plane.ListenAdmin(sock)
 	if err != nil {
@@ -363,27 +638,23 @@ func TestMCPBridge(t *testing.T) {
 	srv.SetKeepAlivesEnabled(false) // so the probe below dials afresh
 	go srv.Serve(ln)
 	defer srv.Close()
-	if err := recv(t, done); err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 || !strings.Contains(out.String(), `"fleet_exec"`) || !strings.Contains(out.String(), `"protocolVersion"`) {
-		t.Fatalf("bridge output:\n%s", out.String())
+	if res := recv(t, called); !strings.Contains(res, "No nodes are paired") {
+		t.Fatalf("call during start: %s", res)
 	}
 
 	// Once reached, a plane that goes away fails at once, without the wait.
 	srv.Close()
 	start := time.Now()
-	if _, err := bridge(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"method":"ping"}`)); time.Since(start) > 5*time.Second || !strings.Contains(fmt.Sprint(err), "dial unix") {
+	if _, err := bridge(context.Background(), []byte(call)); time.Since(start) > 5*time.Second || !strings.Contains(fmt.Sprint(err), "dial unix") {
 		t.Fatalf("plane gone after %v: %v", time.Since(start), err)
 	}
 
-	// With no plane listening, requests get a JSON-RPC error, not silence.
+	// With no plane listening, tool calls get a JSON-RPC error, not silence.
 	plane.SetMCPBridgeWait(t, 300*time.Millisecond)
 	out.Reset()
-	in = strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"ping"}` + "\n")
+	in = strings.NewReader(call + "\n")
 	mcpRelay(context.Background(), in, &out, plane.MCPBridge(sock+".gone"))
-	if !strings.Contains(out.String(), `"id":7`) || !strings.Contains(out.String(), "fleet plane serve") {
+	if !strings.Contains(out.String(), `"id":3`) || !strings.Contains(out.String(), "fleet plane serve") {
 		t.Fatalf("unreachable plane: %s", out.String())
 	}
 }

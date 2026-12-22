@@ -47,7 +47,7 @@ Commands:
   audit      Show the audit log of agent tool calls
   mcp-token  Create, list or revoke tokens for the tailnet MCP endpoint
   secret     Set, list or remove secrets in the vault
-  dashboard  Allow, list or revoke tailnet devices that may open the dashboard (needs --https)
+  dashboard  Allow, list or revoke tailnet devices that may open the dashboard (needs HTTPS)
   update     Update the plane itself to the newest release (nodes: 'fleet node update')
   revoke     Revoke a node's key and drop its connection
   version    Print build information
@@ -79,6 +79,8 @@ func run(args []string) int {
 	switch cmd {
 	case runner.EnvDumpCommand: // run by the local node's shell sessions
 		return runner.EnvDump(rest)
+	case runner.StorageScanCommand: // run by the local node's storage scans
+		return runner.StorageScan(rest)
 	case "install":
 		err = pushInstall(rest)
 	case "elevation":
@@ -170,7 +172,7 @@ func newServeFlags(name, args string) *serveFlags {
 	fs, state := flags(name, args)
 	f := &serveFlags{fs: fs, state: state}
 	f.hostname = fs.String("hostname", "fleet", "machine name on the tailnet")
-	f.https = fs.Bool("https", false, "also serve HTTPS on :443 (requires HTTPS certificates enabled in the tailnet)")
+	f.https = fs.Bool("https", false, "also serve HTTPS on :443 (requires HTTPS certificates enabled in the tailnet); stored, so later starts without the flag keep it; the dashboard's Plane page switches it too")
 	f.verbose = fs.Bool("verbose", false, "debug logging, including tsnet")
 	f.outputLimit = fs.Int("output-limit", plane.DefaultOutputLimit, "trim tool output streams larger than this many `bytes` to head and tail")
 	f.retention = fs.Duration("output-retention", plane.DefaultOutputRetention, "keep full output of trimmed results this long")
@@ -230,10 +232,15 @@ func serve(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	o := plane.ServeOptions{
-		StateDir: *f.state, Hostname: *f.hostname, HTTPS: *f.https, Verbose: *f.verbose, Logger: log,
+		StateDir: *f.state, Hostname: *f.hostname, Verbose: *f.verbose, Logger: log,
 		OutputLimit: *f.outputLimit, OutputRetention: *f.retention,
 		UIAddr: *f.ui, LocalNode: *f.localNode, NodeBinaries: f.bins, NodeRelease: *f.nodeRelease, Executable: exe,
 	}
+	f.fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "https" {
+			o.HTTPS = f.https
+		}
+	})
 	if web.Built() {
 		o.UI = web.Dist()
 	}
@@ -498,8 +505,8 @@ func tag(args []string) error {
 		return err
 	}
 	defer cancel()
-	tags := fs.Args()[1:]
-	if err := ac.SetTags(ctx, fs.Arg(0), tags); err != nil {
+	tags, err := ac.SetTags(ctx, fs.Arg(0), fs.Args()[1:])
+	if err != nil {
 		return err
 	}
 	if len(tags) == 0 {
@@ -625,7 +632,11 @@ func dashboard(args []string) error {
 			"  fleet plane dashboard list [flags]\n"+
 			"  fleet plane dashboard revoke [flags] <tailscale-id>\n\n"+
 			"A tailnet device opens the dashboard at the plane's https:// name (serve\n"+
-			"--https) once allowed; the page it is refused shows its Tailscale ID.\n\nFlags:\n")
+			"--https, or the dashboard's Plane page) once allowed; the page it is refused\n"+
+			"shows its Tailscale ID. An allowed device controls every machine in the\n"+
+			"fleet, and so does anything whose traffic leaves through it, such as virtual\n"+
+			"machines and containers on it. The plane's own machine is never allowed: open\n"+
+			"http://localhost:7700 there.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {

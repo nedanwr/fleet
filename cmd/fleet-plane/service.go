@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,9 +33,11 @@ const serviceUsage = `Usage:
 'install' takes the same flags as 'serve' (run 'fleet plane serve -h') and
 starts the service with them. Run it again to restart the service on the
 current binary (after an upgrade, say): with no flags it keeps the ones it
-was installed with, with flags it replaces them. The service runs as you,
-like 'serve' would, so the local node runs agent commands as you. Run as
-root, it installs a system service that runs as root instead.
+was installed with, with flags it replaces them. --https is stored in the
+state folder instead of passed on, like the dashboard's HTTPS switch, and
+kept until either changes it. The service runs as you, like 'serve' would,
+so the local node runs agent commands as you. Run as root, it installs a
+system service that runs as root instead.
 `
 
 func service(args []string) error {
@@ -137,6 +140,13 @@ func serviceInstall(args []string) error {
 		return fmt.Errorf("%s is a temporary build (go run?); install fleet-plane somewhere permanent first", exe)
 	}
 
+	// --https is stored rather than passed on, so a start by the service
+	// manager cannot undo the dashboard switching HTTPS. This also moves it
+	// out of a service installed by an earlier release.
+	if rec.Args, err = moveHTTPS(state, rec.Args); err != nil {
+		return err
+	}
+
 	var offset int64
 	if fi, err := os.Stat(logFile); err == nil {
 		offset = fi.Size()
@@ -157,6 +167,33 @@ func serviceInstall(args []string) error {
 	}
 	fmt.Fprintln(os.Stderr)
 	return waitReady(logFile, offset)
+}
+
+// moveHTTPS stores the --https flag in serve's args, if there is one, as
+// the setting of the plane serving state, and returns the args without it.
+func moveHTTPS(state string, args []string) ([]string, error) {
+	rest, https := cutHTTPS(args)
+	if https == "" {
+		return rest, nil
+	}
+	return rest, plane.StoreHTTPS(state, https == "true")
+}
+
+// cutHTTPS removes the --https flag from serve's args, returning the rest
+// and the flag's last value ("" if absent).
+func cutHTTPS(args []string) (rest []string, https string) {
+	rest = slices.DeleteFunc(slices.Clone(args), func(a string) bool {
+		name, v, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if !strings.HasPrefix(a, "-") || name != "https" {
+			return false
+		}
+		https = "true"
+		if hasValue {
+			https = v
+		}
+		return true
+	})
+	return rest, https
 }
 
 // installRecord works out what the service runs: the flags given, or, given

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,6 +25,7 @@ import (
 	"github.com/nedanwr/fleet/internal/keys"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/store"
+	"github.com/nedanwr/fleet/internal/tools"
 )
 
 // The admin API is served on a Unix socket in the plane's state directory,
@@ -59,7 +61,12 @@ func (p *Plane) AdminHandler() http.Handler {
 			}
 			ttl = d
 		}
+		start, cmd := p.now(), "create join token"
 		token, exp, err := p.IssueToken(r.Context(), ttl)
+		if err == nil {
+			cmd += ", expires " + exp.UTC().Format(time.RFC3339)
+		}
+		p.auditPlane(r.Context(), "plane.token", cmd, start, err)
 		if err != nil {
 			httpError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -108,6 +115,123 @@ func (p *Plane) AdminHandler() http.Handler {
 		}
 		writeJSON(w, http.StatusAccepted, map[string]bool{"restarting": true})
 	})
+	mux.HandleFunc("PUT /admin/plane/https", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if tailnetSession(w, r) || !decodeBody(w, r, 1024, &req) {
+			return
+		}
+		if req.Enabled == nil {
+			httpError(w, http.StatusBadRequest, "enabled is required")
+			return
+		}
+		on := *req.Enabled
+		if p.switchHTTPS == nil || p.restart == nil {
+			httpError(w, http.StatusNotImplemented, "this plane cannot switch HTTPS")
+			return
+		}
+		p.mu.Lock()
+		cur := p.https
+		p.mu.Unlock()
+		if cur.Enabled == on && cur.Serving == on {
+			writeJSON(w, http.StatusOK, map[string]bool{"restarting": false})
+			return
+		}
+		start, word := p.now(), "off"
+		if on {
+			word = "on"
+		}
+		refusal, err := p.switchHTTPS(r.Context(), on)
+		if refusal != "" {
+			err = errors.New(refusal)
+		} else if err == nil {
+			p.mu.Lock()
+			p.https.Enabled = on
+			p.mu.Unlock()
+			// Refused only while an update installs, which may yet fail.
+			if p.RestartPlane() != nil {
+				err = proto.Errorf(proto.CodeUnavailable, "Saved: HTTPS goes %s at the plane's next restart. "+
+					"The plane is installing an update, so it cannot restart now.", word)
+			}
+		}
+		p.auditPlane(r.Context(), "plane.https", "https "+word, start, err)
+		switch {
+		case refusal != "":
+			httpError(w, http.StatusConflict, refusal)
+		case err != nil:
+			httpError(w, protoStatus(err), protoMessage(err))
+		default:
+			writeJSON(w, http.StatusOK, map[string]bool{"restarting": true})
+		}
+	})
+	mux.HandleFunc("GET /admin/dashboard/devices", func(w http.ResponseWriter, r *http.Request) {
+		list, err := p.store.DashboardDevices(r.Context())
+		respond(w, list, err)
+	})
+	// Devices refused the dashboard that may be allowed: not nodes, nor the
+	// plane's own machine, nor one allowed as it is now (since refused).
+	mux.HandleFunc("GET /admin/dashboard/pending", func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		peers := slices.Collect(maps.Values(p.refused))
+		p.mu.Unlock()
+		type pending struct {
+			TailscaleID string `json:"tailscale_id"`
+			Login       string `json:"login"`
+			Name        string `json:"name"`
+		}
+		out := []pending{}
+		for _, peer := range peers {
+			login, node, err := p.store.DashboardAccess(r.Context(), peer.NodeID)
+			if err != nil {
+				httpError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			// One allowed under an earlier user or tags is listed in both,
+			// with its login then and now; allowing replaces the grant.
+			if !node && login != peer.Login && !ownAddress(peer.Addrs) {
+				out = append(out, pending{peer.NodeID, peer.Login, peer.Name})
+			}
+		}
+		slices.SortFunc(out, func(a, b pending) int { return strings.Compare(a.Name, b.Name) })
+		writeJSON(w, http.StatusOK, out)
+	})
+	mux.HandleFunc("POST /admin/dashboard/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if tailnetSession(w, r) {
+			return
+		}
+		// The dashboard sends the login it showed; the CLI sends nothing.
+		var req struct {
+			Login string `json:"login"`
+		}
+		if r.ContentLength != 0 && !decodeBody(w, r, 1024, &req) {
+			return
+		}
+		start, id := p.now(), r.PathValue("id")
+		d, err := p.AllowDashboard(r.Context(), id, req.Login)
+		cmd := "dashboard allow " + id
+		if d.Name != "" {
+			cmd += " (" + d.Name + ")"
+		}
+		p.auditPlane(r.Context(), "plane.dashboard", cmd, start, err)
+		if errors.Is(err, errSignInChanged) {
+			httpError(w, http.StatusConflict, err.Error())
+			return
+		} else if err != nil {
+			httpError(w, protoStatus(err), protoMessage(err))
+			return
+		}
+		writeJSON(w, http.StatusOK, d)
+	})
+	mux.HandleFunc("DELETE /admin/dashboard/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if tailnetSession(w, r) {
+			return
+		}
+		start, id := p.now(), r.PathValue("id")
+		err := p.store.DisallowDashboard(r.Context(), id)
+		p.auditPlane(r.Context(), "plane.dashboard", "dashboard revoke "+id, start, err)
+		deleted(w, err, "no such device")
+	})
 	mux.HandleFunc("GET /admin/devices", func(w http.ResponseWriter, r *http.Request) {
 		list, err := p.Devices(r.Context())
 		respond(w, list, err)
@@ -122,6 +246,9 @@ func (p *Plane) AdminHandler() http.Handler {
 			httpError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// The host only: what is before it may hold a password typed by mistake.
+		host := job.Target[strings.LastIndex(job.Target, "@")+1:]
+		p.auditPlane(r.Context(), "plane.install", "install "+host, job.Started, nil)
 		writeJSON(w, http.StatusAccepted, job)
 	})
 	mux.HandleFunc("GET /admin/installs", func(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +265,94 @@ func (p *Plane) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/nodes", func(w http.ResponseWriter, r *http.Request) {
 		nodes, err := p.Nodes(r.Context())
 		respond(w, nodes, err)
+	})
+	mux.HandleFunc("GET /admin/nodes/{id}/metrics", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		win, err := parseWindow(q.Get("window"))
+		if err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		points := metricsPoints
+		if q.Has("points") {
+			if points, err = strconv.Atoi(q.Get("points")); err != nil || points < 1 || points > 1000 {
+				httpError(w, http.StatusBadRequest, "points: give a number from 1 to 1000")
+				return
+			}
+		}
+		t, err := p.resolve(r.Context(), r.PathValue("id"))
+		if err != nil {
+			httpError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		nm, err := p.metrics(r.Context(), t, win, points)
+		respond(w, nm, err)
+	})
+	mux.HandleFunc("GET /admin/storage", func(w http.ResponseWriter, r *http.Request) {
+		nodes, err := p.fleetDisks(r.Context())
+		respond(w, nodes, err)
+	})
+	mux.HandleFunc("PUT /admin/storage/auto", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Enabled      *bool `json:"enabled"`
+			EveryMinutes *int  `json:"every_minutes"`
+		}
+		if !decodeBody(w, r, 1024, &req) {
+			return
+		}
+		if req.Enabled == nil && req.EveryMinutes == nil ||
+			req.EveryMinutes != nil && !slices.Contains(autoScanMinutes, *req.EveryMinutes) {
+			httpError(w, http.StatusBadRequest, "give enabled, every_minutes or both; every_minutes is 30, 60, 360 or 1440")
+			return
+		}
+		start, word := p.now(), "off"
+		set, changed, err := p.setAutoScan(req.Enabled, req.EveryMinutes)
+		if set.Enabled {
+			word = "on"
+		}
+		if changed || err != nil {
+			p.auditPlane(r.Context(), "plane.auto_scan",
+				fmt.Sprintf("automatic storage scans %s, every %d minutes", word, set.EveryMinutes), start, err)
+		}
+		respond(w, set, err)
+	})
+	mux.HandleFunc("GET /admin/nodes/{id}/storage", func(w http.ResponseWriter, r *http.Request) {
+		t, err := p.resolve(r.Context(), r.PathValue("id"))
+		if err != nil {
+			httpError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		p.mu.Lock()
+		scans := append([]AutoScan{}, p.scans[t.ID]...)
+		p.mu.Unlock()
+		writeJSON(w, http.StatusOK, scans)
+	})
+	mux.HandleFunc("POST /admin/nodes/{id}/storage", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Path    string `json:"path"`
+			Elevate bool   `json:"elevate"`
+		}
+		if !decodeBody(w, r, 8192, &req) {
+			return
+		}
+		t, err := p.resolve(r.Context(), r.PathValue("id"))
+		if err != nil {
+			httpError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if !t.Online {
+			httpError(w, http.StatusServiceUnavailable, "node "+t.Hostname+" is offline")
+			return
+		}
+		start := p.now()
+		du, err := p.storage(r.Context(), t.NodeStatus, req.Path, req.Elevate, false)
+		// Unsupported here means an old node; without a supervisor the node
+		// denies elevation itself.
+		if err = p.auditAdmin(r.Context(), t, tools.Storage, strings.TrimSpace("storage "+req.Path), req.Elevate, start, err, ""); err != nil {
+			httpError(w, protoStatus(err), protoMessage(err))
+			return
+		}
+		writeJSON(w, http.StatusOK, du)
 	})
 	mux.HandleFunc("PUT /admin/nodes/{id}/note", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -159,6 +374,8 @@ func (p *Plane) AdminHandler() http.Handler {
 		if !decodeBody(w, r, 4096, &req) {
 			return
 		}
+		// The built-in tag comes back from GET /admin/nodes; it is never stored.
+		req.Tags = slices.DeleteFunc(req.Tags, isPlaneTag)
 		tags, err := normalizeTags(req.Tags)
 		if err != nil {
 			httpError(w, http.StatusBadRequest, err.Error())
@@ -206,6 +423,9 @@ func (p *Plane) AdminHandler() http.Handler {
 		respond(w, entries, err)
 	})
 	mux.HandleFunc("POST /admin/mcp-tokens", func(w http.ResponseWriter, r *http.Request) {
+		if tailnetSession(w, r) {
+			return
+		}
 		var req struct {
 			Name string `json:"name"`
 		}
@@ -213,7 +433,13 @@ func (p *Plane) AdminHandler() http.Handler {
 			httpError(w, http.StatusBadRequest, "a token needs a name")
 			return
 		}
-		res, err := p.IssueMCPToken(r.Context(), strings.TrimSpace(req.Name))
+		start, name := p.now(), strings.TrimSpace(req.Name)
+		res, err := p.IssueMCPToken(r.Context(), name)
+		cmd := "mcp-token create " + name
+		if err == nil {
+			cmd += " (" + res.ID + ")"
+		}
+		p.auditPlane(r.Context(), "plane.mcp_token", cmd, start, err)
 		respond(w, res, err)
 	})
 	mux.HandleFunc("GET /admin/mcp-tokens", func(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +447,12 @@ func (p *Plane) AdminHandler() http.Handler {
 		respond(w, list, err)
 	})
 	mux.HandleFunc("DELETE /admin/mcp-tokens/{id}", func(w http.ResponseWriter, r *http.Request) {
-		deleted(w, p.store.DeleteMCPToken(r.Context(), r.PathValue("id")), "no such token")
+		start, id := p.now(), r.PathValue("id")
+		err := p.store.DeleteMCPToken(r.Context(), id)
+		if !errors.Is(err, store.ErrNotFound) {
+			p.auditPlane(r.Context(), "plane.mcp_token", "mcp-token revoke "+id, start, err)
+		}
+		deleted(w, err, "no such token")
 	})
 	mux.HandleFunc("GET /admin/secrets", func(w http.ResponseWriter, r *http.Request) {
 		list, err := p.Secrets(r.Context())
@@ -262,9 +493,9 @@ func (p *Plane) AdminHandler() http.Handler {
 	})
 }
 
-// SocketHandler is AdminHandler plus the calls served on the admin socket
-// only, which just the plane's own user can open: which tailnet devices may
-// open the dashboard, and the CLI's report of its plane update.
+// SocketHandler is AdminHandler plus the call served on the admin socket
+// only, which just the plane's own user can open: the CLI's report of its
+// plane update.
 func (p *Plane) SocketHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", p.AdminHandler())
@@ -289,22 +520,30 @@ func (p *Plane) SocketHandler() http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("GET /admin/dashboard/devices", func(w http.ResponseWriter, r *http.Request) {
-		list, err := p.store.DashboardDevices(r.Context())
-		respond(w, list, err)
-	})
-	mux.HandleFunc("POST /admin/dashboard/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
-		d, err := p.AllowDashboard(r.Context(), r.PathValue("id"))
-		if err != nil {
-			httpError(w, protoStatus(err), protoMessage(err))
-			return
-		}
-		writeJSON(w, http.StatusOK, d)
-	})
-	mux.HandleFunc("DELETE /admin/dashboard/devices/{id}", func(w http.ResponseWriter, r *http.Request) {
-		deleted(w, p.store.DisallowDashboard(r.Context(), r.PathValue("id")), "no such device")
-	})
 	return mux
+}
+
+// tailnetSession refuses r if it came through a tailnet device's dashboard:
+// such a device may not admit others, create an agent token that outlives its
+// own access, or switch HTTPS off under itself.
+func tailnetSession(w http.ResponseWriter, r *http.Request) bool {
+	if !strings.HasPrefix(viaOf(r.Context()), "dashboard:") {
+		return false
+	}
+	httpError(w, http.StatusForbidden, "only the dashboard on the plane's machine, or the CLI there, may do this")
+	return true
+}
+
+// auditPlane records an admin action on the plane itself, begun at start.
+func (p *Plane) auditPlane(ctx context.Context, tool, command string, start time.Time, err error) {
+	e := store.AuditEntry{At: start, Via: viaOf(ctx), Tool: tool, Hostname: "plane", Command: command,
+		Duration: p.now().Sub(start).Milliseconds()}
+	if err != nil {
+		e.Error = protoMessage(err)
+	}
+	if aerr := p.store.AddAudit(context.WithoutCancel(ctx), e); aerr != nil {
+		p.log.Warn("writing audit log", "err", aerr)
+	}
 }
 
 // decodeBody decodes a JSON body of at most limit bytes into v, answering
@@ -428,11 +667,7 @@ func (p *Plane) IssueMCPToken(ctx context.Context, name string) (MCPTokenRespons
 		return MCPTokenResponse{}, err
 	}
 	p.log.Info("mcp token issued", "id", id, "name", name)
-	res := MCPTokenResponse{ID: id, Name: name, Token: token}
-	if p.url != "" {
-		res.URL = p.url + MCPPath
-	}
-	return res, nil
+	return MCPTokenResponse{ID: id, Name: name, Token: token, URL: p.Info().MCPURL}, nil
 }
 
 // tokenAuth admits requests bearing a valid MCP token and records which one
@@ -527,8 +762,23 @@ func (c *AdminClient) SetNote(ctx context.Context, node, note string) error {
 	return c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/note", map[string]string{"note": note}, nil)
 }
 
-func (c *AdminClient) SetTags(ctx context.Context, node string, tags []string) error {
-	return c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/tags", map[string][]string{"tags": tags}, nil)
+// SetTags replaces a node's tags and returns the tags it now has, built-in
+// ones included.
+func (c *AdminClient) SetTags(ctx context.Context, node string, tags []string) ([]string, error) {
+	var res struct{ ID string }
+	if err := c.do(ctx, http.MethodPut, "/admin/nodes/"+url.PathEscape(node)+"/tags", map[string][]string{"tags": tags}, &res); err != nil {
+		return nil, err
+	}
+	list, err := c.Nodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range list {
+		if n.ID == res.ID {
+			return n.Tags, nil
+		}
+	}
+	return nil, fmt.Errorf("node %s is no longer paired", node)
 }
 
 func (c *AdminClient) SetElevation(ctx context.Context, node, elevation string) (gateway.ElevationResult, error) {
@@ -635,21 +885,30 @@ func (c *AdminClient) DeleteSecret(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodDelete, "/admin/secrets/"+url.PathEscape(name), nil, nil)
 }
 
-// mcpBridgeWait bounds how long MCPBridge waits for a plane that is still
-// starting. Its admin socket opens only after the tailnet join, which took
-// 18s on a loaded boot.
+// mcpBridgeWait bounds how long a tool call through MCPBridge waits for a
+// plane that is still starting. Its admin socket opens only after the
+// tailnet join, which took 18s on a loaded boot.
 var mcpBridgeWait = 30 * time.Second
 
-// MCPBridge returns a function that forwards one JSON-RPC message to the
-// plane's MCP endpoint and returns the answer, for the stdio bridge. It has
-// no timeout: tool calls may run for minutes, and cancelling ctx cancels
-// the call. Until it first reaches the plane, it retries a failed dial for
-// up to mcpBridgeWait; a failed dial sent nothing, so no message is
-// delivered twice.
+// MCPBridge returns a function that answers one JSON-RPC message, for the
+// stdio bridge. It forwards tool calls to the plane's MCP endpoint and
+// answers the rest itself: a client may give up on the handshake (Codex
+// after 10s) before a starting plane opens its socket. It has no timeout:
+// tool calls may run for minutes, and cancelling ctx cancels the call.
+// Until it first reaches the plane, it retries a failed dial for up to
+// mcpBridgeWait; a failed dial sent nothing, so no call is delivered twice.
 func MCPBridge(socket string) func(ctx context.Context, msg []byte) ([]byte, error) {
 	hc := unixClient(socket, 0)
+	local := (&Plane{}).MCP() // never runs a tool, so it needs no state
 	var reached atomic.Bool
 	return func(ctx context.Context, msg []byte) ([]byte, error) {
+		var m struct {
+			Method string `json:"method"`
+		}
+		json.Unmarshal(msg, &m) //nolint:errcheck // Handle reports bad messages
+		if m.Method != "tools/call" {
+			return local.Handle(ctx, msg), nil
+		}
 		deadline := time.Now().Add(mcpBridgeWait)
 		var res *http.Response
 		for {

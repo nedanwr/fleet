@@ -35,6 +35,9 @@ type session struct {
 	ids   *proto.IDs
 
 	pending proto.Pending // calls the plane opened on the node
+	// lastMetrics is when the node's last sample was taken; only the reader
+	// touches it.
+	lastMetrics time.Time
 
 	mu     sync.Mutex
 	why    string // why the session ended, if the plane ended it
@@ -158,6 +161,8 @@ func (s *session) handle(ctx context.Context, f *proto.Frame) {
 		err = s.rotateKey(f.Body)
 	case gateway.MethodSecrets:
 		result, err = s.resolveSecrets(ctx, f.Body)
+	case gateway.MethodMetrics:
+		err = s.putMetrics(f.Body)
 	default:
 		err = proto.Errorf(proto.CodeUnsupported, "unknown method %q", f.Method)
 	}
@@ -288,12 +293,13 @@ func (s *session) call(ctx context.Context, method string, params any, input io.
 	return json.Unmarshal(body, result)
 }
 
-// sendInput streams r to the node until ctx ends. ctx is checked between
-// reads and writes only: cancelling a write midway would close the connection.
+// sendInput streams r to the node until ctx ends, a frame per read, as the
+// node may be waiting for what r has. ctx is checked between reads and writes
+// only: cancelling a write midway would close the connection.
 func (s *session) sendInput(ctx context.Context, id uint64, r io.Reader) {
 	buf := make([]byte, inputChunk)
 	for seq := uint64(1); ctx.Err() == nil; seq++ {
-		n, err := io.ReadFull(r, buf)
+		n, err := io.ReadAtLeast(r, buf, 1)
 		if ctx.Err() != nil {
 			return
 		}

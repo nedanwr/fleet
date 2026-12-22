@@ -1,6 +1,7 @@
 package plane
 
 import (
+	"net"
 	"testing"
 	"time"
 
@@ -68,3 +69,14 @@ func SetUpdateReconnect(t testing.TB, d time.Duration) {
 	updateReconnect = d
 	t.Cleanup(func() { updateReconnect = old })
 }
+
+// SetAutoScanTick sets how often the plane looks for disks due a scan,
+// until the test ends.
+func SetAutoScanTick(t testing.TB, d time.Duration) {
+	old := autoScanTick
+	autoScanTick = d
+	t.Cleanup(func() { autoScanTick = old })
+}
+
+// NewBufConn wraps one end of a net.Pipe as the built-in node's connection.
+func NewBufConn(c net.Conn) net.Conn { return newBufConn(c) }

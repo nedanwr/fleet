@@ -5,10 +5,17 @@ import {
   ApiError,
   AuditEntry,
   AuditTag,
+  DashboardDevice,
+  DashboardTag,
   Device,
   InstallJob,
+  KeptScan,
   McpToken,
   McpTokensTag,
+  DiskHistory,
+  MetricWindow,
+  NodeMetrics,
+  NodeDisks,
   NodeStatus,
   NodesTag,
   PlaneInfo,
@@ -43,6 +50,11 @@ export class GetPlaneUpdate extends Query.Service<GetPlaneUpdate>()("fleet/GetPl
   }))
 }
 
+const pollTimeout = Effect.timeoutOrElse({
+  duration: "10 seconds",
+  orElse: () => Effect.fail(new ApiError({ message: "Plane not answering." }))
+})
+
 // Polled, so machines going on- and offline show without a reload.
 export class ListNodes extends Query.Service<ListNodes>()("fleet/ListNodes", {
   success: Schema.Array(NodeStatus),
@@ -53,7 +65,59 @@ export class ListNodes extends Query.Service<ListNodes>()("fleet/ListNodes", {
 }) {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
-    return () => api.nodes
+    return () => api.nodes.pipe(pollTimeout)
+  }))
+}
+
+export class ListStorage extends Query.Service<ListStorage>()("fleet/ListStorage", {
+  success: Schema.Array(NodeDisks),
+  error: ApiError,
+  staleTime: "2 seconds",
+  refetchInterval: "3 seconds",
+  tags: [NodesTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return () => api.storage.pipe(pollTimeout)
+  }))
+}
+
+export class GetMetrics extends Query.Service<GetMetrics>()("fleet/GetMetrics", {
+  args: { id: Schema.String, window: Schema.Literals(["1m", ...MetricWindow.literals]) },
+  success: NodeMetrics,
+  error: ApiError,
+  staleTime: "30 seconds",
+  refetchInterval: "30 seconds"
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ id, window }) => api.metrics(id, window).pipe(pollTimeout)
+  }))
+}
+
+export class GetKeptScans extends Query.Service<GetKeptScans>()("fleet/GetKeptScans", {
+  args: { id: Schema.String },
+  success: Schema.Array(KeptScan),
+  error: ApiError,
+  staleTime: "1 minute",
+  refetchInterval: "1 minute"
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ id }) => api.keptScans(id).pipe(pollTimeout)
+  }))
+}
+
+export class GetDiskHistory extends Query.Service<GetDiskHistory>()("fleet/GetDiskHistory", {
+  args: { id: Schema.String },
+  success: DiskHistory,
+  error: ApiError,
+  staleTime: "5 minutes",
+  refetchInterval: "5 minutes"
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return ({ id }) => api.diskHistory(id).pipe(pollTimeout)
   }))
 }
 
@@ -95,7 +159,22 @@ export class ListAudit extends Query.Service<ListAudit>()("fleet/ListAudit", {
 }) {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
-    return ({ limit, node }) => api.audit(node, limit)
+    return ({ limit, node }) => api.audit(node, limit).pipe(pollTimeout)
+  }))
+}
+
+export class ListDashboardDevices extends Query.Service<ListDashboardDevices>()("fleet/ListDashboardDevices", {
+  success: Schema.Array(DashboardDevice),
+  error: ApiError,
+  staleTime: "3 seconds",
+  refetchInterval: (result) => AsyncResult.isSuccess(result) ? "5 seconds" : undefined,
+  tags: [DashboardTag]
+}) {
+  static readonly layer = this.toLayer(Effect.gen(function*() {
+    const api = yield* FleetApi
+    return () => Effect.all([api.dashboardDevices("pending"), api.dashboardDevices("devices")], {
+      concurrency: "unbounded"
+    }).pipe(Effect.map(([pending, allowed]) => [...pending, ...allowed]))
   }))
 }
 

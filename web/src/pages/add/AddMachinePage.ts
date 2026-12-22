@@ -15,6 +15,7 @@ type RunAsKind = typeof RunAsKind.Type
 const Platform = Schema.Literals(["unix", "windows"])
 
 export const AddMachinePageMessage = UiSchema.TaggedEnum({
+  SelectedMethod: { ssh: Schema.Boolean },
   ClickedGenerate: {},
   SucceededIssueToken: { token: JoinToken },
   FailedIssueToken: { reason: Schema.String },
@@ -65,6 +66,7 @@ const runAsItems: ReadonlyArray<{ value: RunAsKind; label: string; help: string 
 ]
 
 const AddMachinePageModel = Schema.Struct({
+    ssh: Schema.Boolean,
     token: Schema.NullOr(JoinToken),
     tokenError: Schema.NullOr(Schema.String),
     platform: Platform,
@@ -87,12 +89,11 @@ const AddMachinePageDef = Html.component({
   }
 })
 
-const installCommandCard = AddMachinePageDef.fragment((h, model: AddMachinePageModel) => {
+const installCommand = AddMachinePageDef.fragment((h, model: AddMachinePageModel) => {
   const install = model.token?.install
-  return h.section.class("card").children(
-    h.h2("Install command"),
+  return h.section.children(
     h.p.class("muted").children(
-      "Run one command on the new machine. It downloads fleet-node from this plane over your tailnet, pairs it, asks which user agent commands run as, and starts the service."
+      "Run the command on the new machine to download fleet-node over your tailnet. The installer asks which account will run agent commands, pairs the machine and starts the service."
     ),
     model.token === null
       ? h.div.class("actions").children(
@@ -107,7 +108,7 @@ const installCommandCard = AddMachinePageDef.fragment((h, model: AddMachinePageM
         onEmit: { Selected: ({ value }) => AddMachinePageMessage.SelectedPlatformTab({ value }) },
         view: (tabs) =>
           tabs.root(h.div.class("tabs")).children(
-            tabs.list(h.div.class("tab-list")).children(
+            tabs.list(h.div.class("segments")).children(
               tabs.tab({ element: h.button.class("tab"), value: "unix" }).children("Linux & macOS"),
               tabs.tab({ element: h.button.class("tab"), value: "windows" }).children("Windows")
             ),
@@ -132,13 +133,16 @@ const installCommandCard = AddMachinePageDef.fragment((h, model: AddMachinePageM
     model.tokenError !== null && h.p.class("error").attr("role", "alert").children(model.tokenError),
     h.details.class("hint").children(
       h.summary("The machine isn't on my tailnet yet"),
-      h.p("Install Tailscale on it and sign in first, then run the command above:"),
+      h.p("Install Tailscale and sign in before running the Fleet command. On Linux, run:"),
       CopyField(h, {
         key: "ts-unix",
         props: { text: "curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up", label: "Install Tailscale on Linux" }
       }),
       h.p.class("muted").children(
-        "On Windows and macOS, install it from tailscale.com/download. Installing over SSH below sets Tailscale up for you."
+        "On Windows and macOS, get Tailscale from tailscale.com/download."
+      ),
+      h.p.class("muted").children(
+        "Over SSH, Fleet can install Tailscale on Linux and on Windows with winget. Follow any sign-in link in the install log."
       )
     )
   )
@@ -191,14 +195,13 @@ const pushProgress = AddMachinePageDef.fragment((h) =>
       )
   }))
 
-const pushCard = AddMachinePageDef.fragment((h, model: AddMachinePageModel) => {
+const pushInstall = AddMachinePageDef.fragment((h, model: AddMachinePageModel) => {
   const ready = model.target.trim() !== "" &&
     (model.runAs !== "user" || model.runAsUser.trim() !== "") &&
     (model.runAs !== "root" || model.rootConfirmed)
-  return h.section.class("card").children(
-    h.h2("Install over SSH"),
+  return h.section.children(
     h.p.class("muted").children(
-      "The plane connects with your own ssh config and agent, detects the OS, copies fleet-node, installs it and disconnects. Connect as root, a user with passwordless sudo, or a Windows administrator."
+      "Fleet uses the plane machine’s SSH config and agent. Connect as root, a user with passwordless sudo, or a Windows administrator."
     ),
     model.installId !== null
       ? pushProgress(h)
@@ -235,7 +238,7 @@ const pushCard = AddMachinePageDef.fragment((h, model: AddMachinePageModel) => {
             .value(model.runAsUser)
             .on("input", ({ value }) => AddMachinePageMessage.UpdatedRunAsUser({ user: value })),
           model.runAs === "root" && h.label.class("confirm").children(
-            h.input.attr("type", "checkbox").checked(model.rootConfirmed)
+            h.input.attr("type", "checkbox").checked(model.rootConfirmed).disabled(h.isRunning(StartInstall))
               .on("change", ({ checked }) => AddMachinePageMessage.ToggledRootConfirmed({ checked })),
             "I understand agent commands will be able to do anything on this machine."
           )
@@ -251,6 +254,7 @@ const pushCard = AddMachinePageDef.fragment((h, model: AddMachinePageModel) => {
 
 export const AddMachinePageNoDeps = AddMachinePageDef.make({
   init: () => ({
+    ssh: false,
     token: null,
     tokenError: null,
     platform: "unix" as const,
@@ -262,6 +266,7 @@ export const AddMachinePageNoDeps = AddMachinePageDef.make({
     installError: null
   }),
   update: {
+    SelectedMethod: ($, { ssh }) => $.evolve({ ssh }),
     ClickedGenerate: ($) => $.evolve({ tokenError: null }).run(IssueToken.make()),
     SucceededIssueToken: ($, { token }) => $.evolve({ token }),
     FailedIssueToken: ($, { reason }) => $.evolve({ tokenError: reason }),
@@ -284,12 +289,21 @@ export const AddMachinePageNoDeps = AddMachinePageDef.make({
   },
   head: () => [Head.title("Add machine")],
   view: (h, model) =>
-    h.div.class("page").children(
+    h.div.class("page", "setup").children(
       h.header.class("page-head").children(h.h1("Add machine")),
-      h.div.class("grid").children(
-        installCommandCard(h, model),
-        pushCard(h, model)
-      )
+      h.div.class("tab-list").attr("role", "group").attr("aria-label", "Installation method").children(
+        h.button.class("tab").attr("aria-pressed", model.ssh ? "false" : "true")
+          .on("click", AddMachinePageMessage.SelectedMethod({ ssh: false })).children("Run a command yourself"),
+        h.button.class("tab").attr("aria-pressed", model.ssh ? "true" : "false")
+          .on("click", AddMachinePageMessage.SelectedMethod({ ssh: true })).children("Let Fleet use SSH")
+      ),
+      !model.ssh && (h.isRunning(StartInstall) || model.installId !== null) &&
+        h.p.attr("role", "status").children(AsyncResult.match(h.queries.install, {
+          onInitial: () => "Starting SSH install…",
+          onFailure: () => "SSH install status unavailable.",
+          onSuccess: ({ value }) => `SSH install on ${value.target}: ${value.state === "running" ? value.step : value.state}`
+        })),
+      model.ssh ? pushInstall(h, model) : installCommand(h, model)
     )
 })
 

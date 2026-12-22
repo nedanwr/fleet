@@ -178,6 +178,42 @@ type SnapshotRequest struct {
 	Reason  string `json:"reason,omitempty"`
 }
 
+// StorageLimit is how long a storage scan measures before it returns what
+// it has as partial, and StorageAutoLimit how long an automatic one does;
+// StorageTop is how many entries it returns.
+const (
+	StorageLimit     = 35 * time.Second
+	StorageAutoLimit = 5 * time.Minute
+	StorageTop       = 20
+)
+
+// StorageRequest asks what takes the space directly inside a directory.
+type StorageRequest struct {
+	Path    string `json:"path"` // relative paths are under the workspace
+	Elevate bool   `json:"elevate,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	// Auto is a scan nobody waits for: it may take StorageAutoLimit, and
+	// gives way to one without Auto.
+	Auto bool `json:"auto,omitempty"`
+}
+
+// StorageResult answers a StorageRequest. Sizes are in bytes: space on disk
+// on Unix, file length on Windows.
+type StorageResult struct {
+	Path       string         `json:"path"` // the directory, links resolved
+	Total      uint64         `json:"total"`
+	Entries    []StorageEntry `json:"entries"`    // the StorageTop largest, largest first
+	Unreadable int            `json:"unreadable"` // files or folders that could not be read
+	Partial    bool           `json:"partial"`    // the time limit cut the scan short
+}
+
+// StorageEntry is one entry of a scanned directory, with everything beneath
+// it.
+type StorageEntry struct {
+	Name string `json:"name"`
+	Size uint64 `json:"size"`
+}
+
 // ReadRequest reads part of a file. Relative paths are taken from the
 // node's workspace; a leading ~ is the run identity's home.
 type ReadRequest struct {
@@ -286,6 +322,9 @@ type SyncRequest struct {
 	// an empty one), and never touches files the source's ignore rules
 	// cover.
 	Delete bool `json:"delete,omitempty"`
+	// Ticket is for the parts of big files, whose content the input leaves
+	// out (see package gateway).
+	Ticket string `json:"ticket,omitempty"`
 }
 
 // SyncEntry is one file or symlink of a source tree.
@@ -320,6 +359,10 @@ type SyncPlanResult struct {
 	// Unlisted: Dest's marker, from an older node, does not list the files
 	// syncs wrote, so nothing there is deleted; an apply starts the list.
 	Unlisted bool `json:"unlisted,omitempty"`
+	// Resume is the file in Need of which the node has the first Offset
+	// bytes. Sent last, it needs only the rest.
+	Resume string `json:"resume,omitempty"`
+	Offset int64  `json:"offset,omitempty"`
 }
 
 // SyncApplyHeader leads an apply call's input.
@@ -354,6 +397,8 @@ type DownloadRequest struct {
 	// MaxBytes stops the transfer when the content exceeds it. Default
 	// DefaultDownloadSize.
 	MaxBytes int64 `json:"max_bytes,omitempty"`
+	// Ticket, if set, has the node send big files in parts.
+	Ticket string `json:"ticket,omitempty"`
 }
 
 // DownloadHeader leads a download stream.
@@ -377,6 +422,7 @@ type DownloadResult struct {
 type CopyRequest struct {
 	Dest     string `json:"dest"`
 	MaxBytes int64  `json:"max_bytes"` // the limit the source was given
+	Ticket   string `json:"ticket,omitempty"`
 }
 
 // CopyResult answers a CopyRequest.

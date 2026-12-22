@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"tailscale.com/client/local"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 
 	"github.com/nedanwr/fleet/internal/install"
@@ -28,9 +29,11 @@ import (
 type ServeOptions struct {
 	StateDir string // holds plane.key, vault.key, plane.db, plane.sock and tailscale/
 	Hostname string // tailnet machine name, default "fleet"
-	HTTPS    bool   // also serve HTTPS on :443 with a tailnet certificate
 	Verbose  bool   // include tsnet's own logs
 	Logger   *slog.Logger
+	// HTTPS, if set, replaces the stored setting (HTTPSPath) of whether to
+	// also serve HTTPS on :443 with a tailnet certificate.
+	HTTPS *bool
 	// OutputLimit and OutputRetention configure output trimming; zero
 	// values use the defaults.
 	OutputLimit     int
@@ -59,6 +62,21 @@ func KeyPath(dir string) string      { return filepath.Join(dir, "plane.key") }
 func DBPath(dir string) string       { return filepath.Join(dir, "plane.db") }
 func SocketPath(dir string) string   { return filepath.Join(dir, "plane.sock") }
 func VaultKeyPath(dir string) string { return filepath.Join(dir, "vault.key") }
+
+// HTTPSPath exists while the plane is to serve HTTPS on the tailnet.
+func HTTPSPath(dir string) string { return filepath.Join(dir, "https") }
+
+// StoreHTTPS sets whether the plane serving dir serves HTTPS from its next
+// start.
+func StoreHTTPS(dir string, on bool) error {
+	if on {
+		return os.WriteFile(HTTPSPath(dir), nil, 0o600)
+	}
+	if err := os.Remove(HTTPSPath(dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
 
 // lockState takes the state directory for this process until the file it
 // returns is closed. The admin socket cannot do this: it only exists once
@@ -114,6 +132,16 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		return err
 	}
 	defer lock.Close()
+	if o.HTTPS != nil {
+		if err := StoreHTTPS(o.StateDir, *o.HTTPS); err != nil {
+			return err
+		}
+	}
+	_, err = os.Stat(HTTPSPath(o.StateDir))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	https := HTTPSStatus{Enabled: err == nil}
 
 	key, created, err := keys.LoadOrCreate(KeyPath(o.StateDir))
 	if err != nil {
@@ -157,9 +185,39 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		return err
 	}
 	dnsName := strings.TrimSuffix(status.Self.DNSName, ".")
+	listeners := map[string]net.Listener{}
+	if ln, err := ts.Listen("tcp", ":80"); err != nil {
+		return err
+	} else {
+		listeners["http"] = ln
+	}
+	// Without HTTPS the plane still serves everything else, rather than
+	// fail and be restarted by its service manager forever.
+	if https.Enabled {
+		var ln net.Listener
+		if ln, https.Error = listenHTTPS(status, ts.ListenTLS); ln != nil {
+			listeners["https"], https.Serving = ln, true
+		} else {
+			log.Warn("not serving HTTPS on the tailnet", "reason", https.Error)
+		}
+	}
+	// Nodes get and keep the HTTP address, which the HTTPS switch leaves be.
 	url := "http://" + dnsName
-	if o.HTTPS {
-		url = "https://" + dnsName
+	uiURL := ""
+	var uiLn net.Listener
+	if o.UIAddr != "" {
+		host, _, err := net.SplitHostPort(o.UIAddr)
+		if err != nil {
+			return fmt.Errorf("--ui: %w", err)
+		}
+		if !loopbackHost(host) {
+			return fmt.Errorf("--ui must be a loopback address such as %s, not %s", DefaultUIAddr, o.UIAddr)
+		}
+		if uiLn, err = net.Listen("tcp", o.UIAddr); err != nil {
+			return fmt.Errorf("dashboard: %w", err)
+		}
+		defer uiLn.Close()
+		uiURL = "http://" + strings.Replace(uiLn.Addr().String(), "127.0.0.1", "localhost", 1)
 	}
 
 	bins := Binaries{Dirs: o.NodeBinaries, Cache: filepath.Join(o.StateDir, "bin")}
@@ -182,25 +240,25 @@ func Serve(ctx context.Context, o ServeOptions) error {
 	p := New(Config{Store: st, Key: key, Identity: TailscaleIdentity{lc}, Logger: log, URL: url,
 		OutputLimit: o.OutputLimit, OutputRetention: o.OutputRetention, VaultKey: vaultKey,
 		Binaries: bins, NodeRelease: o.NodeRelease, Devices: tailnetDevices(lc),
-		Executable: o.Executable, Restart: restart})
+		Executable: o.Executable, Restart: restart, HTTPS: https, LocalURL: uiURL,
+		AutoScanPath: filepath.Join(o.StateDir, "auto-scan.json"),
+		SwitchHTTPS: func(ctx context.Context, on bool) (string, error) {
+			if on {
+				st, err := lc.Status(ctx)
+				if err != nil {
+					return "", err
+				}
+				if msg := httpsUnavailable(st); msg != "" {
+					return msg, nil
+				}
+			}
+			return "", StoreHTTPS(o.StateDir, on)
+		}})
 	defer p.Close()
 	// Find the node release to hand out now, rather than on the first
 	// dashboard visit or node update.
 	go p.nodeReleaseStatus(ctx, false)
 
-	listeners := map[string]net.Listener{}
-	if ln, err := ts.Listen("tcp", ":80"); err != nil {
-		return err
-	} else {
-		listeners["http"] = ln
-	}
-	if o.HTTPS {
-		ln, err := ts.ListenTLS("tcp", ":443")
-		if err != nil {
-			return err
-		}
-		listeners["https"] = ln
-	}
 	adminLn, err := ListenAdmin(SocketPath(o.StateDir))
 	if err != nil {
 		return err
@@ -227,21 +285,8 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		serve(name, ln, h)
 	}
 	serve("admin", adminLn, p.SocketHandler())
-	uiURL := ""
-	if o.UIAddr != "" {
-		host, _, err := net.SplitHostPort(o.UIAddr)
-		if err != nil {
-			return fmt.Errorf("--ui: %w", err)
-		}
-		if !loopbackHost(host) {
-			return fmt.Errorf("--ui must be a loopback address such as %s, not %s", DefaultUIAddr, o.UIAddr)
-		}
-		ln, err := net.Listen("tcp", o.UIAddr)
-		if err != nil {
-			return fmt.Errorf("dashboard: %w", err)
-		}
-		uiURL = "http://" + strings.Replace(ln.Addr().String(), "127.0.0.1", "localhost", 1)
-		serve("dashboard", ln, p.UIHandler(o.UI))
+	if uiLn != nil {
+		serve("dashboard", uiLn, p.UIHandler(o.UI))
 	}
 	if o.LocalNode {
 		// Stopped when Serve returns, even for a restart, where ctx lives on.
@@ -271,6 +316,31 @@ func Serve(ctx context.Context, o ServeOptions) error {
 		srv.Shutdown(sctx) //nolint:errcheck
 	}
 	return err
+}
+
+// httpsUnavailable says why the tailnet cannot give the plane an HTTPS
+// certificate, as tsnet's ListenTLS checks it, or "" if it can.
+func httpsUnavailable(st *ipnstate.Status) string {
+	switch {
+	case st.CurrentTailnet == nil || !st.CurrentTailnet.MagicDNSEnabled:
+		return "MagicDNS is off in the tailnet: turn it on in the DNS page of the Tailscale admin console"
+	case len(st.CertDomains) == 0:
+		return "HTTPS certificates are off in the tailnet: enable HTTPS in the DNS page of the Tailscale admin console"
+	}
+	return ""
+}
+
+// listenHTTPS listens on :443 with listenTLS (tsnet's ListenTLS), or says
+// why it cannot.
+func listenHTTPS(st *ipnstate.Status, listenTLS func(network, addr string) (net.Listener, error)) (net.Listener, string) {
+	if msg := httpsUnavailable(st); msg != "" {
+		return nil, msg
+	}
+	ln, err := listenTLS("tcp", ":443")
+	if err != nil {
+		return nil, err.Error()
+	}
+	return ln, ""
 }
 
 // tailnetDevices lists the other devices on the tailnet as push install

@@ -2,11 +2,13 @@ import { Command, Component, Head, Router, UiSchema } from "@effect/ui"
 import { Html, HtmlHead } from "@effect/ui/html"
 import { Layer, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
+import { downloadIcon, Icon } from "./components/view.ts"
 import { AddMachinePage } from "./pages/add/AddMachinePage.ts"
 import { AuditPage } from "./pages/audit/AuditPage.ts"
 import { ConnectPage } from "./pages/connect/ConnectPage.ts"
 import { MachinePage } from "./pages/machines/MachinePage.ts"
 import { MachinesPage } from "./pages/MachinesPage.ts"
+import { StoragePage } from "./pages/StoragePage.ts"
 import { PlanePage } from "./pages/plane/PlanePage.ts"
 import { GetPlane, GetPlaneUpdate } from "./queries.ts"
 import { AppRoute } from "./routes.ts"
@@ -17,26 +19,12 @@ export const AppMessage = UiSchema.TaggedEnum({
   ClickedBackToMachines: {}
 })
 
-type Section = "machines" | "add" | "audit" | "connect" | "plane" | null
-
-const sectionOf = (route: AppRoute): Section =>
-  AppRoute.match(route, {
-    Machines: () => "machines" as const,
-    Machine: () => "machines" as const,
-    Add: () => "add" as const,
-    Audit: () => "audit" as const,
-    Connect: () => "connect" as const,
-    Plane: () => "plane" as const,
-    NotFound: () => null
-  })
-
-const nav: ReadonlyArray<{ section: Section; label: string; href: string }> = [
-  { section: "machines", label: "Machines", href: AppRoute.print(AppRoute.Machines()) },
-  { section: "add", label: "Add machine", href: AppRoute.print(AppRoute.Add()) },
-  { section: "audit", label: "Audit log", href: AppRoute.print(AppRoute.Audit()) },
-  { section: "connect", label: "Connect agent", href: AppRoute.print(AppRoute.Connect()) },
-  { section: "plane", label: "Plane", href: AppRoute.print(AppRoute.Plane()) }
-]
+const nav = [
+  ["Machines", AppRoute.Machines(), "M3 4h18v13H3zM12 17v3m-4 0h8"],
+  ["Storage", AppRoute.Storage(), "M3 6a9 3 0 1 0 18 0 9 3 0 1 0-18 0v12a9 3 0 0 0 18 0V6M3 12a9 3 0 0 0 18 0"],
+  ["Audit log", AppRoute.Audit(), "M2 12h5l3-8 4 16 3-8h5"],
+  ["Plane", AppRoute.Plane(), "M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"]
+] as const
 
 export const AppNoDeps = Html.component({
   name: "App",
@@ -58,39 +46,40 @@ export const AppNoDeps = Html.component({
   ],
   head: () => [Head.titleTemplate((title) => `${title} · Fleet`), HtmlHead.lang("en")],
   view: (h, { route }) => {
-    const current = sectionOf(route)
+    const current = route._tag === "Machine" ? "Machines" : route._tag === "Connect" ? "Plane" : route._tag
     const plane = AsyncResult.isSuccess(h.queries.plane) ? h.queries.plane.value : undefined
     const updateAvailable = AsyncResult.isSuccess(h.queries.update) && h.queries.update.value.available
-    return h.div.class("shell").children(
-      h.nav.class("sidebar").attr("aria-label", "Main").children(
-        h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("brand").children(
-          "Fleet",
-          h.span.class("brand-mark").attr("aria-hidden", "true")
-        ),
-        h.ul(nav.map((item) =>
-          h.li.key(item.label).children(
-            h.a.attr("href", item.href).class("nav-link", item.section === current && "active")
-              .attr("aria-current", item.section === current ? "page" : "false").children(item.label)
-          )
-        )),
-        h.div.class("plane-info").children(
+    return h.div.children(
+      h.header.children(
+        h.nav.attr("aria-label", "Main").children(
+          h.a.attr("href", AppRoute.print(AppRoute.Machines())).class("brand").children(
+            Icon(h, "M3 19 12 4l9 15-9-5zM12 4v10"), "Fleet"
+          ),
+          h.ul(nav.map(([label, target, icon]) => {
+            const update = target._tag === "Plane" && updateAvailable
+            const title = update ? "Plane update available" : label
+            return h.li.key(target._tag).children(
+              h.a.attr("href", AppRoute.print(target)).attr("aria-current", target._tag === current ? "page" : "false")
+                .attr("aria-label", title).class(update ? "tip" : "").children(
+                  Icon(h, update ? downloadIcon : icon), h.span(label), h.b(target._tag),
+                  update && h.span.class("tip-text").attr("aria-hidden", "true").children(title)
+                )
+            )
+          })),
           AsyncResult.isFailure(h.queries.plane)
-            ? h.span.class("error").children("Plane unreachable")
-            : plane === undefined
-            ? null
-            : [
-              h.span.class("plane-host").children(plane.url?.replace(/^https?:\/\//, "") ?? plane.id),
-              h.span(`Plane ${plane.version}`),
-              updateAvailable && current !== "plane" &&
-              h.a.attr("href", AppRoute.print(AppRoute.Plane())).children("Update available")
-            ]
+            ? h.span.class("badge", "error").children("Plane unreachable")
+            : plane && h.div.class("plane-host").children(
+              h.span(plane.url?.replace(/^https?:\/\//, "") ?? plane.id),
+              h.code.class("muted").children(plane.version)
+            )
         )
       ),
-      h.main.class("content").children(
+      h.main.children(
         AppRoute.match(route, {
           Machines: (r) => MachinesPage(h, { key: AppRoute.printPath(r) }),
           Machine: (r) => MachinePage(h, { key: AppRoute.printPath(r), props: { id: r.params.id } }),
           Add: (r) => AddMachinePage(h, { key: AppRoute.printPath(r) }),
+          Storage: (r) => StoragePage(h, { key: AppRoute.printPath(r) }),
           Audit: (r) => AuditPage(h, { key: AppRoute.printPath(r) }),
           Connect: (r) => ConnectPage(h, { key: AppRoute.printPath(r) }),
           Plane: (r) => PlanePage(h, { key: AppRoute.printPath(r) }),
