@@ -204,7 +204,7 @@ func testPowerShell(t *testing.T, sh shell) {
 	check := func(stdout, stderr []byte) {
 		t.Helper()
 		if e := string(stderr); strings.TrimSpace(string(stdout)) != `it's \a "quoted" café\` ||
-			!strings.Contains(e, "boom") || strings.Contains(e, "CLIXML") || strings.Contains(e, "__fleet_ok") || strings.Contains(e, "\x1b") {
+			!strings.Contains(e, "boom") || strings.Contains(e, "CLIXML") || strings.Contains(e, "__fleet_ok") || strings.Contains(e, "FLEET_SCRIPT") || strings.Contains(e, "\x1b") {
 			t.Fatalf("stdout %q stderr %q", stdout, stderr)
 		}
 	}
@@ -267,6 +267,19 @@ func testPowerShell(t *testing.T, sh shell) {
 	check(stdout, errb.Bytes())
 	if cmd.ProcessState.ExitCode() != 1 {
 		t.Fatalf("failing last statement, run directly: exit %d", cmd.ProcessState.ExitCode())
+	}
+
+	// Errors give their line in the command, not a file of Fleet's.
+	for _, c := range []string{"\nGet-Item nope", "\nif ("} {
+		out.Reset()
+		r.runLocal(context.Background(), sh, st, c, &out, &out)
+		argv := sh.direct(c)
+		direct, _ := exec.Command(argv[0], argv[1:]...).CombinedOutput()
+		for _, got := range []string{out.String(), string(direct)} {
+			if !strings.Contains(got, "command:2") {
+				t.Fatalf("%q: %s", c, got)
+			}
+		}
 	}
 }
 

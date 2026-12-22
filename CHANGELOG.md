@@ -29,6 +29,7 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 - `fleet_copy` of a directory onto a file, and `fleet_write` with `mkdirs` below one, now say that a file is in the way and which. On Windows the error said the path could not be found.
 - Windows: the node's folder (`%ProgramFiles%\Fleet`) is now on the machine's PATH, so `fleet node …` and `fleet-node` work in new terminals and in agents' commands. Existing nodes add it on their first start after the update; there, sign in to Windows again if a new terminal doesn't find it. `fleet node service uninstall` removes it.
 - Windows: a failing `Write-Error` in an elevated PowerShell command no longer prints Fleet's own code before the message.
+- Windows: most errors in PowerShell commands now give their place in the command (`At command:2 char:1`) instead of in a temporary script of Fleet's. Two limits of elevated commands now apply to all: `#Requires` lines are ignored, and commands fail where AppLocker or WDAC restricts PowerShell to constrained language mode.
 - A node the plane refuses now logs as which Tailscale device it arrived. The plane logs a device mismatch at info level when the connection comes from its own machine, as can happen while a virtual machine's Tailscale is starting.
 
 ### Security
