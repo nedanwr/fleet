@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -486,13 +487,29 @@ func TestMCPOverHTTP(t *testing.T) {
 func TestMCPBridge(t *testing.T) {
 	h := newHarness(t)
 	sock := shortSocket(t)
+	const list = `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
+	const call = `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fleet_machines"}}`
 	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}` + "\n" +
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
-		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n")
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" + list + "\n")
 	var out bytes.Buffer
 	done := make(chan error, 1)
 	bridge := plane.MCPBridge(sock)
 	go func() { done <- mcpRelay(context.Background(), in, &out, bridge) }()
+	if err := recv(t, done); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if want := string(h.p.MCP().Handle(context.Background(), []byte(list))); len(lines) != 2 ||
+		!slices.Contains(lines, want) || !strings.Contains(out.String(), `"protocolVersion"`) {
+		t.Fatalf("bridge output:\n%s", out.String())
+	}
+
+	// A tool call waits for the plane.
+	called := make(chan string, 1)
+	go func() {
+		res, err := bridge(context.Background(), []byte(call))
+		called <- fmt.Sprintf("%s %v", res, err)
+	}()
 	time.Sleep(300 * time.Millisecond)
 	ln, err := plane.ListenAdmin(sock)
 	if err != nil {
@@ -502,27 +519,23 @@ func TestMCPBridge(t *testing.T) {
 	srv.SetKeepAlivesEnabled(false) // so the probe below dials afresh
 	go srv.Serve(ln)
 	defer srv.Close()
-	if err := recv(t, done); err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 || !strings.Contains(out.String(), `"fleet_exec"`) || !strings.Contains(out.String(), `"protocolVersion"`) {
-		t.Fatalf("bridge output:\n%s", out.String())
+	if res := recv(t, called); !strings.Contains(res, "No nodes are paired") {
+		t.Fatalf("call during start: %s", res)
 	}
 
 	// Once reached, a plane that goes away fails at once, without the wait.
 	srv.Close()
 	start := time.Now()
-	if _, err := bridge(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"method":"ping"}`)); time.Since(start) > 5*time.Second || !strings.Contains(fmt.Sprint(err), "dial unix") {
+	if _, err := bridge(context.Background(), []byte(call)); time.Since(start) > 5*time.Second || !strings.Contains(fmt.Sprint(err), "dial unix") {
 		t.Fatalf("plane gone after %v: %v", time.Since(start), err)
 	}
 
-	// With no plane listening, requests get a JSON-RPC error, not silence.
+	// With no plane listening, tool calls get a JSON-RPC error, not silence.
 	plane.SetMCPBridgeWait(t, 300*time.Millisecond)
 	out.Reset()
-	in = strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"ping"}` + "\n")
+	in = strings.NewReader(call + "\n")
 	mcpRelay(context.Background(), in, &out, plane.MCPBridge(sock+".gone"))
-	if !strings.Contains(out.String(), `"id":7`) || !strings.Contains(out.String(), "fleet plane serve") {
+	if !strings.Contains(out.String(), `"id":3`) || !strings.Contains(out.String(), "fleet plane serve") {
 		t.Fatalf("unreachable plane: %s", out.String())
 	}
 }

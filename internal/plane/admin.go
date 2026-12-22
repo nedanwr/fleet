@@ -828,21 +828,30 @@ func (c *AdminClient) DeleteSecret(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodDelete, "/admin/secrets/"+url.PathEscape(name), nil, nil)
 }
 
-// mcpBridgeWait bounds how long MCPBridge waits for a plane that is still
-// starting. Its admin socket opens only after the tailnet join, which took
-// 18s on a loaded boot.
+// mcpBridgeWait bounds how long a tool call through MCPBridge waits for a
+// plane that is still starting. Its admin socket opens only after the
+// tailnet join, which took 18s on a loaded boot.
 var mcpBridgeWait = 30 * time.Second
 
-// MCPBridge returns a function that forwards one JSON-RPC message to the
-// plane's MCP endpoint and returns the answer, for the stdio bridge. It has
-// no timeout: tool calls may run for minutes, and cancelling ctx cancels
-// the call. Until it first reaches the plane, it retries a failed dial for
-// up to mcpBridgeWait; a failed dial sent nothing, so no message is
-// delivered twice.
+// MCPBridge returns a function that answers one JSON-RPC message, for the
+// stdio bridge. It forwards tool calls to the plane's MCP endpoint and
+// answers the rest itself: a client may give up on the handshake (Codex
+// after 10s) before a starting plane opens its socket. It has no timeout:
+// tool calls may run for minutes, and cancelling ctx cancels the call.
+// Until it first reaches the plane, it retries a failed dial for up to
+// mcpBridgeWait; a failed dial sent nothing, so no call is delivered twice.
 func MCPBridge(socket string) func(ctx context.Context, msg []byte) ([]byte, error) {
 	hc := unixClient(socket, 0)
+	local := (&Plane{}).MCP() // never runs a tool, so it needs no state
 	var reached atomic.Bool
 	return func(ctx context.Context, msg []byte) ([]byte, error) {
+		var m struct {
+			Method string `json:"method"`
+		}
+		json.Unmarshal(msg, &m) //nolint:errcheck // Handle reports bad messages
+		if m.Method != "tools/call" {
+			return local.Handle(ctx, msg), nil
+		}
 		deadline := time.Now().Add(mcpBridgeWait)
 		var res *http.Response
 		for {
