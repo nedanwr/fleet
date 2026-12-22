@@ -177,14 +177,14 @@ if (-not $__fleet_ok -and $Error.Count -and $Error[0].FullyQualifiedErrorId -in 
 }
 `
 
-// psRun dot-sources the script source and exits with a native program's
-// exit code, else 1 if the last statement failed or the script threw. after
-// runs in its finally block.
-func psRun(source, after string) string {
+// psRun runs the statements run, which dot-source the command, and exits with
+// a native program's exit code, else 1 if the last statement failed or the
+// command threw. after runs in its finally block.
+func psRun(run, after string) string {
 	return psPrelude + `$global:LASTEXITCODE = 0
 $__fleet_ok = $true
 try {
-  . ` + source + `
+  ` + run + `
 } catch {
   [Console]::Error.WriteLine(($_ | Out-String))
   $__fleet_ok = $false
@@ -197,14 +197,15 @@ exit $__fleet_rc
 `
 }
 
-var psWrapper = psRun("$env:FLEET_SCRIPT", `  if ($env:FLEET_SELF) {
+var psWrapper = psRun(". $env:FLEET_SCRIPT", `  if ($env:FLEET_SELF) {
     & $env:FLEET_SELF `+EnvDumpCommand+` $env:FLEET_STATE (Get-Location -PSProvider FileSystem).ProviderPath *> $null
   }
 `)
 
-// psDecode starts the source of an elevated command: the script as base64,
-// so it is parsed on its own and cannot reach into the code around it.
-const psDecode = `([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('`
+// psDecode starts an elevated command: the script as base64, so it is parsed
+// on its own and cannot reach into the code around it. It becomes a function
+// because Write-Error names an unnamed script block by its whole text.
+const psDecode = `Set-Item function:__fleet_command ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('`
 
 // wrapped returns the argv that runs the command file named by
 // $FLEET_SCRIPT and records state on exit.
@@ -223,8 +224,8 @@ var psFlags = []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Byp
 // state capture, for the supervisor to run elevated.
 func (s shell) direct(command string) []string {
 	if s.powershell() {
-		src := psDecode + base64.StdEncoding.EncodeToString([]byte(command+"\n"+psOK)) + "'))))"
-		return slices.Concat([]string{s.Path}, psFlags, []string{psRun(src, "")})
+		run := psDecode + base64.StdEncoding.EncodeToString([]byte(command+"\n"+psOK)) + "'))))\n  . __fleet_command"
+		return slices.Concat([]string{s.Path}, psFlags, []string{psRun(run, "")})
 	}
 	return []string{s.Path, "-c", command}
 }

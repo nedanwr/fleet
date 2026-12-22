@@ -17,6 +17,13 @@ import (
 )
 
 func fileError(err error) error {
+	// On Windows, MkdirAll's error for a file in the way says "not found".
+	var pe *fs.PathError
+	if errors.As(err, &pe) && pe.Op == "mkdir" {
+		if fi, serr := os.Stat(pe.Path); serr == nil && !fi.IsDir() {
+			return badRequest("a file is in the way: %s", pe.Path)
+		}
+	}
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return proto.Errorf(proto.CodeNotFound, "%v", err)

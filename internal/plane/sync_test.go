@@ -243,7 +243,7 @@ func TestSyncSeveralNodes(t *testing.T) {
 		t.Fatalf("renamed.txt = %q", b)
 	}
 	// A destination that fails ends the copy with its error.
-	if r := h.tool("fleet_copy", map[string]any{"from": "node-a", "path": src, "to": "node-b", "dest": "copy/f.txt"}); !r.isError || !strings.Contains(r.text, "node-b:") {
+	if r := h.tool("fleet_copy", map[string]any{"from": "node-a", "path": src, "to": "node-b", "dest": "copy/f.txt"}); !r.isError || !strings.Contains(r.text, "node-b: a file is in the way: "+filepath.Join(wsB, "copy", "f.txt")) {
 		t.Fatalf("copy onto a file: %s", r.text)
 	}
 	// Refused: a file in the way of a directory, an empty dest, a copy within

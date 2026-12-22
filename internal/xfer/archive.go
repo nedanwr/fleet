@@ -526,6 +526,9 @@ func ExtractDownload(r io.Reader, dest string, limit int64) (files, skipped []st
 	name := func(rel string) string { return rel }
 	if hdr.Dir {
 		// Up front, so an empty directory is created and checked too.
+		if fi, err := os.Stat(dest); err == nil && !fi.IsDir() {
+			return nil, nil, "", fmt.Errorf("a file is in the way: %s", dest)
+		}
 		if err := os.MkdirAll(dest, 0o755); err != nil {
 			return nil, nil, "", err
 		}

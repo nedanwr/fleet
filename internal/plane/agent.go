@@ -34,7 +34,7 @@ import (
 const Instructions = `Fleet gives you hands on the user's other machines (nodes). You stay on this machine; every node is reached through these tools.
 
 - Start with fleet_machines to see the nodes, their OS, shell and notes. Each node's FLEET.md note is written by the user: read and follow it before acting on that node.
-- Batch: fleet_exec takes a list of commands or a whole script and returns per-step results in one call; prefer that to many small calls. Steps share one shell, so cd and export carry over.
+- Batch: fleet_exec takes a list of commands or a whole script and returns per-step results in one call; prefer that to many small calls. Between non-elevated steps cd and export carry over; for anything else use script.
 - Long work (builds, test suites, installs): pass background=true, keep working, and collect the result with fleet_job. A foreground call that runs past wait_seconds also turns into a job instead of failing.
 - Several nodes at once: fleet_exec_many runs the same command everywhere in parallel.
 - Large output is trimmed to head and tail with a handle; fetch more with fleet_output (line ranges or grep) rather than rerunning the command.
@@ -629,12 +629,12 @@ func (p *Plane) toolSnapshot(ctx context.Context, a *audit, args json.RawMessage
 
 // --- fleet_exec and fleet_exec_many ---
 
-const descExec = `Run a command, a list of commands, or a script on one node, and get exit codes and output per step. Batch related commands into one call (commands list or script) instead of calling repeatedly. Steps share a shell, so cd and export carry over; with stop_on_error (default) a failing step skips the rest. Output over 8 KB per stream is trimmed to head and tail with a handle for fleet_output. For builds, tests and anything slow, pass background=true and use fleet_job; a foreground call still running after wait_seconds returns a job ID instead of failing. Runs as the node's unprivileged user in its workspace unless elevate=true.`
+const descExec = `Run a command, a list of commands, or a script on one node, and get exit codes and output per step. Batch related commands into one call (commands list or script) instead of calling repeatedly. Only cd and export (PowerShell: $env:) carry over, and only between non-elevated steps; for anything else use script. With stop_on_error (default) a failing step skips the rest. Output over 8 KB per stream is trimmed to head and tail with a handle for fleet_output. For builds, tests and anything slow, pass background=true and use fleet_job; a foreground call still running after wait_seconds returns a job ID instead of failing. Runs as the node's unprivileged user in its workspace unless elevate=true.`
 
 // execOpts are the options fleet_exec and fleet_exec_many share.
 type execOpts struct {
 	Command     string            `json:"command" desc:"One command line"`
-	Commands    []string          `json:"commands" desc:"Commands run in order in one shell (cd and export carry over); results per step"`
+	Commands    []string          `json:"commands" desc:"Commands run in order (only cd and export/$env: carry over, not if elevated); results per step"`
 	Script      string            `json:"script" desc:"A multi-line script run as one step"`
 	Shell       string            `json:"shell" enum:"bash,zsh,sh,dash,powershell,pwsh" desc:"Default: bash (else sh) on Unix, pwsh (else Windows PowerShell) on Windows"`
 	Cwd         string            `json:"cwd" desc:"Working directory; relative paths are under the node's workspace (the default)"`

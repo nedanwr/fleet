@@ -231,6 +231,9 @@ func TestAgentTools(t *testing.T) {
 	if r := h.tool("fleet_write", map[string]any{"node": "node-a", "path": "dir/a.txt", "content": "x", "mode": "create"}); !r.isError {
 		t.Fatal("create over an existing file succeeded")
 	}
+	if r := h.tool("fleet_write", map[string]any{"node": "node-a", "path": "dir/a.txt/sub/x", "content": "x", "mkdirs": true}); !strings.Contains(r.text, "a file is in the way: ") {
+		t.Fatalf("write below a file: %s", r.text)
+	}
 	h.mustTool("fleet_read", map[string]any{"node": "node-a", "path": "dir/a.txt"}, "hi\nthere\n")
 	h.mustTool("fleet_read", map[string]any{"node": "node-a", "path": "dir/big.txt", "offset": 16, "length": 16},
 		"showing bytes 16-32", "0123456789abcdef")

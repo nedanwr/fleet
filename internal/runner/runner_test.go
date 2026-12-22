@@ -201,7 +201,7 @@ func testPowerShell(t *testing.T, sh shell) {
 	check := func(stdout, stderr []byte) {
 		t.Helper()
 		if e := string(stderr); strings.TrimSpace(string(stdout)) != `it's \a "quoted" café\` ||
-			!strings.Contains(e, "boom") || strings.Contains(e, "CLIXML") || strings.Contains(e, "\x1b") {
+			!strings.Contains(e, "boom") || strings.Contains(e, "CLIXML") || strings.Contains(e, "__fleet_ok") || strings.Contains(e, "\x1b") {
 			t.Fatalf("stdout %q stderr %q", stdout, stderr)
 		}
 	}

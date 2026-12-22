@@ -123,7 +123,7 @@
           "destructiveHint": true,
           "openWorldHint": true
         },
-        "description": "Run a command, a list of commands, or a script on one node, and get exit codes and output per step. Batch related commands into one call (commands list or script) instead of calling repeatedly. Steps share a shell, so cd and export carry over; with stop_on_error (default) a failing step skips the rest. Output over 8 KB per stream is trimmed to head and tail with a handle for fleet_output. For builds, tests and anything slow, pass background=true and use fleet_job; a foreground call still running after wait_seconds returns a job ID instead of failing. Runs as the node's unprivileged user in its workspace unless elevate=true.",
+        "description": "Run a command, a list of commands, or a script on one node, and get exit codes and output per step. Batch related commands into one call (commands list or script) instead of calling repeatedly. Only cd and export (PowerShell: $env:) carry over, and only between non-elevated steps; for anything else use script. With stop_on_error (default) a failing step skips the rest. Output over 8 KB per stream is trimmed to head and tail with a handle for fleet_output. For builds, tests and anything slow, pass background=true and use fleet_job; a foreground call still running after wait_seconds returns a job ID instead of failing. Runs as the node's unprivileged user in its workspace unless elevate=true.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -140,7 +140,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Commands run in order in one shell (cd and export carry over); results per step"
+              "description": "Commands run in order (only cd and export/$env: carry over, not if elevated); results per step"
             },
             "script": {
               "type": "string",
@@ -227,7 +227,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Commands run in order in one shell (cd and export carry over); results per step"
+              "description": "Commands run in order (only cd and export/$env: carry over, not if elevated); results per step"
             },
             "script": {
               "type": "string",
