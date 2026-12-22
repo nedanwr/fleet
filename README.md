@@ -40,7 +40,7 @@ curl -fsSL http://fleet.<tailnet>.ts.net/install | sh -s -- --token <token>     
 
 or by letting the plane install over SSH with your own ssh config and agent (also `fleet plane install <ssh-host>`). The installer checks Tailscale (setting it up if needed), asks which user agent commands run as (a new `fleet` user by default), pairs the machine and registers the service. The plane serves node binaries from `--node-binaries <dir>` (the output of `make build-all`).
 
-Connect your agent (the dashboard's **Connect agent** page has snippets for Claude Code, Codex and Cursor, and, opened on the plane's machine, creates tokens for remote agents):
+Connect your agent (the dashboard's **Connect an agent** page, linked from **Plane**, has snippets for Claude Code, Codex and Cursor, and, opened on the plane's machine, creates tokens for remote agents):
 
 ```sh
 claude mcp add --scope user fleet -- fleet plane mcp  # Claude Code
