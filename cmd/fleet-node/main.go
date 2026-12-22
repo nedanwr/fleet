@@ -314,13 +314,18 @@ func supervise(args []string) error {
 	if err != nil {
 		return err
 	}
-	// Nodes installed before the fleet command existed get its link on
-	// their first start after an update.
+	// Nodes installed by an earlier release get the fleet command's link and,
+	// on Windows, their PATH entry on their first start after an update.
 	if exe == install.SystemBinary() {
 		if link, created, err := install.Link(exe); err != nil {
 			log.Warn("not linking the fleet command", "err", err)
 		} else if created {
 			log.Info("linked the fleet command", "path", link)
+		}
+		if added, err := install.AddToPath(filepath.Dir(exe)); err != nil {
+			log.Warn("not adding the fleet command to the PATH", "err", err)
+		} else if added {
+			log.Info("added the fleet command to the PATH", "dir", filepath.Dir(exe))
 		}
 	}
 	s := &supervisor.Supervisor{State: node.State{Dir: *state}, Socket: *socket, Logger: log, Output: out, Exe: exe, Binary: exe}
@@ -383,6 +388,9 @@ func service(args []string) error {
 	}
 	if err := supervisor.UninstallService(); err != nil {
 		return err
+	}
+	if err := install.RemoveFromPath(filepath.Dir(install.SystemBinary())); err != nil {
+		return fmt.Errorf("service removed, but not its PATH entry: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "Service %s removed.\n", supervisor.ServiceName)
 	return nil

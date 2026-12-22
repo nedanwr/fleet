@@ -27,6 +27,7 @@ Notable changes in each release. Versions follow [semantic versioning](https://s
 - Whether the plane serves HTTPS is stored in its state folder. `--https` and `--https=false` change it, and later starts without the flag keep it; a plain `fleet plane serve` uses the stored setting (off unless set). `fleet plane service install --https` stores it instead of passing it to the service, and the plane's own restarts (update, dashboard) leave the flag out, so neither undoes the dashboard's switch.
 - `fleet plane mcp` answers the handshake and the tool list itself, without waiting for the plane, so an agent with a short startup limit (Codex: 10 seconds) gets its Fleet tools while the plane is still starting. With no plane running, the agent sees the tools, and each call fails after up to 30 seconds with how to start the plane.
 - `fleet_copy` of a directory onto a file, and `fleet_write` with `mkdirs` below one, now say that a file is in the way and which. On Windows the error said the path could not be found.
+- Windows: the node's folder (`%ProgramFiles%\Fleet`) is now on the machine's PATH, so `fleet node …` and `fleet-node` work in new terminals and in agents' commands. Existing nodes add it on their first start after the update; there, sign in to Windows again if a new terminal doesn't find it. `fleet node service uninstall` removes it.
 - Windows: a failing `Write-Error` in an elevated PowerShell command no longer prints Fleet's own code before the message.
 
 ### Security
