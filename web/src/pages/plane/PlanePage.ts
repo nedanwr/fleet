@@ -138,7 +138,7 @@ export class UpdatePlane extends Command.Service<UpdatePlane>()("plane/UpdatePla
               Effect.mapError((e) =>
                 new ApiError({
                   message: `The plane was updated to ${res.to ?? "the new build"} but has not come back yet (${e.message}). ` +
-                    "Check 'fleet plane service status' on this machine."
+                    "Check 'fleet plane service status' on the plane machine."
                 })
               )
             )
@@ -237,7 +237,7 @@ const nodeReleaseView = PlanePageDef.fragment((h, node: NodeReleaseStatus, insta
     releases.length === 0 ? "local binaries" : new Intl.ListFormat("en", { type: "disjunction" }).format(releases),
     releases.length > 1 && ", depending on the platform",
     " (", h.code(policy), ").",
-    node.policy !== "binaries" && " This machine’s node updates with the plane."
+    node.policy !== "binaries" && " The plane machine’s node updates with the plane."
   )
 })
 
