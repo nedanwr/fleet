@@ -478,13 +478,18 @@ func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
 	hctx, cancel := context.WithTimeout(context.Background(), gateway.HandshakeTimeout)
 	node, hello, pv, err := p.handshake(hctx, conn, peer)
 	cancel()
+	onMachine := ownAddress(peer.Addrs)
 	if err != nil {
-		p.log.Warn("handshake rejected", "peer", peer.Name, "tailscale_id", peer.NodeID,
+		log, msg := p.log.Warn, "handshake rejected"
+		if onMachine && errors.Is(err, errWrongDevice) {
+			log, msg = p.log.Info, "handshake rejected: a node connected through the plane's own machine, "+
+				"as a virtual machine here does until its own Tailscale is up"
+		}
+		log(msg, "peer", peer.Name, "tailscale_id", peer.NodeID,
 			"addr", r.RemoteAddr, "err", err)
 		conn.Close(websocket.StatusPolicyViolation, "authentication failed")
 		return
 	}
-	onMachine := ownAddress(peer.Addrs)
 	p.mu.Lock()
 	p.onMachine[node.ID] = onMachine
 	p.mu.Unlock()
@@ -502,6 +507,8 @@ func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
 	s.serve()
 }
 
+var errWrongDevice = errors.New("wrong Tailscale device")
+
 // handshake runs the plane side of the authentication exchange described in
 // package gateway. Failures send gateway.Unauthorized to the peer and return
 // the detailed reason for the local log.
@@ -516,23 +523,23 @@ func (p *Plane) handshake(ctx context.Context, conn *transport.Conn, peer Peer) 
 	var begin gateway.Begin
 	id, err := transport.Expect(ctx, conn, gateway.MethodBegin, &begin)
 	if err != nil {
-		return store.Node{}, hello, pv, p.reject(ctx, conn, id, err)
+		return store.Node{}, hello, pv, p.reject(ctx, conn, peer, id, err)
 	}
 	if len(begin.Nonce) != gateway.NonceSize {
-		return store.Node{}, hello, pv, p.reject(ctx, conn, id, fmt.Errorf("node nonce is %d bytes", len(begin.Nonce)))
+		return store.Node{}, hello, pv, p.reject(ctx, conn, peer, id, fmt.Errorf("node nonce is %d bytes", len(begin.Nonce)))
 	}
 	if !p.nonces.Use(begin.Nonce, p.now()) {
-		return store.Node{}, hello, pv, p.reject(ctx, conn, id, errors.New("replayed node nonce"))
+		return store.Node{}, hello, pv, p.reject(ctx, conn, peer, id, errors.New("replayed node nonce"))
 	}
 	node, err := p.store.Node(ctx, begin.NodeID)
 	if errors.Is(err, store.ErrNotFound) {
-		return node, hello, pv, p.reject(ctx, conn, id, fmt.Errorf("unknown or revoked node %q", begin.NodeID))
+		return node, hello, pv, p.reject(ctx, conn, peer, id, fmt.Errorf("unknown or revoked node %q", begin.NodeID))
 	} else if err != nil {
-		return node, hello, pv, p.reject(ctx, conn, id, err)
+		return node, hello, pv, p.reject(ctx, conn, peer, id, err)
 	}
 	if node.TailscaleID != peer.NodeID {
-		return node, hello, pv, p.reject(ctx, conn, id, fmt.Errorf(
-			"node %s is paired to Tailscale device %s, but connected from %s", node.ID, node.TailscaleID, peer.NodeID))
+		return node, hello, pv, p.reject(ctx, conn, peer, id, fmt.Errorf(
+			"%w: node %s is paired to %s, but connected from %s", errWrongDevice, node.ID, node.TailscaleID, peer.NodeID))
 	}
 
 	planeNonce := gateway.NewNonce()
@@ -543,13 +550,13 @@ func (p *Plane) handshake(ctx context.Context, conn *transport.Conn, peer Peer) 
 	var proof gateway.Proof
 	id, err = transport.Expect(ctx, conn, gateway.MethodProve, &proof)
 	if err != nil {
-		return node, hello, pv, p.reject(ctx, conn, id, err)
+		return node, hello, pv, p.reject(ctx, conn, peer, id, err)
 	}
 	err = gateway.Verify(node.PublicKey, proof, p.now(), func(ts int64) []byte {
 		return gateway.NodeProofPayload(planeNonce, node.ID, p.id, ts)
 	})
 	if err != nil {
-		return node, hello, pv, p.reject(ctx, conn, id, fmt.Errorf("node %s proof: %w", node.ID, err))
+		return node, hello, pv, p.reject(ctx, conn, peer, id, fmt.Errorf("node %s proof: %w", node.ID, err))
 	}
 
 	mine := gateway.Sign(p.key, p.now(), func(ts int64) []byte {
@@ -561,9 +568,9 @@ func (p *Plane) handshake(ctx context.Context, conn *transport.Conn, peer Peer) 
 	return node, hello, pv, nil
 }
 
-func (p *Plane) reject(ctx context.Context, conn *transport.Conn, id uint64, reason error) error {
+func (p *Plane) reject(ctx context.Context, conn *transport.Conn, peer Peer, id uint64, reason error) error {
 	if id != 0 {
-		conn.Send(ctx, proto.Fail(id, gateway.Unauthorized)) //nolint:errcheck // best effort before closing
+		conn.Send(ctx, proto.Fail(id, gateway.Unauthorized(peer.Name))) //nolint:errcheck // best effort before closing
 	}
 	return reason
 }

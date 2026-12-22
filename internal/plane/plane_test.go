@@ -115,7 +115,7 @@ func (h *harness) start() {
 	h.addr = ln.Addr().String()
 	h.st = st
 	cfg := h.extra
-	cfg.Store, cfg.Key, cfg.Identity, cfg.Logger = st, h.key, h.dev, quietLogger()
+	cfg.Store, cfg.Key, cfg.Identity, cfg.Logger = st, h.key, h.dev, cmp.Or(cfg.Logger, quietLogger())
 	if h.withURL {
 		cfg.URL = h.url()
 	}
@@ -327,19 +327,43 @@ func TestJoinTokenRace(t *testing.T) {
 	}
 }
 
+type logLines chan string
+
+func (l logLines) Write(b []byte) (int, error) { l <- string(b); return len(b), nil }
+
 func TestWrongDeviceRejected(t *testing.T) {
-	h := newHarness(t)
+	logs := make(logLines, 100)
+	h := startHarness(t, plane.Config{Logger: slog.New(slog.NewTextHandler(logs, nil))}, false)
 	st, cfg := h.pair()
 	c := h.client(st)
 
 	// A copied key on another Tailscale device fails.
 	h.dev.set("ts-other")
-	if _, err := dial(t, c); !errors.Is(err, node.ErrRejected) {
-		t.Fatalf("wrong device: got %v, want ErrRejected", err)
+	if _, err := dial(t, c); !errors.Is(err, node.ErrRejected) || !strings.Contains(err.Error(), "dev-ts-other") {
+		t.Fatalf("wrong device: got %v, want ErrRejected naming the device", err)
 	}
 	if h.p.Online(cfg.NodeID) {
 		t.Fatal("wrong device came online")
 	}
+	for !strings.Contains(recv(t, logs), "handshake rejected") {
+	}
+	attempt := func(nodeID, level string) string {
+		_, err := beginRaw(t, h, nodeID, gateway.NewNonce())
+		line := recv(t, logs)
+		if !isUnauthorized(err) || !strings.Contains(line, "level="+level) {
+			t.Fatalf("got %v, want unauthorized and %s in the log: %s", err, level, line)
+		}
+		return err.Error()
+	}
+	// The peer learns its own name, and not whether the node exists.
+	wrong, unknown := attempt(cfg.NodeID, "WARN"), attempt("n-doesnotexist", "WARN")
+	if !strings.Contains(wrong, "dev-ts-other") || wrong != unknown {
+		t.Fatalf("wrong device: %s; unknown node: %s", wrong, unknown)
+	}
+	// Through the plane's own machine only the wrong device is no warning.
+	h.dev.addrs.Store([]netip.Addr{netip.MustParseAddr("127.0.0.1")})
+	attempt(cfg.NodeID, "INFO")
+	attempt("n-doesnotexist", "WARN")
 	h.dev.set("ts-1")
 	s, err := dial(t, c)
 	if err != nil {

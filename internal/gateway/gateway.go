@@ -295,9 +295,13 @@ func (c *NonceCache) Use(nonce []byte, now time.Time) bool {
 	return true
 }
 
-// Unauthorized is the error sent to a peer that fails the handshake. Details
-// are logged locally and never sent, so a prober learns nothing.
-var Unauthorized = &proto.Error{Code: proto.CodeUnauthorized, Message: "authentication failed"}
+// Unauthorized is the error sent to a peer that fails the handshake. It names
+// only device, the peer's own Tailscale device, and is the same whatever the
+// reason. Details are logged locally, so a prober learns nothing about nodes.
+func Unauthorized(device string) *proto.Error {
+	return proto.Errorf(proto.CodeUnauthorized, "authentication failed; this connection reached the plane as Tailscale device %s. "+
+		"If that is not this machine, its own Tailscale may not be up yet", device)
+}
 
 // MethodSecrets is how a worker resolves the secret:// references in a
 // command's environment when it starts. The plane answers only for secrets
