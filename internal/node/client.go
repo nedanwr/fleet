@@ -11,6 +11,10 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,7 +39,7 @@ var ErrBadPlane = errors.New("plane failed verification")
 type Client struct {
 	State      State
 	Logger     *slog.Logger  // defaults to slog.Default()
-	HTTPClient *http.Client  // for the WebSocket dial; defaults to http.DefaultClient
+	HTTPClient *http.Client  // to reach the plane; defaults to http.DefaultClient, and partsClient for parts
 	MinBackoff time.Duration // first retry delay, default 1s
 	MaxBackoff time.Duration // retry delay cap, default 1m
 	// PingInterval overrides gateway.PingInterval (tests).
@@ -52,6 +56,8 @@ type Client struct {
 	// ProfileInterval is how often the profile is recomputed to look for
 	// changes. Defaults to DefaultProfileInterval.
 	ProfileInterval time.Duration
+	// MetricsInterval overrides DefaultMetricsInterval (tests).
+	MetricsInterval time.Duration
 	// Handler answers the plane's calls (the node's tools). Without one,
 	// every call is refused as unsupported.
 	Handler Handler
@@ -87,6 +93,7 @@ func (c *Client) log() *slog.Logger {
 func (c *Client) Run(ctx context.Context) error {
 	b := backoff{min: c.MinBackoff, max: c.MaxBackoff}
 	log := c.log()
+	metricsBusy := make(chan struct{}, 1)
 	for {
 		s, err := c.Dial(ctx)
 		if err != nil {
@@ -109,6 +116,7 @@ func (c *Client) Run(ctx context.Context) error {
 			c.OnConnect(s)
 		}
 		go c.pushProfiles(ctx, s)
+		go c.pushMetrics(ctx, s, metricsBusy)
 
 		select {
 		case <-ctx.Done():
@@ -200,7 +208,24 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 			return nil, cmp.Or(err, ErrNoPendingKey)
 		}
 	}
-	ws, _, err := websocket.Dial(hctx, cfg.PlaneURL+gateway.ConnectPath, &websocket.DialOptions{HTTPClient: c.HTTPClient})
+	base := cfg.PlaneURL
+	ws, _, err := websocket.Dial(hctx, base+gateway.ConnectPath, &websocket.DialOptions{HTTPClient: c.HTTPClient})
+	if plain := tailnetHTTP(cfg.PlaneURL); err != nil && plain != "" && ctx.Err() == nil {
+		// Paired while the plane served HTTPS, which may since be off. A
+		// fresh timeout, so a dropped HTTPS dial leaves this one its time.
+		var fcancel context.CancelFunc
+		hctx, fcancel = context.WithTimeout(ctx, gateway.HandshakeTimeout)
+		defer fcancel()
+		// Never redirected off the tailnet.
+		hc := *cmp.Or(c.HTTPClient, http.DefaultClient)
+		hc.CheckRedirect = noRedirect
+		var ferr error
+		if ws, _, ferr = websocket.Dial(hctx, plain+gateway.ConnectPath, &websocket.DialOptions{HTTPClient: &hc}); ferr != nil {
+			err = errors.Join(err, ferr)
+		} else {
+			base, err = plain, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -218,6 +243,7 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 	sctx, scancel := context.WithCancel(context.Background())
 	s := &Session{
 		cfg: cfg, conn: conn, version: v, log: c.log(),
+		base: base, http: cmp.Or(c.HTTPClient, partsClient),
 		ids:     proto.NewIDs(proto.RoleNode),
 		inbound: map[uint64]*inbound{},
 		handler: c.Handler,
@@ -230,6 +256,31 @@ func (c *Client) dial(ctx context.Context, cfg *Config, k Keys, pending bool) (*
 	s.ids.Next()
 	go s.readLoop(ping)
 	return s, nil
+}
+
+// Tailscale's address ranges.
+var tailnetPrefixes = []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")}
+
+// tailnetHTTP is planeURL over HTTP on the default port if it is HTTPS to a
+// tailnet name (MagicDNS, *.ts.net) or address, whose traffic the tailnet
+// encrypts, and "" otherwise. Every plane serves nodes over HTTP.
+func tailnetHTTP(planeURL string) string {
+	u, err := url.Parse(planeURL)
+	if err != nil || u.Scheme != "https" {
+		return ""
+	}
+	host := u.Hostname()
+	if a, err := netip.ParseAddr(host); err == nil {
+		if !slices.ContainsFunc(tailnetPrefixes, func(p netip.Prefix) bool { return p.Contains(a) }) {
+			return ""
+		}
+		if a.Is6() {
+			host = "[" + host + "]"
+		}
+	} else if !strings.HasSuffix(strings.TrimSuffix(strings.ToLower(host), "."), ".ts.net") {
+		return ""
+	}
+	return "http://" + host
 }
 
 // handshake runs the node side of the exchange described in package gateway.
@@ -285,6 +336,8 @@ type Session struct {
 	ids     *proto.IDs
 
 	handler Handler
+	base    string          // the plane's address that worked
+	http    *http.Client    // for parts
 	ctx     context.Context // ends with the session; parent of inbound calls
 	cancel  context.CancelFunc
 

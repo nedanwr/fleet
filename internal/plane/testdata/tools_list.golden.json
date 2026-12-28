@@ -7,7 +7,7 @@
         "annotations": {
           "readOnlyHint": true
         },
-        "description": "List the machines (nodes) in the fleet: online status, OS and version, arch, shell, run identity, toolchains, tags and each node's FLEET.md note from the user. Answered from cached profiles, so it is instant. Call this first, and read the notes before acting on a node.",
+        "description": "List the machines (nodes) in the fleet: online status, OS and version, arch, shell, run identity, toolchains, tags (the plane's own machine has the built-in tag \"plane\") and each node's FLEET.md note from the user. Answered from cached profiles, so it is instant. Call this first, and read the notes before acting on a node.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -70,11 +70,60 @@
       },
       {
         "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "A node's load over time: CPU, load average, memory, swap, disks and network, sampled every 30 seconds. Returns the latest sample and averages over a window (default 1h, up to 30d; past a day only 5-minute averages are kept). Answered from the plane's store, so it works for offline nodes too. Windows nodes report no load average. For processes, services and logs use fleet_snapshot.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID"
+            },
+            "window": {
+              "type": "string",
+              "description": "How far back: 1h (default), 6h, 24h, 7d or 30d"
+            }
+          },
+          "required": [
+            "node"
+          ],
+          "additionalProperties": false
+        },
+        "name": "fleet_metrics"
+      },
+      {
+        "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "Disk space across the fleet, and what takes it. With no node: every node's disks from its latest metrics sample, fullest first. With a node: its disks and the 20 largest entries directly inside a directory (default: the root of its fullest disk), each with everything beneath it. The directory itself may be a link and is resolved; inside it, the scan does not follow links and stays on one filesystem. It runs on demand and stops after 35 seconds with what it has; pass elevate=true to also measure what the node's user cannot read.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "description": "Node hostname or ID; omit for every node's disks"
+            },
+            "path": {
+              "type": "string",
+              "description": "Directory to break down; relative paths are under the node's workspace"
+            },
+            "elevate": {
+              "type": "boolean",
+              "description": "Scan as root/SYSTEM, to measure what the node's user cannot read"
+            }
+          },
+          "additionalProperties": false
+        },
+        "name": "fleet_storage"
+      },
+      {
+        "annotations": {
           "readOnlyHint": false,
           "destructiveHint": true,
           "openWorldHint": true
         },
-        "description": "Run a command, a list of commands, or a script on one node, and get exit codes and output per step. Batch related commands into one call (commands list or script) instead of calling repeatedly. Steps share a shell, so cd and export carry over; with stop_on_error (default) a failing step skips the rest. Output over 8 KB per stream is trimmed to head and tail with a handle for fleet_output. For builds, tests and anything slow, pass background=true and use fleet_job; a foreground call still running after wait_seconds returns a job ID instead of failing. Runs as the node's unprivileged user in its workspace unless elevate=true.",
+        "description": "Run a command, a list of commands, or a script on one node, and get exit codes and output per step. Batch related commands into one call (commands list or script) instead of calling repeatedly. Only cd and export (PowerShell: $env:) carry over, and only between non-elevated steps; for anything else use script. With stop_on_error (default) a failing step skips the rest. Output over 8 KB per stream is trimmed to head and tail with a handle for fleet_output. For builds, tests and anything slow, pass background=true and use fleet_job; a foreground call still running after wait_seconds returns a job ID instead of failing. Runs as the node's unprivileged user in its workspace unless elevate=true.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -91,7 +140,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Commands run in order in one shell (cd and export carry over); results per step"
+              "description": "Commands run in order (only cd and export/$env: carry over, not if elevated); results per step"
             },
             "script": {
               "type": "string",
@@ -178,7 +227,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Commands run in order in one shell (cd and export carry over); results per step"
+              "description": "Commands run in order (only cd and export/$env: carry over, not if elevated); results per step"
             },
             "script": {
               "type": "string",
@@ -541,13 +590,13 @@
           "readOnlyHint": false,
           "destructiveHint": true
         },
-        "description": "Push a local project directory to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default files the source no longer has are deleted, but only at paths an earlier fleet_sync wrote, only in a destination fleet_sync created or found empty, and never ones the ignore rules cover. Files at other paths, such as ones that were already there or made on the node (build output, logs), are kept; the list is by path, so a file the node makes at a path an earlier sync wrote is deleted once the source no longer has it. Files named .fleet-sync are never sent. Nodes before v0.1.0-beta.5 delete every file the source no longer has, except ignored ones, in a destination fleet_sync created or found empty. The default destination is the node's workspace/\u003csource directory name\u003e. source is a path on this machine; local agents only.",
+        "description": "Push a local project directory, or a single file, to one or more nodes, honouring .gitignore (and .git/info/exclude); .git itself is never sent. Only files that differ are sent, so re-syncing after an edit is fast: sync, then build and test with fleet_exec or fleet_exec_many. By default files the source no longer has are deleted, but only at paths an earlier fleet_sync wrote, only in a destination fleet_sync created or found empty, and never ones the ignore rules cover. Files at other paths, such as ones that were already there or made on the node (build output, logs), are kept; the list is by path, so a file the node makes at a path an earlier sync wrote is deleted once the source no longer has it. Files named .fleet-sync, and anything named .fleet-parts, are never sent. Nodes before v0.1.0-beta.5 delete every file the source no longer has, except ignored ones, in a destination fleet_sync created or found empty. The default destination is the node's workspace/\u003csource directory name\u003e. A single file is sent whatever the ignore rules say, into the destination directory (default: the workspace) under its own name; delete does not apply, and a link to a file is refused. The node checks each file's hash before it replaces the old one. If the connection drops during a large file, sync again: the node tries to keep what arrived, in .fleet-parts in the destination, and one such file per sync continues from there. Nodes before v0.1.0-beta.6 start over and do not check the hash. source is a path on this machine; local agents only.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "source": {
               "type": "string",
-              "description": "Absolute local directory to push"
+              "description": "Absolute local directory or file to push"
             },
             "node": {
               "type": "string",
@@ -562,7 +611,7 @@
             },
             "dest": {
               "type": "string",
-              "description": "Destination directory on the node; relative paths are under its workspace (default: workspace/\u003csource name\u003e)"
+              "description": "Destination directory on the node; relative paths are under its workspace (default: workspace/\u003csource name\u003e, or the workspace for a file)"
             },
             "delete": {
               "type": "boolean",

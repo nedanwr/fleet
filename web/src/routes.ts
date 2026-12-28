@@ -5,6 +5,7 @@ export const AppRoute = Route.union({
   Machines: Route.make("/"),
   Machine: Route.make("/machines/:id", { params: { id: Schema.String } }),
   Add: Route.make("/add"),
+  Storage: Route.make("/storage"),
   Audit: Route.make("/audit"),
   Connect: Route.make("/connect"),
   Plane: Route.make("/plane"),

@@ -60,7 +60,7 @@ export const CopyFieldNoDeps = Html.component({
   view: (h, model) =>
     h.div.class("copy").children(
       h.pre.attr("aria-label", h.props.label).attr("tabindex", "0").children(h.code(h.props.text)),
-      h.button.attr("type", "button").class("button", "small").on("click", CopyFieldMessage.ClickedCopy())
+      h.button.attr("type", "button").class("link").on("click", CopyFieldMessage.ClickedCopy())
         .children(model.status === "copied" ? "Copied" : model.status === "failed" ? "Select and copy" : "Copy")
     )
 })

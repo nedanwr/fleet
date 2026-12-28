@@ -37,6 +37,9 @@ const (
 	// FeatureNodeUpdate: the node accepts node.update orders (it still
 	// refuses them without a supervisor).
 	FeatureNodeUpdate = "node-update"
+	// FeatureParts: the node sends and fetches big files in parts, when a
+	// call gives it a ticket for them (see gateway.PartsPath).
+	FeatureParts = "parts"
 )
 
 // PlaneFeatures are the features this build's plane advertises to nodes.
@@ -44,7 +47,7 @@ func PlaneFeatures() []string { return []string{FeatureReleaseCompat} }
 
 // NodeFeatures are the features this build's node worker advertises to the
 // plane.
-func NodeFeatures() []string { return []string{FeatureReleaseCompat, FeatureNodeUpdate} }
+func NodeFeatures() []string { return []string{FeatureReleaseCompat, FeatureNodeUpdate, FeatureParts} }
 
 // LocalHello returns the Hello this build sends for role.
 func LocalHello(role Role, software string, features ...string) Hello {

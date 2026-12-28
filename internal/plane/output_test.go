@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nedanwr/fleet/internal/mcp"
+	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/store"
 	"github.com/nedanwr/fleet/internal/tools"
 )
@@ -206,4 +209,47 @@ func TestLockStateIsExclusive(t *testing.T) {
 		t.Fatalf("after the first plane stopped: %v", err)
 	}
 	again.Close()
+}
+
+// A node's samples are checked at the boundary, at most one per
+// metricsEvery, dropped rather than block the reader when the queue is
+// full, and those queued are stored when the plane closes.
+func TestPutMetrics(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "plane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tok := []byte("t")
+	if err := errors.Join(st.AddToken(ctx, tok, time.Now(), time.Now().Add(time.Hour)),
+		st.PairNode(ctx, tok, store.Node{ID: "n", PublicKey: tok, TailscaleID: "ts"}, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	p := &Plane{store: st, log: slog.New(slog.DiscardHandler), now: time.Now, samples: make(chan sample, 1), metricsDone: make(chan struct{})}
+	s := &session{plane: p, nodeID: "n"}
+	put := func(body string, want proto.Code) {
+		t.Helper()
+		var pe *proto.Error
+		if err := s.putMetrics(json.RawMessage(body)); want == "" && err != nil || want != "" && (!errors.As(err, &pe) || pe.Code != want) {
+			t.Fatalf("%s: %v, want %q", body, err, want)
+		}
+	}
+	for _, bad := range []string{`{"cpu":101}`, `{"load":[1]}`, `{"mem_used":2,"mem_total":1}`,
+		`{"disks":[{"path":"/","used":2,"total":1}]}`, `{"disks":[{"path":"` + strings.Repeat("a", maxDiskPath+1) + `"}]}`,
+		`{"mem_used":9223372036854775808,"mem_total":9223372036854775808}`, `{"uptime":-1}`,
+		`{"net_in":1e13}`, `{"load":[1e7,0,0]}`, `{"uptime":4000000000}`} {
+		put(bad, proto.CodeBadRequest)
+	}
+	ok := `{"cpu":5,"load":[1,2,3],"mem_used":1,"mem_total":2,"disks":[{"path":"/","used":1,"total":2}]}`
+	put(ok, "")
+	put(ok, proto.CodeBadRequest) // too soon
+	s.lastMetrics = time.Time{}
+	put(ok, proto.CodeUnavailable) // queue full
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	p.keepMetrics(cctx)
+	if _, _, err := st.LatestMetrics(ctx, "n"); err != nil {
+		t.Fatalf("queued sample not stored on close: %v", err)
+	}
 }

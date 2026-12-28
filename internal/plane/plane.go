@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -89,6 +90,16 @@ type Config struct {
 	// Restart, if set, restarts the plane process on Executable. Serve
 	// sets it.
 	Restart func()
+	// HTTPS is whether the plane wants and serves HTTPS on the tailnet.
+	HTTPS HTTPSStatus
+	// SwitchHTTPS, if set, stores whether to serve HTTPS from the next
+	// start, or returns why it cannot be switched on. Serve sets it.
+	SwitchHTTPS func(ctx context.Context, on bool) (refusal string, err error)
+	// LocalURL is the dashboard on localhost, for messages.
+	LocalURL string
+	// AutoScanPath is the file that holds the setting of automatic storage
+	// scans, an AutoScanSetting as JSON.
+	AutoScanPath string
 }
 
 // Plane serves the node gateway.
@@ -107,6 +118,7 @@ type Plane struct {
 	vaultKey  []byte
 	redact    redactor
 	hashes    xfer.HashCache // sync sources
+	transfers sync.Map       // open *transfer by ticket
 	binaries  Binaries
 	// nodeRelease and nodes choose the node release handed out; see
 	// nodeTarget.
@@ -118,8 +130,18 @@ type Plane struct {
 	local       localNode
 	exe         string
 	restart     func()
+	switchHTTPS func(context.Context, bool) (string, error)
+	localURL    string
 	self        selfUpdater
 	started     time.Time
+	// samples holds the metrics waiting for keepMetrics to store them.
+	samples     chan sample
+	stopMetrics context.CancelFunc
+	metricsDone chan struct{}
+
+	autoScanPath string
+	autoScanMu   sync.Mutex     // held while setAutoScan changes the setting
+	autoScans    sync.WaitGroup // the runAutoScan loop and its rounds
 
 	mu        sync.Mutex
 	sessions  map[string]*session
@@ -130,10 +152,14 @@ type Plane struct {
 	// refused holds the tailnet devices refused the dashboard, by Tailscale
 	// ID, for AllowDashboard.
 	refused map[string]Peer
+	https   HTTPSStatus
 	// onMachine says, by node ID, whether a node's last connection came from
 	// an address of the plane's own machine. It is unset until the node first
 	// connects after the plane starts.
 	onMachine map[string]bool
+	autoScan  AutoScanSetting
+	stopAuto  context.CancelFunc    // set while automatic storage scans are on
+	scans     map[string][]AutoScan // each disk's latest automatic scan, by node ID
 }
 
 // New returns a Plane. Call Close to drop all sessions.
@@ -155,9 +181,15 @@ func New(cfg Config) *Plane {
 		devices:     cfg.Devices,
 		exe:         cfg.Executable,
 		restart:     cfg.Restart,
+		switchHTTPS: cfg.SwitchHTTPS,
+		localURL:    cfg.LocalURL,
+		https:       cfg.HTTPS,
 		sessions:    make(map[string]*session),
 		revoking:    make(map[string]*revocation),
 		onMachine:   make(map[string]bool),
+		scans:       make(map[string][]AutoScan),
+
+		autoScanPath: cfg.AutoScanPath,
 	}
 	if len(p.binaries.Dirs) == 0 && len(p.binaries.Defaults) == 0 {
 		p.binaries.Defaults = DefaultBinaryDirs("")
@@ -183,6 +215,13 @@ func New(cfg Config) *Plane {
 		p.now = time.Now
 	}
 	p.started = p.now()
+	ctx, cancel := context.WithCancel(context.Background())
+	p.samples, p.stopMetrics, p.metricsDone = make(chan sample, 64), cancel, make(chan struct{})
+	go p.keepMetrics(ctx)
+	p.autoScan = p.loadAutoScan()
+	if p.autoScan.Enabled {
+		p.startAutoScan()
+	}
 	return p
 }
 
@@ -200,6 +239,8 @@ func (p *Plane) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+gateway.PairPath, p.handlePair)
 	mux.HandleFunc("GET "+gateway.ConnectPath, p.handleConnect)
+	mux.HandleFunc("GET "+gateway.PartsPath+"{ticket}/{file}/{part}", p.handlePart)
+	mux.HandleFunc("PUT "+gateway.PartsPath+"{ticket}/{file}/{part}", p.handlePart)
 	mux.Handle(MCPPath, p.tokenAuth(p.mcp.HTTPHandler()))
 	mux.HandleFunc("GET "+InstallPath, p.handleInstallScript(shTemplate, "text/x-shellscript; charset=utf-8"))
 	mux.HandleFunc("GET "+InstallPath+".sh", p.handleInstallScript(shTemplate, "text/x-shellscript; charset=utf-8"))
@@ -216,6 +257,9 @@ func (p *Plane) Close() {
 	p.closed = true
 	ss := p.sessions
 	p.sessions = map[string]*session{}
+	if p.stopAuto != nil {
+		p.stopAuto()
+	}
 	p.mu.Unlock()
 	for _, s := range ss {
 		s.close(gateway.CloseShutdown, "plane shutting down")
@@ -223,6 +267,9 @@ func (p *Plane) Close() {
 	for _, s := range ss {
 		<-s.done
 	}
+	p.autoScans.Wait()
+	p.stopMetrics()
+	<-p.metricsDone
 }
 
 // IssueToken creates a single-use join token valid for ttl.
@@ -265,6 +312,9 @@ func (p *Plane) Revoke(ctx context.Context, nodeID string) error {
 	if err := p.store.DeleteNode(ctx, nodeID); err != nil {
 		return err
 	}
+	p.mu.Lock()
+	delete(p.scans, nodeID)
+	p.mu.Unlock()
 	p.stopLocal(nodeID, p.log)
 	p.log.Info("node revoked", "node", nodeID)
 	return nil
@@ -293,6 +343,22 @@ type NodeStatus struct {
 	// NewerThanPlane means the node runs a newer release than the plane,
 	// as it does after a node-only release.
 	NewerThanPlane bool `json:"newer_than_plane,omitempty"`
+}
+
+// planeTag is the built-in tag of the plane's own machine, the local node.
+// It is derived, never stored: a stored "plane" tag is ignored.
+const planeTag = "plane"
+
+func isPlaneTag(t string) bool { return strings.EqualFold(strings.TrimSpace(t), planeTag) }
+
+// nodeTags returns a node's tags: the stored ones, with planeTag for the
+// local node only. Secret scopes use the stored ones.
+func nodeTags(stored []string, local bool) []string {
+	tags := slices.DeleteFunc(slices.Clone(stored), isPlaneTag)
+	if local {
+		tags = append([]string{planeTag}, tags...)
+	}
+	return tags
 }
 
 // Nodes lists every paired node with its online status.
@@ -324,7 +390,7 @@ func (p *Plane) Nodes(ctx context.Context) ([]NodeStatus, error) {
 			ID: n.ID, Hostname: n.Hostname, TailscaleID: n.TailscaleID,
 			Fingerprint: keys.Fingerprint(n.PublicKey), LastSeen: n.LastSeen,
 			PairedAt: n.PairedAt, KeyRotatedAt: n.KeyRotatedAt, Profile: n.Profile,
-			Tags: n.Tags, Note: n.Note,
+			Tags: nodeTags(n.Tags, n.ID == localID), Note: n.Note,
 		}
 		if s := p.sessions[n.ID]; s != nil {
 			st.Online, st.Since = true, s.since
@@ -415,13 +481,18 @@ func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
 	hctx, cancel := context.WithTimeout(context.Background(), gateway.HandshakeTimeout)
 	node, hello, pv, err := p.handshake(hctx, conn, peer)
 	cancel()
+	onMachine := ownAddress(peer.Addrs)
 	if err != nil {
-		p.log.Warn("handshake rejected", "peer", peer.Name, "tailscale_id", peer.NodeID,
+		log, msg := p.log.Warn, "handshake rejected"
+		if onMachine && errors.Is(err, errWrongDevice) {
+			log, msg = p.log.Info, "handshake rejected: a node connected through the plane's own machine, "+
+				"as a virtual machine here does until its own Tailscale is up"
+		}
+		log(msg, "peer", peer.Name, "tailscale_id", peer.NodeID,
 			"addr", r.RemoteAddr, "err", err)
 		conn.Close(websocket.StatusPolicyViolation, "authentication failed")
 		return
 	}
-	onMachine := ownAddress(peer.Addrs)
 	p.mu.Lock()
 	p.onMachine[node.ID] = onMachine
 	p.mu.Unlock()
@@ -439,6 +510,8 @@ func (p *Plane) handleConnect(w http.ResponseWriter, r *http.Request) {
 	s.serve()
 }
 
+var errWrongDevice = errors.New("wrong Tailscale device")
+
 // handshake runs the plane side of the authentication exchange described in
 // package gateway. Failures send gateway.Unauthorized to the peer and return
 // the detailed reason for the local log.
@@ -453,23 +526,23 @@ func (p *Plane) handshake(ctx context.Context, conn *transport.Conn, peer Peer) 
 	var begin gateway.Begin
 	id, err := transport.Expect(ctx, conn, gateway.MethodBegin, &begin)
 	if err != nil {
-		return store.Node{}, hello, pv, p.reject(ctx, conn, id, err)
+		return store.Node{}, hello, pv, p.reject(ctx, conn, peer, id, err)
 	}
 	if len(begin.Nonce) != gateway.NonceSize {
-		return store.Node{}, hello, pv, p.reject(ctx, conn, id, fmt.Errorf("node nonce is %d bytes", len(begin.Nonce)))
+		return store.Node{}, hello, pv, p.reject(ctx, conn, peer, id, fmt.Errorf("node nonce is %d bytes", len(begin.Nonce)))
 	}
 	if !p.nonces.Use(begin.Nonce, p.now()) {
-		return store.Node{}, hello, pv, p.reject(ctx, conn, id, errors.New("replayed node nonce"))
+		return store.Node{}, hello, pv, p.reject(ctx, conn, peer, id, errors.New("replayed node nonce"))
 	}
 	node, err := p.store.Node(ctx, begin.NodeID)
 	if errors.Is(err, store.ErrNotFound) {
-		return node, hello, pv, p.reject(ctx, conn, id, fmt.Errorf("unknown or revoked node %q", begin.NodeID))
+		return node, hello, pv, p.reject(ctx, conn, peer, id, fmt.Errorf("unknown or revoked node %q", begin.NodeID))
 	} else if err != nil {
-		return node, hello, pv, p.reject(ctx, conn, id, err)
+		return node, hello, pv, p.reject(ctx, conn, peer, id, err)
 	}
 	if node.TailscaleID != peer.NodeID {
-		return node, hello, pv, p.reject(ctx, conn, id, fmt.Errorf(
-			"node %s is paired to Tailscale device %s, but connected from %s", node.ID, node.TailscaleID, peer.NodeID))
+		return node, hello, pv, p.reject(ctx, conn, peer, id, fmt.Errorf(
+			"%w: node %s is paired to %s, but connected from %s", errWrongDevice, node.ID, node.TailscaleID, peer.NodeID))
 	}
 
 	planeNonce := gateway.NewNonce()
@@ -480,13 +553,13 @@ func (p *Plane) handshake(ctx context.Context, conn *transport.Conn, peer Peer) 
 	var proof gateway.Proof
 	id, err = transport.Expect(ctx, conn, gateway.MethodProve, &proof)
 	if err != nil {
-		return node, hello, pv, p.reject(ctx, conn, id, err)
+		return node, hello, pv, p.reject(ctx, conn, peer, id, err)
 	}
 	err = gateway.Verify(node.PublicKey, proof, p.now(), func(ts int64) []byte {
 		return gateway.NodeProofPayload(planeNonce, node.ID, p.id, ts)
 	})
 	if err != nil {
-		return node, hello, pv, p.reject(ctx, conn, id, fmt.Errorf("node %s proof: %w", node.ID, err))
+		return node, hello, pv, p.reject(ctx, conn, peer, id, fmt.Errorf("node %s proof: %w", node.ID, err))
 	}
 
 	mine := gateway.Sign(p.key, p.now(), func(ts int64) []byte {
@@ -498,9 +571,9 @@ func (p *Plane) handshake(ctx context.Context, conn *transport.Conn, peer Peer) 
 	return node, hello, pv, nil
 }
 
-func (p *Plane) reject(ctx context.Context, conn *transport.Conn, id uint64, reason error) error {
+func (p *Plane) reject(ctx context.Context, conn *transport.Conn, peer Peer, id uint64, reason error) error {
 	if id != 0 {
-		conn.Send(ctx, proto.Fail(id, gateway.Unauthorized)) //nolint:errcheck // best effort before closing
+		conn.Send(ctx, proto.Fail(id, gateway.Unauthorized(peer.Name))) //nolint:errcheck // best effort before closing
 	}
 	return reason
 }

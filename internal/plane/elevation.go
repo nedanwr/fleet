@@ -31,7 +31,7 @@ func (p *Plane) SetElevation(ctx context.Context, ref, elevation string) (gatewa
 	start := p.now()
 	req := gateway.SignElevation(p.key, p.id, t.ID, e, start)
 	err = p.Call(ctx, t.ID, gateway.MethodSetElevation, req, nil, nil, &res)
-	if err := p.auditAdmin(ctx, t, "settings.elevation", "elevation "+e, start, err, "elevate"); err != nil {
+	if err := p.auditAdmin(ctx, t, "settings.elevation", "elevation "+e, false, start, err, "elevate"); err != nil {
 		return res, err
 	}
 	p.log.Info("elevation setting changed", "node", t.ID, "elevation", res.Elevation)
@@ -51,16 +51,16 @@ func (p *Plane) SetElevation(ctx context.Context, ref, elevation string) (gatewa
 }
 
 // auditAdmin records an admin action (dashboard or CLI) on t, started at
-// start, in the audit log. A node without a supervisor answers
-// unsupported; that error becomes a message saying it cannot do what
-// (e.g. "elevate"). It returns err, translated.
-func (p *Plane) auditAdmin(ctx context.Context, t *target, tool, command string, start time.Time, err error, what string) error {
+// start, in the audit log. If what is set (e.g. "elevate"), unsupported
+// means a node without a supervisor and becomes a message saying it cannot
+// do what. It returns err, translated.
+func (p *Plane) auditAdmin(ctx context.Context, t *target, tool, command string, elevated bool, start time.Time, err error, what string) error {
 	entry := store.AuditEntry{
 		At: start, Via: viaOf(ctx), Tool: tool, NodeID: t.ID, Hostname: t.Hostname,
-		Command: command, Duration: p.now().Sub(start).Milliseconds(),
+		Command: command, Elevated: elevated, Duration: p.now().Sub(start).Milliseconds(),
 	}
 	var pe *proto.Error
-	if errors.As(err, &pe) && pe.Code == proto.CodeUnsupported {
+	if errors.As(err, &pe) && pe.Code == proto.CodeUnsupported && what != "" {
 		err = &proto.Error{Code: proto.CodeUnsupported, Message: t.Hostname + " runs without a supervisor, so it cannot " + what}
 	}
 	if err != nil {

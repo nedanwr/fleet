@@ -359,9 +359,11 @@ Flags:
 // restartSelf starts exe again with this process's arguments, after the
 // plane shut down for a restart: in place on Unix (same process, so a
 // service manager sees the service keep running), and on Windows as a
-// child this process waits for (see fleetcmd.Exec).
+// child this process waits for (see fleetcmd.Exec). It leaves out --https,
+// already stored, so it cannot undo the dashboard switching HTTPS.
 func restartSelf(exe string) error {
-	code, err := fleetcmd.Exec(exe, exe, os.Args[1:])
+	args, _ := cutHTTPS(os.Args[1:])
+	code, err := fleetcmd.Exec(exe, exe, args)
 	if err != nil {
 		return fmt.Errorf("restarting %s: %w", exe, err)
 	}

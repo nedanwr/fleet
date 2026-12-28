@@ -14,6 +14,7 @@ import (
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/tools"
+	"github.com/nedanwr/fleet/internal/xfer"
 )
 
 func fileError(err error) error {
@@ -101,7 +102,7 @@ func (r *Runner) write(call *node.Call, req tools.WriteRequest) (*tools.WriteRes
 	}
 	dir := filepath.Dir(p)
 	if req.Mkdirs {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := xfer.MkdirAll(dir); err != nil {
 			return nil, fileError(err)
 		}
 	}

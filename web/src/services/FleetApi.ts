@@ -3,6 +3,9 @@ import { HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/h
 import {
   ApiError,
   AuditEntry,
+  AutoScan,
+  KeptScan,
+  DashboardDevice,
   Device,
   ElevationResult,
   InstallJob,
@@ -10,7 +13,11 @@ import {
   JoinToken,
   McpToken,
   McpTokenCreated,
+  DiskHistory,
+  NodeMetrics,
+  NodeDisks,
   NodeStatus,
+  StorageResult,
   PlaneInfo,
   PlaneUpdateResult,
   PlaneUpdateStatus,
@@ -22,9 +29,18 @@ import {
 // carry X-Fleet-UI, which the plane requires so other sites can't forge them.
 export class FleetApi extends Context.Service<FleetApi, {
   readonly plane: Effect.Effect<PlaneInfo, ApiError>
+  setHttps(enabled: boolean): Effect.Effect<{ readonly restarting: boolean }, ApiError>
+  dashboardDevices(list: "pending" | "devices"): Effect.Effect<ReadonlyArray<DashboardDevice>, ApiError>
+  setDashboardAccess(device: DashboardDevice, allow: boolean): Effect.Effect<void, ApiError>
   planeUpdate(refresh: boolean): Effect.Effect<PlaneUpdateStatus, ApiError>
   readonly updatePlane: Effect.Effect<PlaneUpdateResult, ApiError>
   readonly nodes: Effect.Effect<ReadonlyArray<NodeStatus>, ApiError>
+  readonly storage: Effect.Effect<ReadonlyArray<typeof NodeDisks.Type>, ApiError>
+  metrics(id: string, window: string): Effect.Effect<typeof NodeMetrics.Type, ApiError>
+  diskHistory(id: string): Effect.Effect<typeof DiskHistory.Type, ApiError>
+  setAutoScan(settings: Partial<typeof AutoScan.Type>): Effect.Effect<typeof AutoScan.Type, ApiError>
+  keptScans(id: string): Effect.Effect<ReadonlyArray<typeof KeptScan.Type>, ApiError>
+  scan(id: string, path: string, elevate: boolean): Effect.Effect<typeof StorageResult.Type, ApiError>
   audit(node: string, limit: number): Effect.Effect<ReadonlyArray<AuditEntry>, ApiError>
   readonly devices: Effect.Effect<ReadonlyArray<Device>, ApiError>
   install(id: string): Effect.Effect<InstallJob, ApiError>
@@ -54,7 +70,7 @@ export class FleetApi extends Context.Service<FleetApi, {
               ? Effect.succeed(res)
               : res.json.pipe(
                 Effect.orElseSucceed(() => ({})),
-                Effect.flatMap((body) => Effect.fail(new ApiError({ message: errorOf(body, res.status) })))
+                Effect.flatMap((body) => Effect.fail(new ApiError({ status: res.status, message: errorOf(body, res.status) })))
               )
           )
         )
@@ -78,11 +94,29 @@ export class FleetApi extends Context.Service<FleetApi, {
 
       return FleetApi.of({
         plane: getJson("/admin/plane", PlaneInfo),
+        setHttps: (enabled) => send(withBody("put", "/admin/plane/https", { enabled })).pipe(
+          Effect.flatMap(decode(Schema.Struct({ restarting: Schema.Boolean })))
+        ),
+        dashboardDevices: (list) =>
+          getJson(`/admin/dashboard/${list}`, Schema.NullOr(Schema.Array(DashboardDevice))).pipe(
+            Effect.map((devices) => devices ?? [])
+          ),
+        setDashboardAccess: (device, allow) => {
+          const url = `/admin/dashboard/devices/${encodeURIComponent(device.tailscale_id)}`
+          return send(allow ? withBody("post", url, { login: device.login }) : HttpClientRequest.delete(url)).pipe(Effect.asVoid)
+        },
         planeUpdate: (refresh) => getJson(`/admin/plane/update${refresh ? "?refresh=1" : ""}`, PlaneUpdateStatus),
         updatePlane: send(withBody("post", "/admin/plane/update", {})).pipe(Effect.flatMap(decode(PlaneUpdateResult))),
         nodes: getJson("/admin/nodes", Schema.NullOr(Schema.Array(NodeStatus))).pipe(
           Effect.map((nodes) => nodes ?? [])
         ),
+        storage: getJson("/admin/storage", Schema.Array(NodeDisks)),
+        metrics: (id, window) => getJson(`${node(id)}/metrics?window=${window}&points=${window === "1m" ? 1 : 60}`, NodeMetrics),
+        diskHistory: (id) => getJson(`${node(id)}/metrics?window=7d&points=56`, DiskHistory),
+        setAutoScan: (settings) => send(withBody("put", "/admin/storage/auto", settings)).pipe(Effect.flatMap(decode(AutoScan))),
+        keptScans: (id) => getJson(`${node(id)}/storage`, Schema.Array(KeptScan)),
+        scan: (id, path, elevate) =>
+          send(withBody("post", `${node(id)}/storage`, { path, elevate })).pipe(Effect.flatMap(decode(StorageResult))),
         audit: (nodeId, limit) =>
           getJson(
             `/admin/audit?limit=${limit}${nodeId === "" ? "" : `&node=${encodeURIComponent(nodeId)}`}`,

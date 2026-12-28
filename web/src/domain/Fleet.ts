@@ -43,6 +43,68 @@ export const NodeStatus = Schema.Struct({
 })
 export type NodeStatus = typeof NodeStatus.Type
 
+export const NodeDisks = Schema.Struct({
+  id: Schema.String,
+  hostname: Schema.String,
+  online: Schema.Boolean,
+  at: Schema.optionalKey(Schema.String),
+  stale: Schema.Boolean,
+  disks: Schema.Array(Schema.Struct({
+    path: Schema.String,
+    total: Schema.Number,
+    used: Schema.Number,
+    free: Schema.Number,
+    percent: Schema.Number
+  }))
+})
+
+export const MetricWindow = Schema.Literals(["1h", "24h", "7d", "30d"])
+
+const readings = {
+  cpu: Schema.optionalKey(Schema.Number),
+  mem_used: Schema.Number,
+  net_in: Schema.Number,
+  net_out: Schema.Number
+}
+
+export const NodeMetrics = Schema.Struct({
+  at: Schema.optionalKey(Schema.String),
+  latest: Schema.NullOr(Schema.Struct({
+    ...readings,
+    mem_total: Schema.Number,
+    load: Schema.optionalKey(Schema.Array(Schema.Number)),
+    disks: Schema.optionalKey(Schema.Array(Schema.Struct({
+      path: Schema.String, total: Schema.Number, used: Schema.Number
+    })))
+  })),
+  window: Schema.Number,
+  step: Schema.Number,
+  history: Schema.Array(Schema.Struct({
+    ...readings,
+    at: Schema.String,
+    load1: Schema.optionalKey(Schema.Number)
+  }))
+})
+
+export const DiskHistory = Schema.Struct({
+  history: Schema.Array(Schema.Struct({
+    at: Schema.String,
+    disks: Schema.optionalKey(Schema.Array(Schema.Struct({
+      path: Schema.String,
+      used: Schema.Number
+    })))
+  }))
+})
+
+export const StorageResult = Schema.Struct({
+  path: Schema.String,
+  total: Schema.Number,
+  entries: Schema.NullOr(Schema.Array(Schema.Struct({ name: Schema.String, size: Schema.Number }))),
+  unreadable: Schema.Number,
+  partial: Schema.Boolean,
+  elevated: Schema.Boolean
+})
+
 export const AuditEntry = Schema.Struct({
   id: Schema.Number,
   at: Schema.String,
@@ -59,7 +121,32 @@ export const AuditEntry = Schema.Struct({
 })
 export type AuditEntry = typeof AuditEntry.Type
 
+export const DashboardDevice = Schema.Struct({
+  tailscale_id: Schema.String,
+  login: Schema.String,
+  name: Schema.String,
+  allowed_at: Schema.optionalKey(Schema.String)
+})
+export type DashboardDevice = typeof DashboardDevice.Type
+
+export const AutoScan = Schema.Struct({
+  enabled: Schema.Boolean,
+  every_minutes: Schema.Number
+})
+
+export const KeptScan = Schema.Struct({
+  ...StorageResult.fields,
+  disk: Schema.String,
+  at: Schema.String
+})
+
 export const PlaneInfo = Schema.Struct({
+  auto_scan: Schema.optionalKey(AutoScan),
+  https: Schema.optionalKey(Schema.Struct({
+    enabled: Schema.Boolean,
+    serving: Schema.Boolean,
+    error: Schema.optionalKey(Schema.String)
+  })),
   id: Schema.String,
   url: Schema.optionalKey(Schema.String),
   mcp_url: Schema.optionalKey(Schema.String),
@@ -186,13 +273,15 @@ export const Elevation = Schema.Literals(["always", "approve", "off"])
 export type Elevation = typeof Elevation.Type
 
 export class ApiError extends Schema.TaggedError<ApiError>()("ApiError", {
-  message: Schema.String
+  message: Schema.String,
+  status: Schema.optionalKey(Schema.Number)
 }) {}
 
 // Invalidation tags: a Command that changes one refetches its queries.
 export const NodesTag = Query.Tag("nodes")
 export const AuditTag = Query.Tag("audit")
 export const McpTokensTag = Query.Tag("mcp-tokens")
+export const DashboardTag = Query.Tag("dashboard")
 export const PlaneTag = Query.Tag("plane")
 
 // A node's run identity is fully privileged.

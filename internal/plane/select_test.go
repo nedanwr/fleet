@@ -23,6 +23,10 @@ func (c doneCounter) Done() <-chan struct{} { c.n.Add(1); return c.Context.Done(
 func TestSelectNodesLoadsOnce(t *testing.T) {
 	ctx := WithVia(context.Background(), "local")
 	p, st := newTestPlane(t, Config{})
+	// The startup rollup shares the store's one connection; waiting for it
+	// would add a context check.
+	p.stopMetrics()
+	<-p.metricsDone
 	now := time.Now()
 	for _, h := range []string{"web-1", "web-2", "db"} {
 		k, _ := keys.Generate()

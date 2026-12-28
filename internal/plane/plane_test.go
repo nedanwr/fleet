@@ -31,16 +31,22 @@ import (
 )
 
 // device fakes Tailscale WhoIs: every connection appears to come from the
-// device currently set, signed in as login (default owner@example.com), at
-// addrs.
-type device struct{ id, login, addrs atomic.Value }
+// device currently set, or the one in conns for its remote address, signed in
+// as login (default owner@example.com), at addrs.
+type device struct {
+	id, login, addrs atomic.Value
+	conns            sync.Map
+}
 
 var elsewhere = []netip.Addr{netip.MustParseAddr("192.0.2.1")} // TEST-NET-1: no machine's own
 
 func (d *device) set(id string) { d.id.Store(id) }
 
-func (d *device) WhoIs(context.Context, string) (plane.Peer, error) {
+func (d *device) WhoIs(_ context.Context, addr string) (plane.Peer, error) {
 	id, _ := d.id.Load().(string)
+	if v, ok := d.conns.Load(addr); ok {
+		id = v.(string)
+	}
 	if id == "" {
 		return plane.Peer{}, errors.New("not on tailnet")
 	}
@@ -115,7 +121,7 @@ func (h *harness) start() {
 	h.addr = ln.Addr().String()
 	h.st = st
 	cfg := h.extra
-	cfg.Store, cfg.Key, cfg.Identity, cfg.Logger = st, h.key, h.dev, quietLogger()
+	cfg.Store, cfg.Key, cfg.Identity, cfg.Logger = st, h.key, h.dev, cmp.Or(cfg.Logger, quietLogger())
 	if h.withURL {
 		cfg.URL = h.url()
 	}
@@ -196,6 +202,18 @@ func TestPairSurviveRestartRevoke(t *testing.T) {
 	var connects atomic.Int32
 	c := h.client(st)
 	c.OnConnect = func(*node.Session) { connects.Add(1) }
+	// The plane's tailnet name, with HTTPS switched off. h.start keeps the
+	// address but rewrites the field.
+	planeAddr := h.addr
+	c.HTTPClient = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		switch addr {
+		case "fleet.example.ts.net:443":
+			return nil, errors.New("connection refused")
+		case "fleet.example.ts.net:80":
+			addr = planeAddr
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}}}
 	runDone := make(chan error, 1)
 	go func() { runDone <- c.Run(ctx) }()
 
@@ -205,6 +223,12 @@ func TestPairSurviveRestartRevoke(t *testing.T) {
 		return len(ns) == 1 && ns[0].Online && len(ns[0].Profile) > 0 && !ns[0].LastSeen.IsZero()
 	})
 
+	// Paired by a beta.5 plane that served HTTPS: once HTTPS is off, the
+	// node falls back to HTTP on the same name.
+	cfg.PlaneURL = "https://fleet.example.ts.net:443"
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
 	// Plane restart: same key and database, fresh process state.
 	h.stop()
 	h.start()
@@ -309,19 +333,43 @@ func TestJoinTokenRace(t *testing.T) {
 	}
 }
 
+type logLines chan string
+
+func (l logLines) Write(b []byte) (int, error) { l <- string(b); return len(b), nil }
+
 func TestWrongDeviceRejected(t *testing.T) {
-	h := newHarness(t)
+	logs := make(logLines, 100)
+	h := startHarness(t, plane.Config{Logger: slog.New(slog.NewTextHandler(logs, nil))}, false)
 	st, cfg := h.pair()
 	c := h.client(st)
 
 	// A copied key on another Tailscale device fails.
 	h.dev.set("ts-other")
-	if _, err := dial(t, c); !errors.Is(err, node.ErrRejected) {
-		t.Fatalf("wrong device: got %v, want ErrRejected", err)
+	if _, err := dial(t, c); !errors.Is(err, node.ErrRejected) || !strings.Contains(err.Error(), "dev-ts-other") {
+		t.Fatalf("wrong device: got %v, want ErrRejected naming the device", err)
 	}
 	if h.p.Online(cfg.NodeID) {
 		t.Fatal("wrong device came online")
 	}
+	for !strings.Contains(recv(t, logs), "handshake rejected") {
+	}
+	attempt := func(nodeID, level string) string {
+		_, err := beginRaw(t, h, nodeID, gateway.NewNonce())
+		line := recv(t, logs)
+		if !isUnauthorized(err) || !strings.Contains(line, "level="+level) {
+			t.Fatalf("got %v, want unauthorized and %s in the log: %s", err, level, line)
+		}
+		return err.Error()
+	}
+	// The peer learns its own name, and not whether the node exists.
+	wrong, unknown := attempt(cfg.NodeID, "WARN"), attempt("n-doesnotexist", "WARN")
+	if !strings.Contains(wrong, "dev-ts-other") || wrong != unknown {
+		t.Fatalf("wrong device: %s; unknown node: %s", wrong, unknown)
+	}
+	// Through the plane's own machine only the wrong device is no warning.
+	h.dev.addrs.Store([]netip.Addr{netip.MustParseAddr("127.0.0.1")})
+	attempt(cfg.NodeID, "INFO")
+	attempt("n-doesnotexist", "WARN")
 	h.dev.set("ts-1")
 	s, err := dial(t, c)
 	if err != nil {

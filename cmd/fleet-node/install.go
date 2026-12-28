@@ -153,6 +153,12 @@ func installNode(args []string) error {
 	} else if created {
 		step("Linked %s, so 'fleet node' runs this node", link)
 	}
+	if added, err := install.AddToPath(filepath.Dir(bin)); err != nil {
+		fmt.Fprintf(out, "    not adding %s to the PATH: %v\n", filepath.Dir(bin), err)
+	} else if added {
+		install.AnnouncePath()
+		step("Added %s to the machine's PATH (new terminals pick it up)", filepath.Dir(bin))
+	}
 
 	if paired {
 		step("Already paired as %s with %s", cfg.NodeID, cfg.PlaneURL)

@@ -53,3 +53,35 @@ func TestSecretCLI(t *testing.T) {
 		}
 	}
 }
+
+// TestMoveHTTPS checks that 'service install' moves --https out of the
+// service's arguments (new, or kept from a beta.5 service) into the stored
+// setting, leaves the setting alone without it, and that a restart drops
+// the flag however it was written.
+func TestMoveHTTPS(t *testing.T) {
+	for _, stored := range []bool{false, true} {
+		for _, c := range []struct{ args, https string }{ // https "": keep the stored setting
+			{"serve --state S", ""},
+			{"serve --state S --hostname=box --verbose=true", ""},
+			{"serve --state S --https=true --verbose=true", "true"},
+			{"serve --state S --hostname=box --https=true --verbose=true", "true"},
+			{"serve --state S --verbose=true --https=true", "true"},
+			{"serve --state S --https=false --verbose=true", "false"},
+		} {
+			state := t.TempDir()
+			if err := plane.StoreHTTPS(state, stored); err != nil {
+				t.Fatal(err)
+			}
+			rest, err := moveHTTPS(state, strings.Fields(c.args))
+			_, statErr := os.Stat(plane.HTTPSPath(state))
+			want := c.https == "true" || c.https == "" && stored
+			if err != nil || (statErr == nil) != want || strings.Contains(strings.Join(rest, " "), "https") {
+				t.Errorf("stored %v, %q: %v, https %v, args %q", stored, c.args, err, statErr == nil, rest)
+			}
+		}
+	}
+	got, _ := cutHTTPS(strings.Fields("serve -https --https=false -https=1 --hostname https --verbose"))
+	if strings.Join(got, " ") != "serve --hostname https --verbose" {
+		t.Errorf("restart args: %q", got)
+	}
+}

@@ -65,6 +65,13 @@ func (c *HashCache) Put(path string, fi fs.FileInfo, hash string) {
 	c.m[path] = cached{size: fi.Size(), mtime: fi.ModTime(), hash: hash}
 }
 
+// Forget drops the hash recorded for path, so Hash reads the file again.
+func (c *HashCache) Forget(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.m, path)
+}
+
 // HashString formats a SHA-256 sum the way manifests carry it: the first
 // 128 bits in hex, plenty to detect changes.
 func HashString(sum []byte) string { return hex.EncodeToString(sum[:16]) }
