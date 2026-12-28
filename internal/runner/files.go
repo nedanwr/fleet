@@ -14,16 +14,10 @@ import (
 	"github.com/nedanwr/fleet/internal/node"
 	"github.com/nedanwr/fleet/internal/proto"
 	"github.com/nedanwr/fleet/internal/tools"
+	"github.com/nedanwr/fleet/internal/xfer"
 )
 
 func fileError(err error) error {
-	// On Windows, MkdirAll's error for a file in the way says "not found".
-	var pe *fs.PathError
-	if errors.As(err, &pe) && pe.Op == "mkdir" {
-		if fi, serr := os.Stat(pe.Path); serr == nil && !fi.IsDir() {
-			return badRequest("a file is in the way: %s", pe.Path)
-		}
-	}
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return proto.Errorf(proto.CodeNotFound, "%v", err)
@@ -108,7 +102,7 @@ func (r *Runner) write(call *node.Call, req tools.WriteRequest) (*tools.WriteRes
 	}
 	dir := filepath.Dir(p)
 	if req.Mkdirs {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := xfer.MkdirAll(dir); err != nil {
 			return nil, fileError(err)
 		}
 	}

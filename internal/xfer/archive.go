@@ -450,13 +450,26 @@ func (x *Extractor) existsInside(p string) bool {
 	return err == nil
 }
 
+// MkdirAll is os.MkdirAll, but names a file that is in the way: on Windows,
+// os's error for one says "not found".
+func MkdirAll(dir string) error {
+	err := os.MkdirAll(dir, 0o755)
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		if fi, serr := os.Stat(pe.Path); serr == nil && !fi.IsDir() {
+			return fmt.Errorf("a file is in the way: %s", pe.Path)
+		}
+	}
+	return err
+}
+
 // mkdirs creates directory rel under the root, refusing to pass through a
 // symlink and replacing a file that is in the way.
 func (x *Extractor) mkdirs(rel string) error {
 	if x.dirs == nil {
 		x.dirs = map[string]bool{}
 	}
-	if err := os.MkdirAll(x.Root, 0o755); err != nil {
+	if err := MkdirAll(x.Root); err != nil {
 		return err
 	}
 	if rel == "." || rel == "" || x.dirs[rel] {
@@ -549,10 +562,7 @@ func ExtractDownload(r io.Reader, dest string, limit int64, fetch FetchFunc) (fi
 	name := func(rel string) string { return rel }
 	if hdr.Dir {
 		// Up front, so an empty directory is created and checked too.
-		if fi, err := os.Stat(dest); err == nil && !fi.IsDir() {
-			return nil, nil, "", fmt.Errorf("a file is in the way: %s", dest)
-		}
-		if err := os.MkdirAll(dest, 0o755); err != nil {
+		if err := MkdirAll(dest); err != nil {
 			return nil, nil, "", err
 		}
 	} else {

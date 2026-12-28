@@ -2,7 +2,7 @@
 
 Notable changes in each release. Versions follow [semantic versioning](https://semver.org); before 1.0, minor releases may change commands and behaviour. Release binaries are on the [releases page](https://github.com/nedanwr/fleet/releases).
 
-## v0.1.0-beta.6 (2026-12-23)
+## v0.1.0-beta.6 (2026-12-28)
 
 ### Upgrading from beta.5
 

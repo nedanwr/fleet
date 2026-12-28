@@ -255,11 +255,18 @@ func TestSyncSeveralNodes(t *testing.T) {
 		{"node-a", src, "node-b", "", "dest is required"},
 		{"node-a", src + "/f.txt", "node-a", "same.txt", "node-a is both the source and the destination"},
 		{"node-a", "empty", "node-b", "copy/f.txt", "node-b:"},
+		{"node-a", src, "node-b", "copy/f.txt/sub", "node-b: a file is in the way: "},
+		{"node-a", src + "/f.txt", "node-b", "copy/f.txt/new", "node-b: a file is in the way: "},
 	} {
 		r := h.tool("fleet_copy", map[string]any{"from": c.from, "path": c.path, "to": c.to, "dest": c.dest})
 		if !r.isError || !strings.Contains(r.text, c.want) {
 			t.Fatalf("copy %v: %s", c, r.text)
 		}
+	}
+	// A sync below a file fails too; only on Windows does it get to the mkdir.
+	if r := h.tool("fleet_sync", map[string]any{"source": wsA, "node": "node-b", "dest": "copy/f.txt/sub"}); !strings.Contains(r.text, "node-b: error: ") ||
+		runtime.GOOS == "windows" && !strings.Contains(r.text, "a file is in the way: "+filepath.Join(wsB, "copy", "f.txt")) {
+		t.Fatalf("sync below a file: %s", r.text)
 	}
 	for rel, want := range map[string]string{"copy/f.txt": "from a", "other/sub": "a file"} {
 		if b, _ := os.ReadFile(filepath.Join(wsB, filepath.FromSlash(rel))); string(b) != want {

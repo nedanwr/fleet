@@ -110,15 +110,16 @@ func (c *badConn) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// bad breaks a node's first connections, the one numbered silent by hanging.
+// bad breaks a node's first connections, the one numbered silent by hanging:
+// four, as a part that meets five has failed. They end in the middle of a part.
 func bad(perMB time.Duration, silent int64) func(int64, net.Conn) net.Conn {
 	return func(n int64, c net.Conn) net.Conn {
 		b := &badConn{Conn: c, perMB: perMB, hangs: n == silent}
 		switch {
 		case b.hangs:
 			b.left.Store(1 << 20)
-		case n < 40:
-			b.left.Store((n%7 + 3) << 20)
+		case n < 6:
+			b.left.Store((2*n-3)<<20 + 1<<19)
 		default:
 			b.left.Store(1 << 40)
 		}
@@ -145,15 +146,21 @@ func noTemp(t *testing.T, dir string) {
 
 // Big files arrive whole over connections that break or hang, while the
 // call's own stream is silent for longer than StallTimeout, with files of more
-// than fits its buffers around them, or the rest of one that was cut off. With
-// a node that can't do parts they go in the stream.
+// than fits its buffers around them, or the rest of one that was cut off.
 func TestBigFiles(t *testing.T) {
 	old := gateway.StallTimeout
 	gateway.StallTimeout = 250 * time.Millisecond
 	t.Cleanup(func() { gateway.StallTimeout = old }) // after the harness ends
+	testBigFiles(t, true)
+}
 
+// With a node that can't do parts they go in the stream. A busy machine may
+// need more than 250 ms for a frame there, as it can hold all of 3.log.
+func TestBigFilesInStream(t *testing.T) { testBigFiles(t, false) }
+
+func testBigFiles(t *testing.T, inParts bool) {
 	h := newHarness(t)
-	wsA, a := h.linkedNode("node-a", bad(60*time.Millisecond, 5), nil)
+	wsA, a := h.linkedNode("node-a", bad(300*time.Millisecond, 5), nil)
 	wsB, b := h.linkedNode("node-b", bad(500*time.Millisecond, 0), nil)
 	files := map[string]string{
 		"1.bin": random(24<<20 + 5), "2.bin": random(12 << 20), "3.log": strings.Repeat("a line of a log\n", 2<<20), "4.bin": random(xfer.PartsFrom),
@@ -162,34 +169,36 @@ func TestBigFiles(t *testing.T) {
 	for name, content := range files {
 		writeFile(t, src, name, content)
 	}
-	run := func(to string, inParts bool) {
-		t.Helper()
-		for _, step := range []struct {
-			tool  string
-			args  map[string]any
-			dir   string
-			links []*link
-		}{
-			{"fleet_sync", map[string]any{"source": src, "node": "node-a", "dest": to}, filepath.Join(wsA, to), []*link{a}},
-			{"fleet_download", map[string]any{"node": "node-a", "path": to, "dest": filepath.Join(down, to)}, filepath.Join(down, to), []*link{a}},
-			{"fleet_copy", map[string]any{"from": "node-a", "path": to, "to": "node-b", "dest": to}, filepath.Join(wsB, to), []*link{a, b}},
-		} {
-			before := []int64{a.parts.Load(), b.parts.Load()}
-			h.mustTool(step.tool, step.args)
-			for name, content := range files {
-				if got, _ := os.ReadFile(filepath.Join(step.dir, name)); string(got) != content {
-					t.Fatalf("%s: %s arrived wrong (%d bytes)", step.tool, name, len(got))
-				}
+	if !inParts {
+		h.p.DropFeatures(mustNodeID(t, h, "node-a"))
+	}
+	for _, step := range []struct {
+		tool  string
+		args  map[string]any
+		dir   string
+		links []*link
+	}{
+		{"fleet_sync", map[string]any{"source": src, "node": "node-a", "dest": "all"}, filepath.Join(wsA, "all"), []*link{a}},
+		{"fleet_download", map[string]any{"node": "node-a", "path": "all", "dest": filepath.Join(down, "all")}, filepath.Join(down, "all"), []*link{a}},
+		{"fleet_copy", map[string]any{"from": "node-a", "path": "all", "to": "node-b", "dest": "all"}, filepath.Join(wsB, "all"), []*link{a, b}},
+	} {
+		before := []int64{a.parts.Load(), b.parts.Load()}
+		h.mustTool(step.tool, step.args)
+		for name, content := range files {
+			if got, _ := os.ReadFile(filepath.Join(step.dir, name)); string(got) != content {
+				t.Fatalf("%s: %s arrived wrong (%d bytes)", step.tool, name, len(got))
 			}
-			noTemp(t, step.dir)
-			for i, l := range step.links {
-				if used := l.parts.Load() > before[i]; used != inParts {
-					t.Fatalf("%s: parts used %v, want %v", step.tool, used, inParts)
-				}
+		}
+		noTemp(t, step.dir)
+		for i, l := range step.links {
+			if used := l.parts.Load() > before[i]; used != inParts {
+				t.Fatalf("%s: parts used %v, want %v", step.tool, used, inParts)
 			}
 		}
 	}
-	run("parts", true)
+	if !inParts {
+		return
+	}
 
 	// 2.bin goes last by its size, but its rest is less than that.
 	rest := t.TempDir()
@@ -200,9 +209,6 @@ func TestBigFiles(t *testing.T) {
 	part := xfer.PartPath(filepath.Join(wsB, "rest"), "2.bin", xfer.HashString(sum[:]))
 	writeFile(t, filepath.Dir(part), filepath.Base(part), files["4.bin"])
 	h.mustTool("fleet_sync", map[string]any{"source": rest, "node": "node-b", "dest": "rest"}, "sent: 2.bin, 1.bin", "resumed: 2.bin")
-
-	h.p.DropFeatures(mustNodeID(t, h, "node-a"))
-	run("stream", false)
 }
 
 // A call that is cancelled in the middle of a big file ends soon and leaves

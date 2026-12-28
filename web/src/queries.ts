@@ -167,14 +167,14 @@ export class ListDashboardDevices extends Query.Service<ListDashboardDevices>()(
   success: Schema.Array(DashboardDevice),
   error: ApiError,
   staleTime: "3 seconds",
-  refetchInterval: (result) => AsyncResult.isSuccess(result) ? "5 seconds" : undefined,
+  refetchInterval: "5 seconds",
   tags: [DashboardTag]
 }) {
   static readonly layer = this.toLayer(Effect.gen(function*() {
     const api = yield* FleetApi
     return () => Effect.all([api.dashboardDevices("pending"), api.dashboardDevices("devices")], {
       concurrency: "unbounded"
-    }).pipe(Effect.map(([pending, allowed]) => [...pending, ...allowed]))
+    }).pipe(Effect.map(([pending, allowed]) => [...pending, ...allowed]), pollTimeout)
   }))
 }
 

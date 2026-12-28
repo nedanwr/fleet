@@ -210,7 +210,9 @@ func (r *Runner) syncApply(ctx context.Context, dest string, hdr *tools.SyncAppl
 	r.syncMu.Lock()
 	synced, managed, err := r.managed(dest)
 	if err == nil && managed && synced == nil { // claim it first, for a concurrent apply
-		err = errors.Join(os.MkdirAll(dest, 0o755), recordSynced(dest, map[string]bool{}))
+		if err = xfer.MkdirAll(dest); err == nil {
+			err = recordSynced(dest, map[string]bool{})
+		}
 	}
 	r.syncMu.Unlock()
 	if err != nil {
